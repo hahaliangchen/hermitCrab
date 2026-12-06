@@ -27,6 +27,9 @@ class BertConfig:
     layer_norm_eps: float = 1e-12
     pad_token_id: int = 0
     mask_token_id: int = 103
+    cls_token_id: int = 101
+    sep_token_id: int = 102
+    unk_token_id: int = 100
     initializer_range: float = 0.02
 
     def to_dict(self):
@@ -139,7 +142,8 @@ class MultiHeadSelfAttention(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         route_weights: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        **kwargs,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         # ``route_weights`` is accepted by the common attention interface so
         # experimental attention implementations can receive per-position
         # routing explicitly.  The standard BERT attention does not use it.

@@ -227,7 +227,16 @@ class PairTrainingTests(unittest.TestCase):
             self.assertTrue(all("correction_probe" in record for record in records))
             restored = DynamicQKLocalRelationMarginBertForMaskedLM.from_pretrained(str(output)).eval()
             tokenizer = SimpleBertTokenizer.from_pretrained(str(output))
-            self.assertEqual(evaluate(restored, tokenizer, [self.group]), metrics)
+            self.assertEqual(
+                evaluate(
+                    restored,
+                    tokenizer,
+                    [self.group],
+                    entity_masking=args.entity_masking,
+                    pointer_extraction=args.pointer_extraction,
+                ),
+                metrics,
+            )
             cli = subprocess.run([sys.executable, str(ROOT / "examples/predict_relation_pairs.py"), str(output),
                                   "青王 封 林舟 为 [MASK] 。"], capture_output=True, text=True, check=True)
             self.assertEqual(len(json.loads(cli.stdout)["predictions"]), 5)

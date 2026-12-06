@@ -115,6 +115,7 @@ class TestGrammarSparseGate(unittest.TestCase):
 
     def test_structured_relation_scores_sparse_submatrix(self):
         rel_scores = StructuredRelationScores(hidden_size=16, scale=0.1, chunk_size=8)
+        torch.nn.init.normal_(rel_scores.ffn.fc2.weight, std=0.1)
         batch, length, hidden_dim = 1, 10, 12
         heads = 2
         hidden = torch.randn(batch, length, hidden_dim)

@@ -489,10 +489,7 @@ class StructuredRelationScores(nn.Module):
                 sub_accum = sub_accum + scores * pair_weights
 
             sub_scaled = sub_accum * self.scale
-            result = result.index_put(
-                (slice(None), slice(None), active_pos[:, None], active_pos[None, :]),
-                sub_scaled,
-            )
+            result[:, :, active_pos[:, None], active_pos[None, :]] = sub_scaled
             return result
         else:
             for space in active.tolist():

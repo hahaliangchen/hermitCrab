@@ -4,6 +4,14 @@ __pycache__/
 
 # Generated model checkpoints and experiment outputs
 outputs/
+dist_engine/
+data/chinese_open/
+data/code_open/
+data/history_washed/
+data/multidomain_washed/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.bin
 *.pt
 *.pth
