@@ -1,5 +1,6 @@
 mod bezier;
 mod engine;
+mod logic_bezier;
 mod math3d;
 mod sensory;
 mod sqlite_rag;
@@ -894,6 +895,30 @@ fn main() {
         "ingest" => run_ingest(&args[2..]),
         "query" => run_query(&args[2..]),
         "eval-logiqa" => run_eval_logiqa(&args[2..]),
+        "eval-bezier-layers" => {
+            let mut dir = PathBuf::from("outputs/rust_rag_brain_1m");
+            let mut train = PathBuf::from("data/logic_open/train_zh.txt");
+            let mut test = PathBuf::from("data/logic_open/test_zh.txt");
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dir" if i + 1 < args.len() => {
+                        dir = PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--train" if i + 1 < args.len() => {
+                        train = PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--test" if i + 1 < args.len() => {
+                        test = PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            logic_bezier::run_multilayer_ablation(&dir, &train, &test)
+        }
         other => {
             eprintln!("Unknown subcommand: {}", other);
             std::process::exit(1);
