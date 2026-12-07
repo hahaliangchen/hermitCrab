@@ -5,6 +5,7 @@ __pycache__/
 # Generated model checkpoints and experiment outputs
 outputs/
 dist_engine/
+hermitcrab_rs/target/
 data/chinese_open/
 data/code_open/
 data/history_washed/
