@@ -201,6 +201,8 @@ class PreFFN3DCausalPurifier(nn.Module):
             zero_ratio = ((hard_on == 0.0).float() * valid_f).sum() / (valid_f.sum() * self.S).clamp_min(1.0)
 
         # Exact additive contribution of each token to each 3D space (for Sum-Ledger Attribution 累加和查账!)
+        # Use direct purified 3D space energy (never vanishes if gestalt_scorer is locally zero!)
+        token_space_energy = h_purified_spaces.float().norm(dim=-1)  # [B, T, S]
         token_space_ledger = (h_purified_spaces.float() * alpha_norm.float().unsqueeze(-1).unsqueeze(-1)).norm(dim=-1)  # [B, T, S]
 
         telemetry = {
@@ -209,6 +211,7 @@ class PreFFN3DCausalPurifier(nn.Module):
             "channel_on": hard_on,
             "alpha_norm": alpha_norm,
             "token_space_ledger": token_space_ledger,
+            "token_space_energy": token_space_energy,
         }
         return h_purified, telemetry
 
@@ -456,12 +459,16 @@ class PreFFN3DCausalCircuit(nn.Module):
         sp_losses = []
         ch_zeros = []
         attn_zeros = []
+        all_energies = []
+        all_ch_ons = []
         last_tele: dict[str, torch.Tensor] = {}
         for layer in self.sys2:
             x_conn, r_reason, tele = layer(x_conn, attn_mask, r_reason=r_reason, knockout_space=knockout_space)
             sp_losses.append(tele["sparsity_loss"])
             ch_zeros.append(tele["channel_zero_ratio"])
             attn_zeros.append(tele["attn_zero_ratio"])
+            all_energies.append(tele["token_space_energy"])
+            all_ch_ons.append(tele["channel_on"].float())
             last_tele = tele
 
         mask_f = attn_mask.unsqueeze(-1).to(r_reason.dtype)
@@ -483,6 +490,8 @@ class PreFFN3DCausalCircuit(nn.Module):
             "attn_zero_ratio": torch.stack(attn_zeros).mean(),
             "last_channel_on": last_tele["channel_on"],
             "last_token_space_ledger": last_tele["token_space_ledger"],
+            "total_token_space_energy": torch.stack(all_energies, dim=0).sum(dim=0),
+            "layer_channel_on_count": torch.stack(all_ch_ons, dim=0).sum(dim=0),
             "conn_norm": x_conn.detach().float().norm(dim=-1).mean(),
             "reason_norm": r_reason.detach().float().norm(dim=-1).mean(),
             "sys1_norm": x_sys1_out.detach().float().norm(dim=-1).mean(),
@@ -519,6 +528,7 @@ class PreFFN3DCausalCircuit(nn.Module):
         q_mask: torch.Tensor,
         c_ids: torch.Tensor,
         c_mask: torch.Tensor,
+        sys2_loss_weight: float = 0.55,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         q_emb, q_st = self.encode_sequence(q_ids, q_mask)
         c_emb, c_st = self.encode_sequence(c_ids, c_mask)
@@ -533,7 +543,7 @@ class PreFFN3DCausalCircuit(nn.Module):
             l2 = scale * (q_st["sys2_pure_emb"] @ c_st["sys2_pure_emb"].T)
             nce_sys2 = 0.5 * (F.cross_entropy(l2, targets) + F.cross_entropy(l2.T, targets))
             nce_sys2_val = float(nce_sys2.item())
-            nce_total = nce + 0.55 * nce_sys2
+            nce_total = nce + float(sys2_loss_weight) * nce_sys2
         else:
             nce_total = nce
 
@@ -613,9 +623,16 @@ class PreFFN3DCausalCircuit(nn.Module):
         deltas.sort(key=lambda x: x[1], reverse=True)
         top_space = deltas[0][0]
 
-        # 2. Sum-Ledger Attribution (累加和查账) for the #1 causal 3D space!
-        ledger = q_st["last_token_space_ledger"][0, :, top_space].cpu().tolist()  # [T]
-        ch_on_mat = q_st["last_channel_on"][0].cpu()                              # [T, S]
+        # 2. Multi-Layer Sum-Ledger Attribution (跨层累加和查账) for the #1 causal 3D space!
+        # Combines exact purified 3D energy summed across ALL System-2 layers weighted by ReLU^2 pool contribution.
+        space_energy = q_st["total_token_space_energy"][0, :, top_space].float().cpu()  # [T]
+        pool_w = q_st.get("pool_weights")
+        if pool_w is not None:
+            weighted_ledger = space_energy * pool_w[0].float().cpu()
+            ledger = (weighted_ledger if float(weighted_ledger.sum().item()) > 1e-8 else space_energy).tolist()
+        else:
+            ledger = space_energy.tolist()
+        ch_on_mat = (q_st["layer_channel_on_count"][0].cpu() > 0).float()  # [T, S] active in >=1 Sys2 layer
         id2tok = {v: k for k, v in tok.token_to_id.items()}
         tok_ids = qi[0].cpu().tolist()
         total_act = sum(ledger) + 1e-8

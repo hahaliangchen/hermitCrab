@@ -1,0 +1,47 @@
+{"id": "p1_hist_1", "principle": "cut_retreat_win", "domain": "history", "split": "train", "text": "大军渡河后身处险境且兵力弱小，主帅果断砸锅沉船断绝退路，全军拼死猛攻反而大胜强敌。"}
+{"id": "p1_tech_1", "principle": "cut_retreat_win", "domain": "tech", "split": "train", "text": "旧系统漏洞频出性能落后陷入危机，研发团队狠心彻底下线旧接口不再留退路，集中全力重写核心引擎后性能大升大获成功。"}
+{"id": "p1_biz_1", "principle": "cut_retreat_win", "domain": "business", "split": "train", "text": "小公司被巨头围堵资金吃紧濒临失败，创始人毅然砍掉所有退路副业，全员孤注一掷押注单一旗舰产品，最终绝地反击赢得市场大胜。"}
+{"id": "p1_life_1", "principle": "cut_retreat_win", "domain": "nature_life", "split": "train", "text": "长期拖延成绩低迷心里焦虑不安，他果断卸载娱乐软件封死退路，背水一战全力冲刺后成绩突飞猛进收获大喜。"}
+{"id": "p1_test_1", "principle": "cut_retreat_win", "domain": "sports", "split": "test", "premise": "客场作战落后两球全队士气低落身陷绝境，教练果断撤下保守后卫断绝退路改打全攻猛冲，", "outcome": "球员背水一战气势大振最终连进三球逆转大胜。"}
+
+{"id": "p2_hist_1", "principle": "hubris_collapse", "domain": "history", "split": "train", "text": "连战连捷占领大片疆土后君王骄傲自满大喜轻敌，废弛武备疏于防备，敌军突袭之下防线骤然崩塌惨败而逃。"}
+{"id": "p2_tech_1", "principle": "hubris_collapse", "domain": "tech", "split": "train", "text": "架构上线初期高歌猛进流量大涨团队洋洋得意，忽略压力测试随意堆砌功能，高峰一到集群雪崩宕机彻底失败。"}
+{"id": "p2_biz_1", "principle": "hubris_collapse", "domain": "business", "split": "train", "text": "行业龙头独占鳌头利润高涨傲慢轻敌，停止创新傲视对手，新锐竞品突袭后份额急剧下滑轰然溃败。"}
+{"id": "p2_life_1", "principle": "hubris_collapse", "domain": "nature_life", "split": "train", "text": "连续考取高分后他沾沾自喜松懈轻敌，不再复习安于现状，大考来临突然失手名次骤降痛哭懊悔。"}
+{"id": "p2_test_1", "principle": "hubris_collapse", "domain": "finance", "split": "test", "premise": "基金连续三年收益大涨高居榜首，经理傲慢自信放松风控盲目满仓，", "outcome": "市场突变后净值暴跌腰斩惨败收场。"}
+
+{"id": "p3_hist_1", "principle": "retreat_to_advance", "domain": "history", "split": "train", "text": "敌军势强锐不可当正面硬拼必败，将领主动后撤收缩防线静心蓄力，待敌疲惫再出奇兵反攻一举大胜。"}
+{"id": "p3_tech_1", "principle": "retreat_to_advance", "domain": "tech", "split": "train", "text": "高并发洪峰压垮服务错误飙升，运维主动降级限流收缩非核心请求稳住阵脚，修复扩容后再放开流量吞吐再创新高。"}
+{"id": "p3_biz_1", "principle": "retreat_to_advance", "domain": "business", "split": "train", "text": "行业寒冬对手激进烧钱竞争残酷，管理层主动退守核心区域收缩成本安稳蓄力，等潮水退去后顺势扩张赢得胜利。"}
+{"id": "p3_life_1", "principle": "retreat_to_advance", "domain": "nature_life", "split": "train", "text": "高强度训练后肌肉疲劳伤痛频发，运动员主动停训退一步休养恢复体能，养精蓄锐后状态回升打破纪录。"}
+{"id": "p3_test_1", "principle": "retreat_to_advance", "domain": "sports", "split": "test", "premise": "开局对手攻势凶猛压迫极强，拳手主动后退收紧防守静待对手耗尽体力，", "outcome": "下半场对手气衰后他猛然反击上升一举取胜。"}
+
+{"id": "p4_hist_1", "principle": "unblock_bottleneck", "domain": "history", "split": "train", "text": "河道泥沙淤堵洪水暴涨沿岸危急，治水大臣没有盲目加高堤坝，而是精准挖通咽喉淤塞疏导分流，水患顿时平息航运畅通大安。"}
+{"id": "p4_tech_1", "principle": "unblock_bottleneck", "domain": "tech", "split": "train", "text": "整个微服务链路延迟飙升卡顿严重，工程师排查定位到全局锁单点堵塞，拆除瓶颈锁改为无锁队列后全链路立刻疏通提速大升。"}
+{"id": "p4_biz_1", "principle": "unblock_bottleneck", "domain": "business", "split": "train", "text": "工厂产能积压交付缓慢客户愤怒，主管查出审批签字环节严重卡壳堵塞，打通这一咽喉节点后产线流转顺畅效率大涨。"}
+{"id": "p4_life_1", "principle": "unblock_bottleneck", "domain": "nature_life", "split": "train", "text": "主干道车流拥堵停滞司机焦急，交警发现仅是出口一处故障车卡死通道，迅速清障打通出口后整条路瞬间顺畅提速。"}
+{"id": "p4_test_1", "principle": "unblock_bottleneck", "domain": "medicine", "split": "test", "premise": "患者血管局部狭窄堵塞供血不足胸闷危急，医生精准定位阻塞点植入支架撑开通道，", "outcome": "血流瞬间疏通恢复顺畅症状大减转安。"}
+
+{"id": "p5_hist_1", "principle": "small_crack_collapse", "domain": "history", "split": "train", "text": "大堤初期仅有一处细小蚁穴渗水无人警觉，日久裂缝暗自扩大蔓延失控，暴雨一至全堤溃决酿成惨痛大祸。"}
+{"id": "p5_tech_1", "principle": "small_crack_collapse", "domain": "tech", "split": "train", "text": "底层模块起初只有微小内存泄漏被长期忽视，运行数周泄漏持续扩散累积恶化，最终触发全节点崩溃服务瘫痪。"}
+{"id": "p5_biz_1", "principle": "small_crack_collapse", "domain": "business", "split": "train", "text": "起初只是个别门店服务偷工减料隐忧微小，总部放任不管导致乱象蔓延恶化，终致口碑崩盘客流锐减彻底失败。"}
+{"id": "p5_life_1", "principle": "small_crack_collapse", "domain": "nature_life", "split": "train", "text": "牙齿最初只有极小黑点轻痛毫不在意，拖延日久龋坏不断加深扩散恶化，最后引发剧痛感染整颗坏死。"}
+{"id": "p5_test_1", "principle": "small_crack_collapse", "domain": "engineering", "split": "test", "premise": "桥梁钢索最初仅现细微锈蚀裂纹未加修补，经年累月裂纹暗中扩展恶化，", "outcome": "重载通过时钢索骤然断裂引发垮塌惨剧。"}
+
+{"id": "p6_hist_1", "principle": "simplify_to_accelerate", "domain": "history", "split": "train", "text": "朝廷政令繁杂苛捐重重百姓苦不堪言，新政果断删减冗官废除繁文缛节轻装简政，此后国力轻快上升百业兴旺大喜。"}
+{"id": "p6_tech_1", "principle": "simplify_to_accelerate", "domain": "tech", "split": "train", "text": "代码库层层嵌套依赖沉重编译极慢，重构时大刀阔斧删掉冗余抽象剥离历史包袱，模块瞬间轻简清晰运行飞快效率大升。"}
+{"id": "p6_biz_1", "principle": "simplify_to_accelerate", "domain": "business", "split": "train", "text": "产品功能臃肿界面混乱用户抱怨连连，团队痛下决心砍掉冗余菜单化繁为简聚焦核心，体验清爽顺手口碑迅速飙升。"}
+{"id": "p6_life_1", "principle": "simplify_to_accelerate", "domain": "nature_life", "split": "train", "text": "行囊塞满杂物沉重无比爬山举步维艰，他果断丢弃多余负担只留必需品轻装简行，步履顿时轻快迅速登顶大乐。"}
+{"id": "p6_test_1", "principle": "simplify_to_accelerate", "domain": "research", "split": "test", "premise": "实验流程步骤繁琐参数冗余耗时长且易错，课题组大胆删减多余环节剥离无关变量轻装简化，", "outcome": "实验顿时清晰高效准确率大升顺利成功。"}
+
+{"id": "p7_hist_1", "principle": "leverage_balance_weak_beats_strong", "domain": "history", "split": "train", "text": "孤军弱小面临霸主大军压境危机重重，谋士出使联合周边诸侯分化敌营借力制衡，终以弱胜强稳固基业转危为安。"}
+{"id": "p7_tech_1", "principle": "leverage_balance_weak_beats_strong", "domain": "tech", "split": "train", "text": "小团队单打独斗难敌封闭商业巨兽压力巨大，他们开源协议联合上下游社区借势共建生态，借力破局反超巨头稳步壮大。"}
+{"id": "p7_biz_1", "principle": "leverage_balance_weak_beats_strong", "domain": "business", "split": "train", "text": "弱势新品牌遭垄断大厂封杀处境艰难，负责人联手多家区域渠道商结盟借力制衡，成功打破封锁稳住阵地实现反超。"}
+{"id": "p7_life_1", "principle": "leverage_balance_weak_beats_strong", "domain": "nature_life", "split": "train", "text": "巨石沉重单凭人力硬推纹丝不动令人气馁，工匠支起杠杆借用支点巧力撬动，四两拨千斤轻松挪开化险为夷。"}
+{"id": "p7_test_1", "principle": "leverage_balance_weak_beats_strong", "domain": "diplomacy", "split": "test", "premise": "弱小城邦面对邻国强权逼迫孤立无援处境危急，使者奔走联合多国缔结互助盟约借力制衡，", "outcome": "强敌投鼠忌器退兵城邦转危为安稳固长存。"}
+
+{"id": "p8_hist_1", "principle": "overextend_dilute_fail", "domain": "history", "split": "train", "text": "初期小胜后主帅贪功冒进同时多线出击分兵四处，战线拉长补给断绝兵力分散疲弱，遭敌各个击破全线溃败。"}
+{"id": "p8_tech_1", "principle": "overextend_dilute_fail", "domain": "tech", "split": "train", "text": "单机服务运行平稳后团队盲目贪大强拆上百个微服务，资源过度分散运维混乱开销暴增，最终系统处处故障体验骤降失败。"}
+{"id": "p8_biz_1", "principle": "overextend_dilute_fail", "domain": "business", "split": "train", "text": "主业刚有起色老板盲目扩张同时跨界铺开十个新项目，资金严重分散失控入不敷出，拖垮根基全线亏损崩盘。"}
+{"id": "p8_life_1", "principle": "overextend_dilute_fail", "domain": "nature_life", "split": "train", "text": "刚有进步便贪多求全同时报了八门课程精力分散，每天疲惫不堪顾此失彼，最后门门落空成绩下滑灰心丧气。"}
+{"id": "p8_test_1", "principle": "overextend_dilute_fail", "domain": "agriculture", "split": "test", "premise": "果园初见丰收果农贪多盲目密植且同时扩种十种陌生作物，水肥人力极度分散失控，", "outcome": "果树营养不良病虫蔓延最终大幅减产亏本失败。"}
