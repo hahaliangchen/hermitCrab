@@ -1,4 +1,5 @@
 mod bezier;
+mod breathing_relation;
 mod engine;
 mod logic_bezier;
 mod math3d;
@@ -895,6 +896,7 @@ fn main() {
         "ingest" => run_ingest(&args[2..]),
         "query" => run_query(&args[2..]),
         "eval-logiqa" => run_eval_logiqa(&args[2..]),
+        "test-breathing" => breathing_relation::run_phase1_verification(),
         "eval-bezier-layers" => {
             let mut dir = PathBuf::from("outputs/rust_rag_brain_1m");
             let mut train = PathBuf::from("data/logic_open/train_zh.txt");
