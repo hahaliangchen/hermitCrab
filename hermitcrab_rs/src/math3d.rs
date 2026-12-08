@@ -197,6 +197,7 @@ pub fn rodrigues_so3(axis_in: [f64; 3], angle: f64) -> [[f64; 3]; 3] {
 }
 
 /// Deterministic fast SplitMix64 PRNG for zero-dependency reproducible orthogonal space init.
+#[derive(Clone)]
 pub struct FastRng {
     state: u64,
 }

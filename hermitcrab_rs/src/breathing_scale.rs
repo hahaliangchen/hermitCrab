@@ -468,6 +468,7 @@ impl DilatedBreathingAtom {
 // Part 2: 3-Layer Dilated Breathing Tree Engine (`H=16 (48D)` -> `H=64 (192D)`)
 // ============================================================================
 
+#[derive(Clone)]
 pub struct DilatedBreathingTree {
     pub num_atoms: usize,
     pub word_to_id: FxHashMap<String, u32>,
@@ -477,7 +478,7 @@ pub struct DilatedBreathingTree {
     pub dead_zone_tau: f64,
     pub total_steps: u64,
     pub dead_zone_skipped: u64,
-    rng: FastRng,
+    pub rng: FastRng,
 }
 
 #[derive(Clone)]
@@ -765,7 +766,7 @@ impl DilatedBreathingTree {
         self.apply_parallel_results(results, lr, 3.0);
     }
 
-    fn apply_parallel_results(
+    pub fn apply_parallel_results(
         &mut self,
         results: Vec<(bool, Vec<DilatedAtomGrads>, FxHashMap<usize, [f64; 3]>)>,
         lr: f64,
@@ -958,6 +959,122 @@ impl DilatedBreathingTree {
         }
         (100.0 * ok as f64 / qs.len().max(1) as f64, ok, by_t)
     }
+
+    pub fn save_binary(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{BufWriter, Write};
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut w = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
+        w.write_all(b"HCBT01")?;
+        w.write_all(&(self.num_atoms as u32).to_le_bytes())?;
+        w.write_all(&self.dead_zone_tau.to_le_bytes())?;
+        w.write_all(&(self.id_to_word.len() as u32).to_le_bytes())?;
+        for s in &self.id_to_word {
+            let b = s.as_bytes();
+            w.write_all(&(b.len() as u16).to_le_bytes())?;
+            w.write_all(b)?;
+        }
+        let write_f64 = |w: &mut BufWriter<File>, v: f64| -> std::io::Result<()> {
+            w.write_all(&v.to_le_bytes())
+        };
+        for a in &self.atoms {
+            for p in 0..K_SLOTS {
+                for r in 0..3 { write_f64(&mut w, a.persp_q[p][r])?; }
+                for r in 0..3 { write_f64(&mut w, a.l1_down[p][r])?; }
+                write_f64(&mut w, a.l1_bias[p])?;
+                for r in 0..3 { write_f64(&mut w, a.l1_up[p][r])?; }
+                for r in 0..3 { write_f64(&mut w, a.l2_up[p][r])?; }
+                for r in 0..3 { write_f64(&mut w, a.l3_up[p][r])?; }
+            }
+            for r in 0..3 { write_f64(&mut w, a.l2_down_anc[r])?; }
+            write_f64(&mut w, a.l2_down_bias)?;
+            for r in 0..3 { write_f64(&mut w, a.l3_down_anc[r])?; }
+            write_f64(&mut w, a.l3_down_bias)?;
+            for r in 0..3 {
+                for c in 0..3 { write_f64(&mut w, a.w_fwd_1[r][c])?; }
+                for c in 0..3 { write_f64(&mut w, a.w_fwd_2[r][c])?; }
+            }
+        }
+        for v in &self.word_atoms {
+            write_f64(&mut w, v[0])?;
+            write_f64(&mut w, v[1])?;
+            write_f64(&mut w, v[2])?;
+        }
+        w.flush()?;
+        Ok(())
+    }
+
+    pub fn load_binary(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::io::Read;
+        let mut r = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+        let mut magic = [0u8; 6];
+        r.read_exact(&mut magic)?;
+        if &magic != b"HCBT01" {
+            return Err("Invalid HCBT01 backbone checkpoint".into());
+        }
+        let read_u32 = |r: &mut BufReader<File>| -> std::io::Result<u32> {
+            let mut b = [0u8; 4]; r.read_exact(&mut b)?; Ok(u32::from_le_bytes(b))
+        };
+        let read_u16 = |r: &mut BufReader<File>| -> std::io::Result<u16> {
+            let mut b = [0u8; 2]; r.read_exact(&mut b)?; Ok(u16::from_le_bytes(b))
+        };
+        let read_f64 = |r: &mut BufReader<File>| -> std::io::Result<f64> {
+            let mut b = [0u8; 8]; r.read_exact(&mut b)?; Ok(f64::from_le_bytes(b))
+        };
+        let num_atoms = read_u32(&mut r)? as usize;
+        let dead_zone_tau = read_f64(&mut r)?;
+        let vocab_n = read_u32(&mut r)? as usize;
+        let mut id_to_word = Vec::with_capacity(vocab_n);
+        let mut word_to_id = FxHashMap::default();
+        word_to_id.reserve(vocab_n);
+        for i in 0..vocab_n {
+            let len = read_u16(&mut r)? as usize;
+            let mut sb = vec![0u8; len];
+            r.read_exact(&mut sb)?;
+            let s = String::from_utf8(sb)?;
+            word_to_id.insert(s.clone(), i as u32);
+            id_to_word.push(s);
+        }
+        let mut rng = FastRng::new(987654);
+        let mut atoms = Vec::with_capacity(num_atoms);
+        for _ in 0..num_atoms {
+            let mut a = DilatedBreathingAtom::new(&mut rng);
+            for p in 0..K_SLOTS {
+                for row in 0..3 { a.persp_q[p][row] = read_f64(&mut r)?; }
+                for row in 0..3 { a.l1_down[p][row] = read_f64(&mut r)?; }
+                a.l1_bias[p] = read_f64(&mut r)?;
+                for row in 0..3 { a.l1_up[p][row] = read_f64(&mut r)?; }
+                for row in 0..3 { a.l2_up[p][row] = read_f64(&mut r)?; }
+                for row in 0..3 { a.l3_up[p][row] = read_f64(&mut r)?; }
+            }
+            for row in 0..3 { a.l2_down_anc[row] = read_f64(&mut r)?; }
+            a.l2_down_bias = read_f64(&mut r)?;
+            for row in 0..3 { a.l3_down_anc[row] = read_f64(&mut r)?; }
+            a.l3_down_bias = read_f64(&mut r)?;
+            for row in 0..3 {
+                for col in 0..3 { a.w_fwd_1[row][col] = read_f64(&mut r)?; }
+                for col in 0..3 { a.w_fwd_2[row][col] = read_f64(&mut r)?; }
+            }
+            a.sync_mode_rooms_from_pretrained();
+            atoms.push(a);
+        }
+        let mut word_atoms = Vec::with_capacity(vocab_n * num_atoms);
+        for _ in 0..(vocab_n * num_atoms) {
+            word_atoms.push([read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?]);
+        }
+        Ok(Self {
+            num_atoms,
+            word_to_id,
+            id_to_word,
+            word_atoms,
+            atoms,
+            dead_zone_tau,
+            total_steps: 0,
+            dead_zone_skipped: 0,
+            rng,
+        })
+    }
 }
 
 // ============================================================================
@@ -1018,7 +1135,7 @@ fn verify_3layer_gradients() -> f64 {
     max_err
 }
 
-fn tokenize_ordered(jieba: &Jieba, text: &str) -> Vec<String> {
+pub fn tokenize_ordered(jieba: &Jieba, text: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(MAX_T);
     for raw in jieba.cut(text, false) {
         let t = raw.trim();
@@ -1048,7 +1165,7 @@ fn split_clean_clauses(text: &str) -> Vec<String> {
 }
 
 /// Stream up to ~700,000+ real 3-clause trajectories across ALL our 1.26 GB local Chinese corpora (including Wikipedia CN!)
-fn load_massive_triples(max_triples: usize) -> Vec<(String, String, String)> {
+pub fn load_massive_triples(max_triples: usize) -> Vec<(String, String, String)> {
     let mut triples = Vec::with_capacity(max_triples);
 
     // 1. JSONL / TXT sources
@@ -1150,7 +1267,7 @@ fn load_massive_triples(max_triples: usize) -> Vec<(String, String, String)> {
     triples
 }
 
-fn eval_probes(eng: &DilatedBreathingTree, jieba: &Jieba, tag: &str) {
+pub fn eval_probes(eng: &DilatedBreathingTree, jieba: &Jieba, tag: &str) {
     let lift = |s: &str| -> DilatedClauseCache {
         eng.lift_clause(&eng.lookup_tokens(&tokenize_ordered(jieba, s)))
     };

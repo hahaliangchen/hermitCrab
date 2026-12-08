@@ -1,4 +1,5 @@
 mod bezier;
+mod breathing_cross;
 mod breathing_relation;
 mod breathing_scale;
 mod breathing_v3;
@@ -901,6 +902,7 @@ fn main() {
         "test-breathing" => breathing_relation::run_phase1_verification(),
         "test-breathing-v3" => breathing_v3::run_v3_verification(),
         "test-scale" => breathing_scale::run_scale_verification(),
+        "test-cross" => breathing_cross::run_cross_verification(),
         "eval-bezier-layers" => {
             let mut dir = PathBuf::from("outputs/rust_rag_brain_1m");
             let mut train = PathBuf::from("data/logic_open/train_zh.txt");
