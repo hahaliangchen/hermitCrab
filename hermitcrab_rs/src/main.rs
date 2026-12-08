@@ -7,6 +7,7 @@ mod breathing_v3;
 mod breathing_v6;
 mod breathing_v7;
 mod breathing_v8;
+mod breathing_v9;
 mod engine;
 mod logic_bezier;
 mod math3d;
@@ -911,6 +912,7 @@ fn main() {
         "test-v6" => breathing_v6::run_v6_verification(),
         "test-v7" => breathing_v7::run_v7_verification(),
         "test-v8" => breathing_v8::run_v8_verification(),
+        "test-v9" => breathing_v9::run_v9_verification(),
         "eval-bezier-layers" => {
             let mut dir = PathBuf::from("outputs/rust_rag_brain_1m");
             let mut train = PathBuf::from("data/logic_open/train_zh.txt");
