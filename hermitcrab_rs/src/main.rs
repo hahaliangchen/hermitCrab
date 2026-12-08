@@ -10,9 +10,14 @@ mod breathing_v8;
 mod breathing_v9;
 mod breathing_v10;
 mod breathing_v11;
+mod dialogue_memory_v2;
+mod dialogue_teacher;
 mod engine;
+mod hermitcrab_v3_unified;
+mod human_onion;
 mod logic_bezier;
 mod math3d;
+mod onion_3x9;
 mod sensory;
 mod sqlite_rag;
 
@@ -918,6 +923,11 @@ fn main() {
         "test-v10" => breathing_v10::run_v10_verification(),
         "test-v10-floors" => breathing_v10::run_v10_floors_only(),
         "test-v11" => breathing_v11::run_v11_verification(),
+        "test-onion" => onion_3x9::run_onion_verification(),
+        "test-human-onion" => human_onion::run_human_onion_verification(),
+        "test-dialogue" => dialogue_teacher::run_dialogue_teacher_verification(),
+        "test-dialogue-v2" => dialogue_memory_v2::run_dialogue_v2_verification(),
+        "test-unified" => hermitcrab_v3_unified::run_unified_v3_verification(),
         "eval-bezier-layers" => {
             let mut dir = PathBuf::from("outputs/rust_rag_brain_1m");
             let mut train = PathBuf::from("data/logic_open/train_zh.txt");
