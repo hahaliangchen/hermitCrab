@@ -193,7 +193,7 @@ pub struct CrossQuestion {
     pub eval_qt: &'static str,           // STRICTLY for post-hoc breakdown reporting ONLY! Never seen by model!
 }
 
-fn load_logiqa_cross(
+pub fn load_logiqa_cross(
     p: &str,
     bb: &mut DilatedBreathingTree,
     jieba: &Jieba,
@@ -336,7 +336,7 @@ fn load_logiqa_cross(
 
 /// Mask passage completely (Option-Only Blind Control!) to measure how much accuracy is true
 /// `Passage ⊗ Option` reasoning vs any Option/Question-only prior!
-fn mask_passage_control(qs: &[CrossQuestion]) -> Vec<CrossQuestion> {
+pub fn mask_passage_control(qs: &[CrossQuestion]) -> Vec<CrossQuestion> {
     qs.iter()
         .map(|q| {
             let mut m = q.clone();
@@ -1828,7 +1828,7 @@ fn verify_cross_gradients() -> f64 {
 // Part 4: Full Phase 4 Experiment Runner (`hermitcrab_rs test-cross`)
 // ============================================================================
 
-fn eval_selfsup_val(m: &DilatedBreathingTree, slice: &[(Vec<u32>, Vec<u32>, Vec<u32>)]) -> (f64, f64, f64) {
+pub fn eval_selfsup_val(m: &DilatedBreathingTree, slice: &[(Vec<u32>, Vec<u32>, Vec<u32>)]) -> (f64, f64, f64) {
     let vn = slice.len().min(2000);
     let stats: Vec<(usize, usize, usize)> = (0..vn)
         .into_par_iter()
@@ -1867,7 +1867,7 @@ fn eval_selfsup_val(m: &DilatedBreathingTree, slice: &[(Vec<u32>, Vec<u32>, Vec<
     (100.0 * ok4 as f64 / fvn, 100.0 * oko as f64 / fvn, 100.0 * dz as f64 / fvn)
 }
 
-fn format_breakdown(by_t: &BTreeMap<&'static str, (usize, usize)>) -> String {
+pub fn format_breakdown(by_t: &BTreeMap<&'static str, (usize, usize)>) -> String {
     by_t.iter()
         .map(|(k, (c, n))| format!("{}={:.1}%({}/{})", k, 100.0 * *c as f64 / (*n).max(1) as f64, c, n))
         .collect::<Vec<_>>()
