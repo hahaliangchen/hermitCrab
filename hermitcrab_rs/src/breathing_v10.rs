@@ -2815,3 +2815,163 @@ pub fn run_v10_verification() -> Result<(), Box<dyn std::error::Error>> {
     eval_probes(&bb, &jieba, "Phase 10 Final 2-Axis Plan A Backbone");
     Ok(())
 }
+
+/// Fast Stage-3-only continuation from cached FROZEN Phase 10 Stage-1 2-Axis Plan A foundation:
+/// Lets Dynamic Vertical Floors grow organically up to 12 floors with strict `+0.25%` Dev auto-stop,
+/// `0.0000000000` frozen drift verification, and Adaptive Moving-Frame Bézier Early-Exit Audit!
+pub fn run_v10_floors_only() -> Result<(), Box<dyn std::error::Error>> {
+    let v10_bb_ckpt = Path::new("outputs/v10_192d_bb.bin");
+    let v10_m_ckpt = Path::new("outputs/v10_192d_model.bin");
+    let tl = Instant::now();
+    let mut bb = DilatedBreathingTree::load_binary(v10_bb_ckpt)?;
+    let model_nli = CrossSpaceModelV10::load_binary(v10_m_ckpt)?;
+    let num_atoms = bb.num_atoms;
+    let jieba = Jieba::new();
+    println!("================================================================================");
+    println!(" Phase 10 Stage 3 Extended: Uncapped Dynamic Vertical Floor Growth (Floor 1..=12)");
+    println!(
+        " Loaded FROZEN 2-Axis Plan A Foundation ({} words, 192D) in {:.2}s | {:.1} KB/floor",
+        bb.id_to_word.len(),
+        tl.elapsed().as_secs_f64(),
+        ((num_atoms * FloorAtom::NUM_PARAMS + 1) * 8) as f64 / 1024.0
+    );
+    println!("================================================================================");
+
+    let tr_items = load_full_logiqa("data/logic_open/train_zh.txt", &mut bb, &jieba);
+    let dev_items = load_full_logiqa("data/logic_open/dev_zh.txt", &mut bb, &jieba);
+    let te_items = load_full_logiqa("data/logic_open/test_zh.txt", &mut bb, &jieba);
+    let tr_q = load_logiqa_cross("data/logic_open/train_zh.txt", &mut bb, &jieba, true);
+    let dev_q = load_logiqa_cross("data/logic_open/dev_zh.txt", &mut bb, &jieba, true);
+    let te_q = load_logiqa_cross("data/logic_open/test_zh.txt", &mut bb, &jieba, true);
+
+    let build_v10_gs = |q: &CrossQuestion, item: &FullLogiqaItemV10, bb_ref: &DilatedBreathingTree, m_ref: &CrossSpaceModelV10| -> GroundState {
+        let mut gs = DynamicFloorTower::build_ground_state(bb_ref, q);
+        let (_, _, d_all, probs, _, _) = m_ref.forward_and_backward_mc(
+            bb_ref, &item.pas_toks, &item.qo_toks, item.ans, 0.0, 0.0, 0, 0.0, false, false,
+        );
+        let h_n = bb_ref.num_atoms;
+        let m_old = gs.m_clauses;
+        let s_new = m_old + 3;
+        let mut x_new = vec![vec![vec![[0.0; 3]; h_n]; s_new]; 4];
+        for k in 0..4 {
+            let pol = probs[k][1] - probs[k][2];
+            let con = probs[k][2];
+            for h in 0..h_n {
+                for mi in 0..m_old { x_new[k][mi][h] = gs.x0[k][mi][h]; }
+                x_new[k][m_old][h] = d_all[k][h];
+                x_new[k][m_old + 1][h] = gs.x0[k][m_old][h];
+                x_new[k][m_old + 2][h] = gs.x0[k][m_old + 1][h];
+                gs.b0[k][h] = d_all[k][h];
+                gs.tok_o2p[k][h] = 0.5 * gs.tok_o2p[k][h] + 0.5 * pol;
+                gs.tok_gap[k][h] = 0.5 * gs.tok_gap[k][h] + 0.5 * con;
+            }
+        }
+        gs.m_clauses = m_old + 1;
+        gs.x0 = x_new;
+        gs
+    };
+
+    let t_fl = Instant::now();
+    let tr_gs: Vec<GroundState> = tr_q.par_iter().zip(tr_items.par_iter()).map(|(q, it)| build_v10_gs(q, it, &bb, &model_nli)).collect();
+    let dev_gs: Vec<GroundState> = dev_q.par_iter().zip(dev_items.par_iter()).map(|(q, it)| build_v10_gs(q, it, &bb, &model_nli)).collect();
+    let te_gs: Vec<GroundState> = te_q.par_iter().zip(te_items.par_iter()).map(|(q, it)| build_v10_gs(q, it, &bb, &model_nli)).collect();
+    let tr_ev: Vec<(&GroundState, usize, &'static str)> = tr_gs[..2000].iter().zip(tr_q[..2000].iter()).map(|(g, q)| (g, q.ans, q.eval_qt)).collect();
+    let dev_ev: Vec<(&GroundState, usize, &'static str)> = dev_gs.iter().zip(dev_q.iter()).map(|(g, q)| (g, q.ans, q.eval_qt)).collect();
+    let te_ev: Vec<(&GroundState, usize, &'static str)> = te_gs.iter().zip(te_q.iter()).map(|(g, q)| (g, q.ans, q.eval_qt)).collect();
+    println!("  Ground states built in {:.1}s (train={}, dev={}, blind test={})\n", t_fl.elapsed().as_secs_f64(), tr_q.len(), dev_q.len(), te_q.len());
+
+    let mut tower = DynamicFloorTower::new(num_atoms, 0.15, 20261099);
+    let mut frozen_cks: Vec<f64> = Vec::new();
+    let mut best_t_dev = 0.0f64;
+    let mut best_tower = tower.clone();
+    let mut no_imp_streak = 0usize;
+    let mut rng_f = FastRng::new(77777);
+    let mut bs_f = 1u64;
+    let all_i: Vec<usize> = (0..tr_gs.len()).collect();
+    let t_run = Instant::now();
+
+    for fl in 1..=12usize {
+        if fl > 1 {
+            frozen_cks = tower.floors.iter().map(|f| f.checksum()).collect();
+            tower.grow_new_floor();
+        }
+        let mut fb_dev = tower.eval_adaptive(&dev_ev, 2.0).0;
+        let mut fb_snap = tower.clone();
+        for ep in 0..8 {
+            let mut ord = all_i.clone();
+            for i in (1..ord.len()).rev() {
+                let j = (rng_f.next_u64() as usize) % (i + 1);
+                ord.swap(i, j);
+            }
+            let lr = if ep < 4 { 0.0028 } else { 0.0010 };
+            let mut idx = 0;
+            while idx < ord.len() {
+                let end = (idx + 32).min(ord.len());
+                let batch: Vec<(&GroundState, usize)> = ord[idx..end].iter().map(|&k| (&tr_gs[k], tr_q[k].ans)).collect();
+                tower.train_top_floor_batch(&batch, lr, 0.018, 0.25, 0.04, bs_f);
+                bs_f += 1;
+                idx = end;
+            }
+            let (da, _, _, _, _, _) = tower.eval_adaptive(&dev_ev, 2.0);
+            if da > fb_dev { fb_dev = da; fb_snap = tower.clone(); }
+        }
+        tower = fb_snap;
+        let mut md = 0.0f64;
+        for (fi, &ck) in frozen_cks.iter().enumerate() {
+            md = md.max((tower.floors[fi].checksum() - ck).abs());
+        }
+        let (tra, _, _, _, _, _) = tower.eval_adaptive(&tr_ev, 2.0);
+        let (ta, tok, tbt, _, _, _) = tower.eval_adaptive(&te_ev, 2.0);
+        println!(
+            "  ==> [Floor {:2} | {:5.1}s] Train={:5.2}% | Dev={:5.2}% | Blind Test={}/{} = {:5.2}% | Gap(Dev-Te)={:+.2}% | Drift={:.10}",
+            fl, t_run.elapsed().as_secs_f64(), tra, fb_dev, tok, te_q.len(), ta, fb_dev - ta, md
+        );
+        println!("      Breakdown: {}", format_breakdown(&tbt));
+
+        if fb_dev > best_t_dev + 0.25 || fl == 1 {
+            best_t_dev = fb_dev;
+            best_tower = tower.clone();
+            no_imp_streak = 0;
+        } else {
+            if fb_dev > best_t_dev {
+                best_t_dev = fb_dev;
+                best_tower = tower.clone();
+            }
+            no_imp_streak += 1;
+            if no_imp_streak >= 2 {
+                println!(
+                    "\n  >>> [AUTO-STOP GROWTH] {} consecutive floors lacked >= +0.25% real Dev gain (Best Dev={:.2}%). Natural Tower Height = {} Floors! <<<",
+                    no_imp_streak, best_t_dev, best_tower.floors.len()
+                );
+                break;
+            }
+        }
+    }
+
+    println!("\n================================================================================");
+    println!(" Adaptive Moving-Frame Bézier Early-Exit Audit (Best Tower = {} Floors, 1,594 Blind Qs)", best_tower.floors.len());
+    println!("================================================================================");
+    for tau in [0.10, 0.16, 0.24, 0.35, 2.00] {
+        let (acc, ok, bt, ecnt, eok, avg_d) = best_tower.eval_adaptive(&te_ev, tau);
+        let dist: Vec<String> = ecnt
+            .iter()
+            .zip(eok.iter())
+            .enumerate()
+            .map(|(fi, (&cnt, &cok))| {
+                let pct = 100.0 * cnt as f64 / te_q.len().max(1) as f64;
+                let a = if cnt > 0 { 100.0 * cok as f64 / cnt as f64 } else { 0.0 };
+                format!("F{}:{:.1}%(acc={:.1}%)", fi + 1, pct, a)
+            })
+            .collect();
+        let mode_lbl = if tau > 1.0 { "Full Tower  ".to_string() } else { format!("EarlyExit<{:.2}", tau) };
+        println!(
+            "  [{}] Test={:5.2}% ({:3}/{}) | AvgDepth={:.2} | {}",
+            mode_lbl, acc, ok, te_q.len(), avg_d, dist.join(" | ")
+        );
+        if tau > 1.0 {
+            println!("      Final Best-Tower Breakdown: {}", format_breakdown(&bt));
+        }
+    }
+
+    Ok(())
+}
