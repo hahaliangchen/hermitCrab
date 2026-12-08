@@ -126,3 +126,13 @@ raw_logits, filtered_logits, info = filtered_prediction(
 python visualize_heads.py
 ```
 这将会为一句示例文本绘制出 Attention 热力图，展示每对 Token 之间的连接强度。
+
+---
+
+## 版权与许可协议（Dual License）
+
+**Copyright © 2026 [hahaliangchen](https://github.com/hahaliangchen). All rights reserved.**
+
+本项目采用 **「GNU AGPL-3.0 + 商业授权」双协议**：
+- **开源使用**：遵循 [LICENSE](LICENSE)（GNU AGPL-3.0）与 [NOTICE](NOTICE)；任何基于本项目修改并对外/对内提供网络或服务端部署的版本，均须按 AGPL-3.0 公开对应源码并保留原始版权声明。
+- **企业闭源 / 商业授权**：如需闭源集成、商业交付或免除 AGPL-3.0 开源义务用于企业内部系统，请参阅 [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) 并联系版权人获取书面商业授权。
