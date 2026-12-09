@@ -669,8 +669,65 @@ fn graduate_grade1_and_2() -> Result<Grade12Bundle, Box<dyn std::error::Error>> 
 // 6. Main Grade 3 Continuous School Runner (`hermitcrab_rs test-grade3`)
 // ============================================================================
 
-pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
-    let t0 = Instant::now();
+use crate::school_grade1::course4b_exam;
+use crate::school_grade2::{course6_exam, course8_exam};
+
+pub(crate) const G3_RECITE: &[(&str, &str)] = &[
+        ("大青树 小学", "大青树"),
+        ("卖火柴 小女孩", "卖火柴"),
+        ("牛肚子 旅行", "牛肚子"),
+        ("倒不了 老屋", "老屋"),
+        ("胡萝卜 先生 长胡子", "胡萝卜"),
+        ("富饶 西沙群岛", "西沙群岛"),
+        ("海滨小城 广东", "海滨小城"),
+        ("司马光 宋史", "司马光"),
+        ("白桦树 灰雀 胸脯", "灰雀"),
+        ("长方形 对边 相等", "长方形"),
+        ("花坛 周长 5米", "周长"),
+        ("分数 涂色 分数线", "分数"),
+    ];
+
+pub(crate) const G1_RECITE: &[(&str, &str)] = &[
+        ("影子 小黑狗", "影子"),
+        ("尾巴 好像 一把伞", "尾巴"),
+        ("黄牛 猫", "黄牛"),
+        ("乌鸦 找水喝", "乌鸦"),
+        ("小石子 瓶子里", "石子"),
+        ("水 渐渐 升高", "升高"),
+    ];
+
+pub(crate) const G2_RECITE: &[(&str, &str)] = &[
+        ("小蝌蚪 池塘 脑袋", "小蝌蚪"),
+        ("曹冲 七岁 大象", "曹冲"),
+        ("葫芦藤 绿叶 雪白", "葫芦"),
+        ("雪孩子 小白兔 着火", "雪孩子"),
+        ("狐假虎威 成语", "狐假虎威"),
+        ("乘法 口诀 除法", "除法"),
+    ];
+
+pub(crate) struct Grade123Bundle {
+    b12: Grade12Bundle,
+    pub(crate) frac_so3: CakeFractionSO3,
+    unit_bridge: UnitScaleBridge,
+    conj_enc: ClauseContrastEncoder,
+    g3_math_bridge: OpenVocabContextBridge,
+    l6_idx: usize,
+    l7_idx: usize,
+    l6_ck: f64,
+    l7_ck: f64,
+    frac_ck: f64,
+}
+
+impl Grade123Bundle {
+    pub(crate) fn brain(&self) -> &Grade1StudentBrain { &self.b12.brain }
+    pub(crate) fn brain_mut(&mut self) -> &mut Grade1StudentBrain { &mut self.b12.brain }
+    pub(crate) fn decimal(&self) -> &DecimalSO3 { &self.b12.dec_so3 }
+    pub(crate) fn room_boundaries(&self) -> [usize; 3] {
+        [self.b12.g1_snap.g1_rooms, self.b12.g2_rooms, self.brain().organ1.rooms.len()]
+    }
+}
+
+pub(crate) fn graduate_grade1_and_2_and_3() -> Result<Grade123Bundle, Box<dyn std::error::Error>> {
     println!("================================================================================");
     println!(" HermitCrab Elementary School — Grade 1 -> Grade 2 -> Grade 3 Continuous Growth");
     println!(" Textbooks: 统编《语文三上》+ 人教《数学三上》《数学三下》(继承一+二年级全脑零遗忘！)");
@@ -719,59 +776,6 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "  Grew Organ 1 dynamically: {} -> {} real textbook rooms (+{} G3 rooms) | Open Vocab: {} -> {} tokens",
         b12.g2_rooms, b12.brain.organ1.rooms.len(), g3_added, b12.g2_vocab, b12.brain.organ1.id_to_word.len()
-    );
-
-    let g3_recite = [
-        ("大青树 小学", "大青树"),
-        ("卖火柴 小女孩", "卖火柴"),
-        ("牛肚子 旅行", "牛肚子"),
-        ("倒不了 老屋", "老屋"),
-        ("胡萝卜 先生 长胡子", "胡萝卜"),
-        ("富饶 西沙群岛", "西沙群岛"),
-        ("海滨小城 广东", "海滨小城"),
-        ("司马光 宋史", "司马光"),
-        ("白桦树 灰雀 胸脯", "灰雀"),
-        ("长方形 对边 相等", "长方形"),
-        ("花坛 周长 5米", "周长"),
-        ("分数 涂色 分数线", "分数"),
-    ];
-    let g1_recite = [
-        ("影子 小黑狗", "影子"),
-        ("尾巴 好像 一把伞", "尾巴"),
-        ("黄牛 猫", "黄牛"),
-        ("乌鸦 找水喝", "乌鸦"),
-        ("小石子 瓶子里", "石子"),
-        ("水 渐渐 升高", "升高"),
-    ];
-    let g2_recite = [
-        ("小蝌蚪 池塘 脑袋", "小蝌蚪"),
-        ("曹冲 七岁 大象", "曹冲"),
-        ("葫芦藤 绿叶 雪白", "葫芦"),
-        ("雪孩子 小白兔 着火", "雪孩子"),
-        ("狐假虎威 成语", "狐假虎威"),
-        ("乘法 口诀 除法", "除法"),
-    ];
-    let eval_recite = |b: &Grade1StudentBrain, qs: &[(&str, &str)]| -> (usize, usize) {
-        let (mut r1, mut r3) = (0usize, 0usize);
-        for &(q, exp) in qs {
-            let hits = b.organ1.recall_top_k(q, 3);
-            if hits.first().map(|&(r, _)| b.organ1.rooms[r].text.contains(exp)).unwrap_or(false) { r1 += 1; }
-            if hits.iter().any(|&(r, _)| b.organ1.rooms[r].text.contains(exp)) { r3 += 1; }
-        }
-        (r1, r3)
-    };
-    let (g3_r1, g3_r3) = eval_recite(&b12.brain, &g3_recite);
-    let (_, g1_r3) = eval_recite(&b12.brain, &g1_recite);
-    let (_, g2_r3) = eval_recite(&b12.brain, &g2_recite);
-    println!(
-        "  ==> [Course 9 Exam] Grade-3 Recitation: Recall@1={}/{} ({:.1}%) | Recall@3={}/{} ({:.1}%)",
-        g3_r1, g3_recite.len(), 100.0 * g3_r1 as f64 / g3_recite.len() as f64,
-        g3_r3, g3_recite.len(), 100.0 * g3_r3 as f64 / g3_recite.len() as f64
-    );
-    println!(
-        "      [Grade 1+2 Memory Retention] G1 R@3={}/{} ({:.1}%) | G2 R@3={}/{} ({:.1}%)",
-        g1_r3, g1_recite.len(), 100.0 * g1_r3 as f64 / g1_recite.len() as f64,
-        g2_r3, g2_recite.len(), 100.0 * g2_r3 as f64 / g2_recite.len() as f64
     );
 
     // ========================================================================
@@ -873,54 +877,6 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("  [Course 10 Self-Discovered Conjunction Cues (ZERO hardcoding)]: {}", top_conj.join(", "));
 
-    // STRICTLY UNSEEN Blind Exam 10 (24 unseen raw Chinese multi-clause stories + ALIEN entities!)
-    let c10_blind: Vec<(&str, &str, usize)> = vec![
-        // Concessive `虽然...但是...`
-        ("虽然企鹅腿很短，但是企鹅游泳飞快", "企鹅游泳飞快", 1),
-        ("虽然企鹅腿很短，但是企鹅游泳飞快", "企鹅腿很短", 1),
-        ("虽然企鹅腿很短，但是企鹅游泳飞快", "企鹅游泳不飞快", 0),
-        ("虽然阿法克受伤，但是飞船安全着陆", "飞船安全着陆", 1),
-        ("虽然阿法克受伤，但是飞船安全着陆", "飞船没安全着陆", 0),
-        ("虽然西瓜个头小，但是瓜瓤甜如蜜糖", "瓜瓤不甜如蜜糖", 0),
-        ("虽然贝塔星遥远，但是信号清晰稳定", "信号清晰稳定", 1),
-        ("虽然贝塔星遥远，但是信号清晰稳定", "贝塔星遥远", 1),
-        // Causal `因为...所以...`
-        ("因为火箭燃料足，所以卫星顺利入轨", "卫星顺利入轨", 1),
-        ("因为火箭燃料足，所以卫星顺利入轨", "火箭燃料足", 1),
-        ("因为火箭燃料足，所以卫星顺利入轨", "卫星没顺利入轨", 0),
-        ("因为伽马风太大，所以风筝断线飘走", "风筝断线飘走", 1),
-        ("因为伽马风太大，所以风筝断线飘走", "风筝没断线飘走", 0),
-        ("因为冰川融化快，所以海面缓缓上升", "海面缓缓上升", 1),
-        ("因为电池充满电，所以机器人重新启动", "机器人没重新启动", 0),
-        ("因为土壤肥沃湿，所以竹笋迅速冒尖", "竹笋不迅速冒尖", 0),
-        // Adversative correction `不是...而是...` (Clause 1 = FALSE, Clause 2 = TRUE!)
-        ("不是企鹅摘西瓜，而是海豹摘走西瓜", "海豹摘走西瓜", 1),
-        ("不是企鹅摘西瓜，而是海豹摘走西瓜", "企鹅摘西瓜", 0),
-        ("不是阿法克修船，而是贝塔修好飞船", "贝塔修好飞船", 1),
-        ("不是阿法克修船，而是贝塔修好飞船", "阿法克修船", 0),
-        ("不是伽马丢钥匙，而是德尔塔丢钥匙", "德尔塔丢钥匙", 1),
-        ("不是伽马丢钥匙，而是德尔塔丢钥匙", "伽马丢钥匙", 0),
-        ("不是鲸鱼会飞翔，而是海鸥展翅飞翔", "海鸥展翅飞翔", 1),
-        ("不是鲸鱼会飞翔，而是海鸥展翅飞翔", "鲸鱼会飞翔", 0),
-    ];
-    let eval_c10_blind = |b: &Grade1StudentBrain| -> (usize, usize) {
-        let ok = c10_blind.iter().filter(|&&(p, h, gold)| b.predict_layer(l6_idx, conj_enc.encode_story(p, h).0).0 == gold).count();
-        (ok, c10_blind.len())
-    };
-    let (c10_ok, c10_tot) = eval_c10_blind(&b12.brain);
-    println!("  [Exam 10 Sample Raw-Chinese Conjunction Traces (Unseen + Alien Stories)]:");
-    for &(p, h, gold) in &[c10_blind[3], c10_blind[4], c10_blind[11], c10_blind[18], c10_blind[19], c10_blind[23]] {
-        let pred = b12.brain.predict_layer(l6_idx, conj_enc.encode_story(p, h).0).0;
-        println!(
-            "    「{}」 => 「{}」 | pred={} (gold={}) [{}]",
-            p, h, if pred == 1 { "成立" } else { "错误" }, if gold == 1 { "成立" } else { "错误" },
-            if pred == gold { "OK" } else { "MISS" }
-        );
-    }
-    println!(
-        "  ==> [Course 10 Blind Exam (Raw Chinese Conjunctions, Zero Hardcoding!)] {}/{} = {:.2}%",
-        c10_ok, c10_tot, 100.0 * c10_ok as f64 / c10_tot as f64
-    );
 
     // ========================================================================
     // COURSE 11: 数学·`CakeFractionSO3` 分数切圆群 + 多跳 `SO(3)` 单位换算桥！
@@ -940,24 +896,6 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
         frac_so3.step_angle_deg(3), frac_so3.step_angle_deg(4), frac_so3.step_angle_deg(5), frac_so3.step_angle_deg(8)
     );
 
-    let frac_add_cases = [
-        (1, 1, 3), (1, 2, 4), (2, 2, 5), (1, 4, 6), (2, 3, 7), (3, 4, 8),
-        (2, 5, 9), (1, 3, 5), (3, 2, 6), (4, 2, 7), (5, 2, 8), (4, 4, 9),
-    ];
-    let frac_add_ok = frac_add_cases.iter().filter(|&&(a, b, d)| frac_so3.add_same_denom(a, b, d) == a + b).count();
-
-    let frac_sub_cases = [
-        (1, 2), (1, 3), (2, 3), (1, 4), (3, 4), (2, 5), (3, 7), (3, 8), (5, 8), (4, 9),
-    ];
-    let frac_sub_ok = frac_sub_cases.iter().filter(|&&(a, d)| frac_so3.sub_from_whole(a, d) == d - a).count();
-
-    let frac_cmp_cases = [
-        (2, 3), (3, 5), (4, 7), (5, 8), (2, 9), (6, 3), (8, 4), (9, 5), (7, 2), (5, 5), (8, 6), (3, 9),
-    ];
-    let frac_cmp_ok = frac_cmp_cases.iter().filter(|&&(a, b)| {
-        let gold = if a < b { 1 } else if a > b { -1 } else { 0 };
-        frac_so3.compare_unit_fractions(a, b) == gold
-    }).count();
 
     // 11b: Multi-Hop Unit-Scale Bridge (taught ONLY 5 adjacent 1-hop textbook edges!)
     let mut unit_bridge = UnitScaleBridge::new();
@@ -966,34 +904,6 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
     unit_bridge.teach_unit_hop("厘米", "毫米", 10);
     unit_bridge.teach_unit_hop("时", "分", 60);
     unit_bridge.teach_unit_hop("分", "秒", 60);
-
-    // STRICTLY UNSEEN 2-Hop & 3-Hop Unit Conversions (NEVER taught directly -> composed via shared anchors on DecimalSO3!)
-    let unit_blind = [
-        (3usize, "米", "厘米", 300usize, 2usize),
-        (5, "米", "毫米", 5000, 3),
-        (7, "分米", "毫米", 700, 2),
-        (2, "时", "秒", 7200, 2),
-        (1, "时", "秒", 3600, 2),
-        (400, "厘米", "米", 4, 2),
-        (800, "毫米", "分米", 8, 2),
-        (3000, "毫米", "米", 3, 3),
-        (240, "分", "时", 4, 1),
-        (3600, "秒", "时", 1, 2),
-    ];
-    let unit_ok = unit_blind.iter().filter(|&&(v, fu, tu, gold, exp_hops)| {
-        matches!(unit_bridge.convert(&b12.dec_so3, v, fu, tu), Some((ans, hops)) if ans == gold && hops == exp_hops)
-    }).count();
-
-    println!(
-        "  ==> [Exam 11a CakeFractionSO3] Add={}/{} ({:.1}%) | 1-a/d={}/{} ({:.1}%) | Unit Compare (1/a vs 1/b)={}/{} ({:.1}%)",
-        frac_add_ok, frac_add_cases.len(), 100.0 * frac_add_ok as f64 / frac_add_cases.len() as f64,
-        frac_sub_ok, frac_sub_cases.len(), 100.0 * frac_sub_ok as f64 / frac_sub_cases.len() as f64,
-        frac_cmp_ok, frac_cmp_cases.len(), 100.0 * frac_cmp_ok as f64 / frac_cmp_cases.len() as f64
-    );
-    println!(
-        "  ==> [Exam 11b Multi-Hop Unit-Scale Bridge (2/3-Hop via Shared Anchors on DecimalSO3)] {}/{} = {:.1}%",
-        unit_ok, unit_blind.len(), 100.0 * unit_ok as f64 / unit_blind.len() as f64
-    );
 
     // ========================================================================
     // COURSE 12: 数学·原始中文三年级「周长 / 面积 / 倍数 / 多位数乘」应用题（Vertical Floor L7 `3x12` on L6！）
@@ -1053,6 +963,121 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
     let top_g3m: Vec<String> = g3m_norms.iter().take(8).map(|(k, n)| format!("{}({:.2})", k, n)).collect();
     println!("  [Course 12 Self-Discovered Grade-3 Math Cues (ZERO hardcoding)]: {}", top_g3m.join(", "));
 
+    Ok(Grade123Bundle { b12, frac_so3, unit_bridge, conj_enc, g3_math_bridge, l6_idx, l7_idx, l6_ck, l7_ck, frac_ck })
+}
+
+pub(crate) fn audit_grade123(graduate: &Grade123Bundle, trace: bool) -> [(&'static str, usize, usize); 11] {
+    let Grade123Bundle { b12, frac_so3, unit_bridge, conj_enc, g3_math_bridge, l6_idx, l7_idx, .. } = graduate;
+    let (l6_idx, l7_idx) = (*l6_idx, *l7_idx);
+
+    // STRICTLY UNSEEN Blind Exam 10 (24 unseen raw Chinese multi-clause stories + ALIEN entities!)
+    let c10_blind: Vec<(&str, &str, usize)> = vec![
+        // Concessive `虽然...但是...`
+        ("虽然企鹅腿很短，但是企鹅游泳飞快", "企鹅游泳飞快", 1),
+        ("虽然企鹅腿很短，但是企鹅游泳飞快", "企鹅腿很短", 1),
+        ("虽然企鹅腿很短，但是企鹅游泳飞快", "企鹅游泳不飞快", 0),
+        ("虽然阿法克受伤，但是飞船安全着陆", "飞船安全着陆", 1),
+        ("虽然阿法克受伤，但是飞船安全着陆", "飞船没安全着陆", 0),
+        ("虽然西瓜个头小，但是瓜瓤甜如蜜糖", "瓜瓤不甜如蜜糖", 0),
+        ("虽然贝塔星遥远，但是信号清晰稳定", "信号清晰稳定", 1),
+        ("虽然贝塔星遥远，但是信号清晰稳定", "贝塔星遥远", 1),
+        // Causal `因为...所以...`
+        ("因为火箭燃料足，所以卫星顺利入轨", "卫星顺利入轨", 1),
+        ("因为火箭燃料足，所以卫星顺利入轨", "火箭燃料足", 1),
+        ("因为火箭燃料足，所以卫星顺利入轨", "卫星没顺利入轨", 0),
+        ("因为伽马风太大，所以风筝断线飘走", "风筝断线飘走", 1),
+        ("因为伽马风太大，所以风筝断线飘走", "风筝没断线飘走", 0),
+        ("因为冰川融化快，所以海面缓缓上升", "海面缓缓上升", 1),
+        ("因为电池充满电，所以机器人重新启动", "机器人没重新启动", 0),
+        ("因为土壤肥沃湿，所以竹笋迅速冒尖", "竹笋不迅速冒尖", 0),
+        // Adversative correction `不是...而是...` (Clause 1 = FALSE, Clause 2 = TRUE!)
+        ("不是企鹅摘西瓜，而是海豹摘走西瓜", "海豹摘走西瓜", 1),
+        ("不是企鹅摘西瓜，而是海豹摘走西瓜", "企鹅摘西瓜", 0),
+        ("不是阿法克修船，而是贝塔修好飞船", "贝塔修好飞船", 1),
+        ("不是阿法克修船，而是贝塔修好飞船", "阿法克修船", 0),
+        ("不是伽马丢钥匙，而是德尔塔丢钥匙", "德尔塔丢钥匙", 1),
+        ("不是伽马丢钥匙，而是德尔塔丢钥匙", "伽马丢钥匙", 0),
+        ("不是鲸鱼会飞翔，而是海鸥展翅飞翔", "海鸥展翅飞翔", 1),
+        ("不是鲸鱼会飞翔，而是海鸥展翅飞翔", "鲸鱼会飞翔", 0),
+    ];
+    let eval_c10_blind = |b: &Grade1StudentBrain| -> (usize, usize) {
+        let ok = c10_blind.iter().filter(|&&(p, h, gold)| b.predict_layer(l6_idx, conj_enc.encode_story(p, h).0).0 == gold).count();
+        (ok, c10_blind.len())
+    };
+    let (c10_ok, c10_tot) = eval_c10_blind(&b12.brain);
+
+    if trace {
+
+    println!("  [Exam 10 Sample Raw-Chinese Conjunction Traces (Unseen + Alien Stories)]:");
+    for &(p, h, gold) in &[c10_blind[3], c10_blind[4], c10_blind[11], c10_blind[18], c10_blind[19], c10_blind[23]] {
+        let pred = b12.brain.predict_layer(l6_idx, conj_enc.encode_story(p, h).0).0;
+        println!(
+            "    「{}」 => 「{}」 | pred={} (gold={}) [{}]",
+            p, h, if pred == 1 { "成立" } else { "错误" }, if gold == 1 { "成立" } else { "错误" },
+            if pred == gold { "OK" } else { "MISS" }
+        );
+    }
+    println!(
+        "  ==> [Course 10 Blind Exam (Raw Chinese Conjunctions, Zero Hardcoding!)] {}/{} = {:.2}%",
+        c10_ok, c10_tot, 100.0 * c10_ok as f64 / c10_tot as f64
+    );
+
+
+    }
+
+    let frac_add_cases = [
+        (1, 1, 3), (1, 2, 4), (2, 2, 5), (1, 4, 6), (2, 3, 7), (3, 4, 8),
+        (2, 5, 9), (1, 3, 5), (3, 2, 6), (4, 2, 7), (5, 2, 8), (4, 4, 9),
+    ];
+    let frac_add_ok = frac_add_cases.iter().filter(|&&(a, b, d)| frac_so3.add_same_denom(a, b, d) == a + b).count();
+
+    let frac_sub_cases = [
+        (1, 2), (1, 3), (2, 3), (1, 4), (3, 4), (2, 5), (3, 7), (3, 8), (5, 8), (4, 9),
+    ];
+    let frac_sub_ok = frac_sub_cases.iter().filter(|&&(a, d)| frac_so3.sub_from_whole(a, d) == d - a).count();
+
+    let frac_cmp_cases = [
+        (2, 3), (3, 5), (4, 7), (5, 8), (2, 9), (6, 3), (8, 4), (9, 5), (7, 2), (5, 5), (8, 6), (3, 9),
+    ];
+    let frac_cmp_ok = frac_cmp_cases.iter().filter(|&&(a, b)| {
+        let gold = if a < b { 1 } else if a > b { -1 } else { 0 };
+        frac_so3.compare_unit_fractions(a, b) == gold
+    }).count();
+
+
+    // STRICTLY UNSEEN 2-Hop & 3-Hop Unit Conversions (NEVER taught directly -> composed via shared anchors on DecimalSO3!)
+    let unit_blind = [
+        (3usize, "米", "厘米", 300usize, 2usize),
+        (5, "米", "毫米", 5000, 3),
+        (7, "分米", "毫米", 700, 2),
+        (2, "时", "秒", 7200, 2),
+        (1, "时", "秒", 3600, 2),
+        (400, "厘米", "米", 4, 2),
+        (800, "毫米", "分米", 8, 2),
+        (3000, "毫米", "米", 3, 3),
+        (240, "分", "时", 4, 1),
+        (3600, "秒", "时", 1, 2),
+    ];
+    let unit_ok = unit_blind.iter().filter(|&&(v, fu, tu, gold, exp_hops)| {
+        matches!(unit_bridge.convert(&b12.dec_so3, v, fu, tu), Some((ans, hops)) if ans == gold && hops == exp_hops)
+    }).count();
+
+
+    if trace {
+
+    println!(
+        "  ==> [Exam 11a CakeFractionSO3] Add={}/{} ({:.1}%) | 1-a/d={}/{} ({:.1}%) | Unit Compare (1/a vs 1/b)={}/{} ({:.1}%)",
+        frac_add_ok, frac_add_cases.len(), 100.0 * frac_add_ok as f64 / frac_add_cases.len() as f64,
+        frac_sub_ok, frac_sub_cases.len(), 100.0 * frac_sub_ok as f64 / frac_sub_cases.len() as f64,
+        frac_cmp_ok, frac_cmp_cases.len(), 100.0 * frac_cmp_ok as f64 / frac_cmp_cases.len() as f64
+    );
+    println!(
+        "  ==> [Exam 11b Multi-Hop Unit-Scale Bridge (2/3-Hop via Shared Anchors on DecimalSO3)] {}/{} = {:.1}%",
+        unit_ok, unit_blind.len(), 100.0 * unit_ok as f64 / unit_blind.len() as f64
+    );
+
+    }
+
     // STRICTLY UNSEEN Blind Exam 12 (15 unseen raw Chinese Grade-3 word problems:
     //   unseen objects/alien words + 2/3-digit numbers like 14x9=126 & 124x3=372!)
     let c12_blind: Vec<(&str, usize)> = vec![
@@ -1073,7 +1098,9 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
         ("伽马星有72颗卫星，德尔塔星有9颗，伽马星是德尔塔星的几倍？", 8),
     ];
     let mut c12_ok = 0usize;
-    println!("  [Exam 12 Live Grade-3 Word-Problem Traces (Unseen Entities + 2/3-Digit DecimalSO3!)]:");
+
+    if trace { println!("  [Exam 12 Live Grade-3 Word-Problem Traces (Unseen Entities + 2/3-Digit DecimalSO3!)]:"); }
+
     for (qi, &(sent, gold)) in c12_blind.iter().enumerate() {
         let ctx = g3_math_bridge.encode_sentence(sent);
         let x9 = [ctx[0], ctx[1], ctx[2], ctx[0], ctx[1], ctx[2], 0.5, 0.5, 0.5];
@@ -1102,27 +1129,29 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
         };
         let hit = pred == gold;
         if hit { c12_ok += 1; }
-        if qi == 0 || qi == 2 || qi == 5 || qi == 7 || qi == 9 || qi == 12 || !hit {
+        if trace && (qi == 0 || qi == 2 || qi == 5 || qi == 7 || qi == 9 || qi == 12 || !hit) {
             println!(
                 "    Q{:02}: {} => SO(3) [{}] -> pred={} (gold={}) [{}]",
                 qi + 1, sent, tag, pred, gold, if hit { "OK" } else { "MISS" }
             );
         }
     }
+
+    if trace {
+
     println!(
         "  ==> [Course 12 Blind Exam (Raw Chinese Grade-3 Word Problems)] {}/{} = {:.2}%",
         c12_ok, c12_blind.len(), 100.0 * c12_ok as f64 / c12_blind.len() as f64
     );
 
-    // ========================================================================
-    // FINAL COMBINED GRADE 1 + GRADE 2 + GRADE 3 GRADUATION AUDIT (ZERO FORGETTING!)
-    // ========================================================================
+    }
+
     // Grade 1 re-audit
     let c2_blind = build_course2_blind_exam();
     let g1_c2_ok = c2_blind.iter().filter(|(ps, q, lbl)| active_memory_spatial_search(&b12.brain, b12.g1_snap.l1_idx, ps, q).0 == *lbl).count();
     let c3_blind = build_course3_blind_exam();
     let g1_c3_ok = c3_blind.iter().filter(|&&(x9, lbl)| b12.brain.predict_layer(b12.g1_snap.l2_idx, x9).0 == lbl).count();
-    let g1_c4b_sample = [("阿法克有9块贝塔石，又找到5块，现在一共有几块？", 14usize), ("现在是9时，过了5小时是几时？", 2)];
+    let g1_c4b_sample = course4b_exam();
     let g1_c4b_ok = g1_c4b_sample.iter().filter(|&&(sent, gold)| {
         let ctx = b12.brain.math_lang_bridge.encode_sentence(sent);
         let x9 = [ctx[0], ctx[1], ctx[2], ctx[0], ctx[1], ctx[2], 0.5, 0.5, 0.5];
@@ -1139,19 +1168,10 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
         pred == gold
     }).count();
 
-    // Grade 2 re-audit (Course 6 sample + Course 8 zero-shot ÷± sample)
-    let g2_c6_sample = [
-        ("阿法克把贝塔推倒了", "贝塔被阿法克推倒了", 1usize),
-        ("阿法克把贝塔推倒了", "贝塔把阿法克推倒了", 0),
-        ("机器人把火箭修好了", "机器人被火箭修好了", 0),
-        ("阿法克把贝塔推倒了", "贝塔没被阿法克推倒", 0),
-    ];
+    let g2_c6_sample = course6_exam();
     let g2_c6_ok = g2_c6_sample.iter().filter(|&&(p, h, g)| b12.brain.predict_layer(b12.l4_idx, b12.pair_enc.encode_pair(p, h).0).0 == g).count();
-    let g2_c8_sample = [
-        ("有56个西瓜，平均分给7只企鹅，每只又买来6个，现在一共有几个？", 14usize),
-        ("有63颗伽马果，平均分给9只企鹅，每只吃掉了3颗，还剩几颗？", 4),
-    ];
-    let g2_c8_ok = g2_c8_sample.iter().filter(|&&(sent, gold)| {
+    let g2_c8_sample: Vec<_> = course8_exam().into_iter().filter(|case| case.2).collect();
+    let g2_c8_ok = g2_c8_sample.iter().filter(|&&(sent, gold, _)| {
         let (s1, s2) = split_two_step_clauses(sent);
         let c1 = b12.step1_bridge.encode_sentence(&s1);
         let op1 = b12.brain.predict_layer(b12.l5a_idx, [c1[0], c1[1], c1[2], c1[0], c1[1], c1[2], 0.5, 0.5, 0.5]).0;
@@ -1167,6 +1187,47 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
         else if op2 == 2 { pv = b12.dec_so3.sub_steps(pv, nums[2]); }
         b12.dec_so3.decode_num(pv) == gold
     }).count();
+
+    [("C2", g1_c2_ok, c2_blind.len()), ("C3", g1_c3_ok, c3_blind.len()),
+        ("C4b", g1_c4b_ok, g1_c4b_sample.len()), ("C6", g2_c6_ok, g2_c6_sample.len()),
+        ("C8 ÷±", g2_c8_ok, g2_c8_sample.len()), ("C10", c10_ok, c10_tot),
+        ("C11a add", frac_add_ok, frac_add_cases.len()), ("C11a inverse", frac_sub_ok, frac_sub_cases.len()),
+        ("C11a compare", frac_cmp_ok, frac_cmp_cases.len()), ("C11b", unit_ok, unit_blind.len()),
+        ("C12", c12_ok, c12_blind.len())]
+
+}
+
+pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let graduate = graduate_grade1_and_2_and_3()?;
+    let Grade123Bundle { b12, frac_so3, l6_idx, l7_idx, l6_ck, l7_ck, frac_ck, .. } = &graduate;
+    let (l6_idx, l7_idx) = (*l6_idx, *l7_idx);
+    let (g1_recite, g2_recite, g3_recite) = (G1_RECITE, G2_RECITE, G3_RECITE);
+
+    let eval_recite = |b: &Grade1StudentBrain, qs: &[(&str, &str)]| -> (usize, usize) {
+        let (mut r1, mut r3) = (0usize, 0usize);
+        for &(q, exp) in qs {
+            let hits = b.organ1.recall_top_k(q, 3);
+            if hits.first().map(|&(r, _)| b.organ1.rooms[r].text.contains(exp)).unwrap_or(false) { r1 += 1; }
+            if hits.iter().any(|&(r, _)| b.organ1.rooms[r].text.contains(exp)) { r3 += 1; }
+        }
+        (r1, r3)
+    };
+    let (g3_r1, g3_r3) = eval_recite(&b12.brain, &g3_recite);
+    let (_, g1_r3) = eval_recite(&b12.brain, &g1_recite);
+    let (_, g2_r3) = eval_recite(&b12.brain, &g2_recite);
+    println!(
+        "  ==> [Course 9 Exam] Grade-3 Recitation: Recall@1={}/{} ({:.1}%) | Recall@3={}/{} ({:.1}%)",
+        g3_r1, g3_recite.len(), 100.0 * g3_r1 as f64 / g3_recite.len() as f64,
+        g3_r3, g3_recite.len(), 100.0 * g3_r3 as f64 / g3_recite.len() as f64
+    );
+    println!(
+        "      [Grade 1+2 Memory Retention] G1 R@3={}/{} ({:.1}%) | G2 R@3={}/{} ({:.1}%)",
+        g1_r3, g1_recite.len(), 100.0 * g1_r3 as f64 / g1_recite.len() as f64,
+        g2_r3, g2_recite.len(), 100.0 * g2_r3 as f64 / g2_recite.len() as f64
+    );
+
+    let scores = audit_grade123(&graduate, true);
 
     let max_drift = (b12.brain.layers[b12.g1_snap.l1_idx].checksum() - b12.g1_snap.l1_ck).abs()
         .max((b12.brain.layers[b12.g1_snap.l2_idx].checksum() - b12.g1_snap.l2_ck).abs())
@@ -1196,18 +1257,11 @@ pub fn run_grade3_school() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     println!("    - SO(3) Math Rooms: G1 NumberLine(7.28°) + G1 Clock(29.98°) + G2 DecimalSO3(36.00°) + G3 CakeFractionSO3(d=2..9) [ALL FROZEN]");
-    println!("  [Grade 1 Retention] C2={}/{} (100%) | C3={}/{} (100%) | C4b={}/{} (100%) | Recite R@3={:.1}%",
-        g1_c2_ok, c2_blind.len(), g1_c3_ok, c3_blind.len(), g1_c4b_ok, g1_c4b_sample.len(), 100.0 * g1_r3 as f64 / g1_recite.len() as f64);
-    println!("  [Grade 2 Retention] C6 把/被={}/{} (100%) | C8 Zero-Shot ÷±={}/{} (100%) | Recite R@3={:.1}%",
-        g2_c6_ok, g2_c6_sample.len(), g2_c8_ok, g2_c8_sample.len(), 100.0 * g2_r3 as f64 / g2_recite.len() as f64);
-    println!("  [Grade 3 New Skills] C9 Recite R@3={:.1}% | C10 Raw Chinese Conjunctions={}/{} ({:.1}%) | C11a Frac={:.1}%/{:.1}%/{:.1}% | C11b Unit={}/{} ({:.1}%) | C12 Perim/Area/Mul={}/{} ({:.1}%)",
-        100.0 * g3_r3 as f64 / g3_recite.len() as f64,
-        c10_ok, c10_tot, 100.0 * c10_ok as f64 / c10_tot as f64,
-        100.0 * frac_add_ok as f64 / frac_add_cases.len() as f64,
-        100.0 * frac_sub_ok as f64 / frac_sub_cases.len() as f64,
-        100.0 * frac_cmp_ok as f64 / frac_cmp_cases.len() as f64,
-        unit_ok, unit_blind.len(), 100.0 * unit_ok as f64 / unit_blind.len() as f64,
-        c12_ok, c12_blind.len(), 100.0 * c12_ok as f64 / c12_blind.len() as f64);
+
+    for (course, passed, total) in scores {
+        println!("  [{course}] {passed}/{total} ({:.1}%)", 100.0 * passed as f64 / total as f64);
+    }
+
     println!("  Max Frozen Bit Drift (ALL Grade 1 + 2 + 3 Floors/Cells/SO3): {:.10}", max_drift);
     println!("================================================================================");
 

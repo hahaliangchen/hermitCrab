@@ -21,6 +21,7 @@ mod onion_3x9;
 mod school_grade1;
 mod school_grade2;
 mod school_grade3;
+mod school_grade4;
 mod sensory;
 mod sqlite_rag;
 
@@ -934,6 +935,7 @@ fn main() {
         "test-grade1" => school_grade1::run_grade1_school(),
         "test-grade2" => school_grade2::run_grade2_school(),
         "test-grade3" => school_grade3::run_grade3_school(),
+        "test-grade4" => school_grade4::run_grade4_school(),
         "eval-bezier-layers" => {
             let mut dir = PathBuf::from("outputs/rust_rag_brain_1m");
             let mut train = PathBuf::from("data/logic_open/train_zh.txt");

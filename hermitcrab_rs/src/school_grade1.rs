@@ -655,7 +655,7 @@ impl Atom3DCell {
         (cache, y, logits)
     }
 
-    fn backward(&self, c: &Atom3DCache, g_y_ext: [f64; 3], g_logits: [f64; N_CLS], g: &mut Atom3DGrad) -> [f64; 9] {
+    fn backward(&self, c: &Atom3DCache, g_y_ext: [f64; 3], g_logits: [f64; N_CLS], g: &mut Atom3DGrad) -> ([f64; 9], [f64; 3]) {
         let mut g_y = g_y_ext;
         for cl in 0..N_CLS {
             g.b_head[cl] += g_logits[cl];
@@ -696,7 +696,14 @@ impl Atom3DCell {
         let gx_l = add3(scale3(mat3t_mul_vec3(&self.w_l, g_z), c.g_l), scale3(c.dg_l, dot3(g_z, c.wl_xl)));
         let gx_m = add3(scale3(mat3t_mul_vec3(&self.w_m, g_z), c.g_m), scale3(c.dg_m, dot3(g_z, c.wm_xm)));
         let gx_r = add3(scale3(mat3t_mul_vec3(&self.w_r, g_z), c.g_r), scale3(c.dg_r, dot3(g_z, c.wr_xr)));
-        [gx_l[0], gx_l[1], gx_l[2], gx_m[0], gx_m[1], gx_m[2], gx_r[0], gx_r[1], gx_r[2]]
+        let gx_p = if self.has_prev_3d {
+            let (_, dg) = gate_and_deriv(c.x_p);
+            let projection = mat3x3_mul_vec3(&self.w_prev, c.x_p);
+            add3(scale3(mat3t_mul_vec3(&self.w_prev, g_z), c.g_p), scale3(dg, dot3(g_z, projection)))
+        } else {
+            [0.0; 3]
+        };
+        ([gx_l[0], gx_l[1], gx_l[2], gx_m[0], gx_m[1], gx_m[2], gx_r[0], gx_r[1], gx_r[2]], gx_p)
     }
 
     fn apply_grad(&mut self, g: &Atom3DGrad, lr: f64, wd: f64) {
@@ -834,7 +841,7 @@ impl OnionLayer {
         let mut gx9_total = [0.0; 9];
         for (cell, cc) in self.cells.iter_mut().zip(cache.cell_caches.iter()) {
             let mut g = Atom3DGrad::zero();
-            let gx9 = cell.backward(cc, g_y_cell, g_logits, &mut g);
+            let (gx9, _) = cell.backward(cc, g_y_cell, g_logits, &mut g);
             for i in 0..9 { gx9_total[i] += gx9[i]; }
             cell.apply_grad(&g, lr, wd);
         }
@@ -1102,7 +1109,49 @@ impl Grade1StudentBrain {
         (argmax3(probs), probs)
     }
 
-    fn eval_probes_on_layer(&self, layer_idx: usize) -> f64 {
+    /// Backpropagate through the frozen stack to its shared text input. Only the target floor steps.
+    pub(crate) fn train_text_floor(
+        &mut self,
+        target: usize,
+        x9: [f64; 9],
+        label: usize,
+        lr: f64,
+    ) -> [f64; 9] {
+        let mut caches = Vec::with_capacity(target + 1);
+        let mut previous = None;
+        let mut logits = [0.0; N_CLS];
+        for floor in &self.layers[..=target] {
+            let (cache, output, scores) = floor.forward(x9, previous);
+            caches.push(cache);
+            previous = Some(output);
+            logits = scores;
+        }
+        let mut d_logits = softmax3(logits);
+        d_logits[label] -= 1.0;
+        let mut prev_gradient = [0.0; 3];
+        let mut input_gradient = [0.0; 9];
+        for i in (0..=target).rev() {
+            let floor = &mut self.layers[i];
+            let gain = 1.0 / floor.cells.len() as f64;
+            let mut next_prev_gradient = [0.0; 3];
+            for (cell, cache) in floor.cells.iter_mut().zip(&caches[i].cell_caches) {
+                let mut params = Atom3DGrad::zero();
+                let (dx, dp) = cell.backward(cache, scale3(prev_gradient, gain), d_logits, &mut params);
+                for (sum, grad) in input_gradient.iter_mut().zip(dx) {
+                    *sum += grad;
+                }
+                next_prev_gradient = add3(next_prev_gradient, dp);
+                if i == target && lr != 0.0 {
+                    cell.apply_grad(&params, lr, 0.0);
+                }
+            }
+            prev_gradient = next_prev_gradient;
+            d_logits = [0.0; N_CLS];
+        }
+        input_gradient
+    }
+
+    pub(crate) fn eval_probes_on_layer(&self, layer_idx: usize) -> f64 {
         let subset: Vec<&ProbeSample> = self.mastered_probes.iter().filter(|p| p.course_layer == layer_idx).collect();
         if subset.is_empty() { return 1.0; }
         let mut ok = 0usize;
@@ -1883,22 +1932,7 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
 
     // STRICTLY UNSEEN Word-Problem Blind Exam 4b:
     //   UNSEEN entities (企鹅/西瓜/气球/火箭/阿法克), UNSEEN large numbers (11..=20!), UNSEEN phrasing!
-    let wp_blind: Vec<(&str, usize)> = vec![
-        ("动物园原来有8只企鹅，又买来6只，现在一共有几只？", 14),
-        ("操场上有9个小朋友，又来了7个，一共有几个？", 16),
-        ("左边有7个西瓜，右边有8个西瓜，合起来有几个？", 15),
-        ("阿法克有9块贝塔石，又找到5块，现在一共有几块？", 14),
-        ("仓库原来有12箱橘子，又运来6箱，一共有几箱？", 18),
-        ("桌上有15颗糖果，吃了6颗，还剩几颗？", 9),
-        ("天上有14只风筝，飞走了5只，还剩几只？", 9),
-        ("公交车上原来有17个人，下车了8个人，还剩几个人？", 9),
-        ("图书馆有16本画册，借走了7本，还剩几本？", 9),
-        ("盒子原来有19个伽马球，拿走了6个，还剩几个？", 13),
-        ("现在是9时，过了5小时是几时？", 2),   // Wrap-around past 12!
-        ("钟表现在是11时，再过4小时是几时？", 3), // Wrap-around past 12!
-        ("现在是7时，过了6小时是几时？", 1),   // Wrap-around past 12!
-        ("现在是10时，过5小时是几时？", 3),    // Wrap-around past 12!
-    ];
+    let wp_blind = course4b_exam();
     let mut wp_ok = 0usize;
     println!("  [Exam 4b Live Word-Problem Reasoning Traces (Unseen Entities + Unseen Numbers 11..20!)]:");
     for (qi, &(sent, gold)) in wp_blind.iter().enumerate() {
@@ -2113,4 +2147,23 @@ pub(crate) fn build_course3_blind_exam() -> Vec<([f64; 9], usize)> {
         out.push(([j(&mut rng), j(&mut rng), -1.0, 1.0, j(&mut rng), 1.0, 1.0, 1.0, 0.35 + j(&mut rng)], 0));
     }
     out
+}
+
+pub(crate) fn course4b_exam() -> Vec<(&'static str, usize)> {
+    vec![
+        ("动物园原来有8只企鹅，又买来6只，现在一共有几只？", 14),
+        ("操场上有9个小朋友，又来了7个，一共有几个？", 16),
+        ("左边有7个西瓜，右边有8个西瓜，合起来有几个？", 15),
+        ("阿法克有9块贝塔石，又找到5块，现在一共有几块？", 14),
+        ("仓库原来有12箱橘子，又运来6箱，一共有几箱？", 18),
+        ("桌上有15颗糖果，吃了6颗，还剩几颗？", 9),
+        ("天上有14只风筝，飞走了5只，还剩几只？", 9),
+        ("公交车上原来有17个人，下车了8个人，还剩几个人？", 9),
+        ("图书馆有16本画册，借走了7本，还剩几本？", 9),
+        ("盒子原来有19个伽马球，拿走了6个，还剩几个？", 13),
+        ("现在是9时，过了5小时是几时？", 2),   // Wrap-around past 12!
+        ("钟表现在是11时，再过4小时是几时？", 3), // Wrap-around past 12!
+        ("现在是7时，过了6小时是几时？", 1),   // Wrap-around past 12!
+        ("现在是10时，过5小时是几时？", 3),    // Wrap-around past 12!
+    ]
 }

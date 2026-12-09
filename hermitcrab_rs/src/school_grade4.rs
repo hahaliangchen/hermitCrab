@@ -1,0 +1,478 @@
+//! Continuous grade-four schooling and a read-only, joint grade 1–4 exam.
+mod audit;
+mod curriculum;
+mod exam;
+mod geometry;
+mod language;
+
+use std::time::Instant;
+
+use crate::math3d::dot3;
+use crate::school_grade1::{
+    add3, clean_textbook_file, scale3, tokenize_school_text, TextbookMemoryOrgan1,
+};
+use crate::school_grade3::{
+    audit_grade123, graduate_grade1_and_2_and_3, G1_RECITE, G2_RECITE, G3_RECITE,
+};
+use audit::{inherited_rooms, FreezeAudit, MemoryPrefix};
+use geometry::{Abacus, AngleSO3, FixedPointDecimalSO3};
+use language::{relu_square, Encoder, TextInput, GRAD_LIMIT};
+
+const BOOKS: &[&str] = &[
+    "data/china_textbook/yw_g4_1.txt",
+    "data/china_textbook/yw_g4_2.txt",
+    "data/china_textbook/math_g4_1.txt",
+    "data/china_textbook/math_g4_2.txt",
+];
+const CANDIDATES: usize = 16;
+
+fn rerank(memory: &TextbookMemoryOrgan1, query: &str, candidates: &[(usize, f64)]) -> Vec<usize> {
+    let mut words: Vec<_> = tokenize_school_text(query)
+        .iter()
+        .filter_map(|w| memory.word_to_id.get(w).copied())
+        .map(|id| id as usize)
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    let mut scored = Vec::with_capacity(candidates.len());
+    for &(room, coarse) in candidates {
+        let matches: Vec<_> = words
+            .iter()
+            .filter_map(|&word| {
+                let postings = &memory.postings[word];
+                let i = postings
+                    .binary_search_by_key(&(room as u32), |p| p.0)
+                    .ok()?;
+                let idf = ((memory.rooms.len() as f64 + 1.0) / (postings.len() as f64 + 1.0)).ln();
+                Some((postings[i].1, idf))
+            })
+            .collect();
+        let q = matches
+            .iter()
+            .fold([0.0; 3], |q, &(key, w)| add3(q, scale3(key, w)));
+        let magnitude = dot3(q, q).sqrt().max(1e-12);
+        // A token must agree with other retrieved token rays, rather than only its own key.
+        let resonance: f64 = matches
+            .iter()
+            .map(|&(key, w)| {
+                let other = add3(q, scale3(key, -w));
+                w * relu_square(dot3(other, key) / magnitude)
+            })
+            .sum();
+        scored.push((room, coarse + resonance));
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored.into_iter().map(|(room, _)| room).collect()
+}
+
+fn recitation(
+    memory: &TextbookMemoryOrgan1,
+    grade: usize,
+    questions: &[(&str, &str)],
+    band: std::ops::Range<usize>,
+    trace: bool,
+) -> ([usize; 2], [usize; 2]) {
+    let mut coarse = [0; 2];
+    let mut local = [0; 2];
+    for &(query, fragment) in questions {
+        let gold = |&i: &usize| band.contains(&i) && memory.rooms[i].text.contains(fragment);
+        let pool = memory.recall_top_k(query, CANDIDATES);
+        let coarse_ids: Vec<_> = pool.iter().map(|&(i, _)| i).collect();
+        let ranked = rerank(memory, query, &pool);
+        for (s, k) in [1, 3].into_iter().enumerate() {
+            coarse[s] += usize::from(coarse_ids.iter().take(k).any(gold));
+            local[s] += usize::from(ranked.iter().take(k).any(gold));
+        }
+        if trace && !ranked.iter().take(3).any(gold) {
+            let rank = ranked.iter().position(gold).map(|i| i + 1);
+            let examples: Vec<_> = ranked
+                .iter()
+                .take(3)
+                .map(|&i| memory.rooms[i].text.as_str())
+                .collect();
+            println!("  [C13 G{grade} MISS] {query} -> {fragment:?}, gold rank in pool={rank:?}, top={examples:?}");
+        }
+    }
+    println!(
+        "[C13 G{grade}] coarse R@1/R@3={}/{} and {}/{}; local R@1/R@3={}/{} and {}/{}",
+        coarse[0],
+        questions.len(),
+        coarse[1],
+        questions.len(),
+        local[0],
+        questions.len(),
+        local[1],
+        questions.len()
+    );
+    (coarse, local)
+}
+
+/// ASCII literals are syntax, not operator or domain keywords. Keep malformed and signed
+/// literals intact so the abacus rejects them rather than silently changing the inputs.
+fn number_literals(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = if i > 0 && matches!(bytes[i - 1], b'-' | b'.' | b'+') {
+                i - 1
+            } else {
+                i
+            };
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            out.push(&text[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn math_exam(angle: &AngleSO3, dec: &FixedPointDecimalSO3<'_>) -> bool {
+    let angles = exam::ANGLES
+        .iter()
+        .filter(|&&(d, gold)| {
+            let got = angle.classify(d);
+            if got != gold {
+                println!("  [C15a MISS] {d}° -> {got:?}, expected {gold:?}");
+            }
+            got == gold
+        })
+        .count();
+    let triangles = exam::TRIANGLES
+        .iter()
+        .filter(|&&(a, b, gold)| {
+            let got = angle.third_angle(a, b);
+            if got != gold {
+                println!("  [C15a MISS] third angle ({a}, {b}) -> {got:?}, expected {gold:?}");
+            }
+            got == gold
+        })
+        .count();
+    println!(
+        "[C15a] {:.8}°/step | angles={}/{} triangles={}/{}",
+        angle.step_degrees(),
+        angles,
+        exam::ANGLES.len(),
+        triangles,
+        exam::TRIANGLES.len()
+    );
+    let decimals = exam::DECIMALS
+        .iter()
+        .filter(|&&(a, b, inverse, gold)| {
+            let got = (|| {
+                let (a, b) = (dec.parse(a)?, dec.parse(b)?);
+                let value = if inverse {
+                    dec.sub(a, b)?
+                } else {
+                    dec.add(a, b)?
+                };
+                Ok::<_, &str>(dec.render(value))
+            })();
+            let correct = match &got {
+                Ok(value) => value == gold,
+                Err(_) => gold == "REJECT",
+            };
+            if !correct {
+                println!("  [C15b MISS] {a}, {b}, inverse={inverse} -> {got:?}, expected {gold}");
+            }
+            correct
+        })
+        .count();
+    println!(
+        "[C15b] decimal addition/subtraction and bounds={decimals}/{}",
+        exam::DECIMALS.len()
+    );
+    let mut laws = [0; 3];
+    for &(a, b, c, dist, mul_assoc) in exam::LAWS {
+        let (a, b, c) = (
+            dec.parse(a).unwrap(),
+            dec.parse(b).unwrap(),
+            dec.parse(c).unwrap(),
+        );
+        type Evaluation = Result<Abacus, &'static str>;
+        let evaluate = |left: Evaluation, right: Evaluation, gold: &str| {
+            let left = left.map(|v| dec.render(v));
+            let right = right.map(|v| dec.render(v));
+            let correct = match (&left, &right) {
+                (Ok(l), Ok(r)) => l == r && (gold.is_empty() || l == gold),
+                _ => false,
+            };
+            if !correct {
+                println!("  [C15c MISS] {left:?} vs {right:?}, expected {gold}");
+            }
+            usize::from(correct)
+        };
+        laws[0] += evaluate(
+            dec.add(a, b).and_then(|s| dec.mul(s, c)),
+            dec.mul(a, c)
+                .and_then(|x| dec.mul(b, c).and_then(|y| dec.add(x, y))),
+            dist,
+        );
+        laws[1] += evaluate(
+            dec.mul(a, b).and_then(|s| dec.mul(s, c)),
+            dec.mul(b, c).and_then(|s| dec.mul(a, s)),
+            mul_assoc,
+        );
+        laws[2] += evaluate(
+            dec.add(a, b).and_then(|s| dec.add(s, c)),
+            dec.add(b, c).and_then(|s| dec.add(a, s)),
+            "",
+        );
+    }
+    println!(
+        "[C15c] distributivity={}/{} | associativity ×={}/{} +={}/{}",
+        laws[0],
+        exam::LAWS.len(),
+        laws[1],
+        exam::LAWS.len(),
+        laws[2],
+        exam::LAWS.len()
+    );
+    angles == exam::ANGLES.len()
+        && triangles == exam::TRIANGLES.len()
+        && decimals == exam::DECIMALS.len()
+        && laws.into_iter().all(|n| n == exam::LAWS.len())
+}
+
+fn solve(
+    dec: &FixedPointDecimalSO3<'_>,
+    raw: &str,
+    first: usize,
+    second: Option<usize>,
+) -> Result<String, &'static str> {
+    let operands = number_literals(raw)
+        .into_iter()
+        .map(|n| dec.parse(n))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (a, b, c) = match operands.as_slice() {
+        [a, b] => (*a, *b, None),
+        [a, b, c] => (*a, *b, Some(*c)),
+        _ => return Err("expected two or three quantities"),
+    };
+    let value = match first {
+        0 => dec.add(a, b),
+        1 => dec.mul(a, b),
+        _ => dec.exact_div(a, b),
+    }?;
+    let value = match (c, second) {
+        (Some(c), Some(0)) => dec.add(value, c)?,
+        (Some(c), Some(1)) => dec.mul(value, c)?,
+        (Some(c), Some(_)) => dec.sub(value, c)?,
+        (None, None) => value,
+        _ => return Err("operator and operand counts disagree"),
+    };
+    Ok(dec.render(value))
+}
+
+type FrozenRoute = (usize, Encoder);
+
+pub fn run_grade4_school() -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    let mut graduate = graduate_grade1_and_2_and_3()?;
+    let memory_prefix = MemoryPrefix::capture(&graduate.brain().organ1);
+    let mut boundaries = graduate.room_boundaries().to_vec();
+    let mut freeze = FreezeAudit::default();
+    for i in 0..graduate.brain().layers.len() {
+        freeze.record_floor(graduate.brain(), i);
+    }
+    freeze.record_rooms(&inherited_rooms(&graduate));
+
+    let angle_err = AngleSO3::check_gradient();
+    let reading_err = language::check_gradient(
+        graduate.brain_mut(),
+        &TextInput::reading(
+            "小丁守着树苗。雨来了，小吴推开门。小丁把树苗抱进门内。",
+            "小丁护住树苗",
+        ),
+    );
+    let math_err = language::check_gradient(
+        graduate.brain_mut(),
+        &TextInput::problem("课桌排了5列，每列摆好4张，还需添2张，一共有多少张？"),
+    );
+    println!("[G4 gradients] angle={angle_err:.3e} | reading QK→3x12={reading_err:.3e} | math QK→3x12={math_err:.3e}");
+    if ![angle_err, reading_err, math_err]
+        .into_iter()
+        .all(|e| e.is_finite() && e < GRAD_LIMIT)
+    {
+        return Err("grade-four finite-difference gate failed".into());
+    }
+    let old_scores = audit_grade123(&graduate, false);
+    let old_sets = [G1_RECITE, G2_RECITE, G3_RECITE];
+    println!("[C13 inherited retrieval before append, source-grade restricted gold]");
+    for (i, questions) in old_sets.iter().enumerate() {
+        let low = if i == 0 { 0 } else { boundaries[i - 1] };
+        recitation(
+            &graduate.brain().organ1,
+            i + 1,
+            questions,
+            low..boundaries[i],
+            false,
+        );
+    }
+    for &path in BOOKS {
+        let lines = clean_textbook_file(path);
+        if lines.is_empty() {
+            return Err(format!("missing or empty grade-four textbook: {path}").into());
+        }
+        let added: usize = lines
+            .iter()
+            .map(|line| graduate.brain_mut().organ1.store_lesson_line(line))
+            .sum();
+        if added == 0 {
+            return Err(format!("no usable grade-four textbook rooms: {path}").into());
+        }
+        println!("[C13] {path}: +{added} rooms");
+    }
+    boundaries.push(graduate.brain().organ1.rooms.len());
+    println!(
+        "[C13] {} rooms / {} dynamic tokens",
+        boundaries[3],
+        graduate.brain().organ1.id_to_word.len()
+    );
+
+    let mut angle = AngleSO3::new();
+    angle.learn();
+    freeze.record_rooms(&[("Angle", angle.bits())]);
+    let reading = language::teach(
+        graduate.brain_mut(),
+        "L8:跨句阅读",
+        &curriculum::reading(),
+        &mut freeze,
+    )?;
+    let reading_bits = reading.1.bits();
+    let (first, next) = curriculum::problems();
+    let route_a = language::teach(graduate.brain_mut(), "L9a:第一步算子", &first, &mut freeze)?;
+    let route_a_bits = route_a.1.bits();
+    let route_b = language::teach(graduate.brain_mut(), "L9b:组合算子", &next, &mut freeze)?;
+    let route_b_bits = route_b.1.bits();
+    let brain = graduate.brain();
+    let predict = |(i, encoder): &FrozenRoute, input: TextInput| {
+        brain.predict_layer(*i, encoder.features(&input)).0
+    };
+    let decimal = FixedPointDecimalSO3::new(graduate.decimal());
+
+    println!("\nGRADE 1 + 2 + 3 + 4 COMBINED GRADUATION AUDIT");
+    let current_scores = audit_grade123(&graduate, true);
+    for ((course, pre, total), (_, now, _)) in old_scores.into_iter().zip(current_scores) {
+        println!("[Retake {course}] {pre}/{total} -> {now}/{total}");
+    }
+    let mut all_recall = true;
+    for (i, questions) in [G1_RECITE, G2_RECITE, G3_RECITE, exam::RECITE]
+        .into_iter()
+        .enumerate()
+    {
+        let low = if i == 0 { 0 } else { boundaries[i - 1] };
+        let (_, local) = recitation(&brain.organ1, i + 1, questions, low..boundaries[i], true);
+        all_recall &= local[1] as f64 / questions.len() as f64 >= 0.90;
+    }
+    let mut correct = 0;
+    let mut collisions = 0;
+    for (story, positive, negative) in exam::READING {
+        let features =
+            [positive, negative].map(|query| reading.1.features(&TextInput::reading(story, query)));
+        collisions += usize::from(features[0].map(f64::to_bits) == features[1].map(f64::to_bits));
+        for ((query, gold), x) in [(*positive, 1), (*negative, 0)].into_iter().zip(features) {
+            let got = brain.predict_layer(reading.0, x).0;
+            if got != gold {
+                println!("  [C14 MISS] {story} => {query}: {got}, expected {gold}");
+            }
+            correct += usize::from(got == gold);
+        }
+    }
+    let reading_total = 2 * exam::READING.len();
+    println!("[C14] raw Chinese discourse={correct}/{reading_total}; bit-identical opposite-label pairs={collisions}/{}", exam::READING.len());
+    let geometry_ok = math_exam(&angle, &decimal);
+    let mut score = 0;
+    let mut composition = (0, 0);
+    for &(raw, gold, zero_shot) in exam::PROBLEMS {
+        let first = predict(&route_a, TextInput::first_operation(raw));
+        let second =
+            (number_literals(raw).len() == 3).then(|| predict(&route_b, TextInput::problem(raw)));
+        let got = solve(&decimal, raw, first, second);
+        let hit = got.as_deref() == Ok(gold);
+        let operator = ["+", "×", "÷"][first];
+        let follow_up = second.map(|i| ["+", "×", "−"][i]);
+        println!(
+            "  [C16 {}] {raw} -> {operator} then {follow_up:?}: {got:?}, expected {gold}",
+            if hit { "OK" } else { "MISS" }
+        );
+        score += usize::from(hit);
+        if zero_shot {
+            composition.0 += usize::from(hit);
+            composition.1 += 1;
+        }
+    }
+    println!(
+        "[C16] raw Chinese SO(3)={score}/{} | held-out compositions={}/{}",
+        exam::PROBLEMS.len(),
+        composition.0,
+        composition.1
+    );
+
+    memory_prefix.verify(&brain.organ1)?;
+    if reading.1.bits() != reading_bits
+        || route_a.1.bits() != route_a_bits
+        || route_b.1.bits() != route_b_bits
+    {
+        return Err("frozen grade-four encoder drift".into());
+    }
+    let mut rooms = inherited_rooms(&graduate);
+    rooms.push(("Angle", angle.bits()));
+    println!("[Growth] {} floors / {} horizontal siblings / {} SO(3) generators (fixed point shares Decimal)",
+        brain.layers.len(), brain.horiz_growth_count, rooms.len());
+    freeze.verify(brain, &rooms)?;
+    if old_scores != current_scores {
+        return Err("inherited non-retrieval exam scores changed".into());
+    }
+    let graduated =
+        all_recall && correct == reading_total && geometry_ok && score == exam::PROBLEMS.len();
+    println!(
+        "[Grade 4] {} in {:.2}s; frozen-parameter audit passed",
+        if graduated {
+            "all new exam targets met"
+        } else {
+            "new exam targets not all met"
+        },
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::school_grade2::DecimalSO3;
+
+    #[test]
+    fn angular_room_gradient_and_degenerate_triangles() {
+        assert!(AngleSO3::check_gradient() < GRAD_LIMIT);
+        let mut room = AngleSO3::new();
+        room.learn();
+        assert!(room.frozen);
+        assert_eq!(room.third_angle(20, 20), Some(140));
+        assert_eq!(room.third_angle(40, 140), None);
+        assert_eq!(room.third_angle(20, 162), None);
+    }
+
+    #[test]
+    fn decimal_rejects_unsupported_arithmetic_without_wrapping() {
+        let mut source = DecimalSO3::new([0.02, -0.02, 0.25]);
+        source.train_base10_ring(600, 0.025);
+        source.frozen = true;
+        let d = FixedPointDecimalSO3::new(&source);
+        let p = |literal| d.parse(literal).unwrap();
+        assert_eq!(d.render(d.add(p("0.99"), p("0.01")).unwrap()), "1.00");
+        assert_eq!(d.render(d.sub(p("100"), p("0.02")).unwrap()), "99.98");
+        assert!(d.add(p("9999.99"), p("0.01")).is_err());
+        assert!(d.sub(p("0.01"), p("0.02")).is_err());
+        assert!(d.exact_div(p("5"), p("2")).is_err());
+        assert!(d.exact_div(p("5"), p("0")).is_err());
+        assert!(solve(&d, "数据是-12.4和2", 0, None).is_err());
+        assert!(solve(&d, "数据是12.4和2和3和4", 0, Some(1)).is_err());
+    }
+}

@@ -985,38 +985,7 @@ pub fn run_grade2_school() -> Result<(), Box<dyn std::error::Error>> {
     println!("  [Course 6 Self-Discovered Grammar Cues (1-char 3D norm, ZERO hardcoding)]: {}", top_ops.join(", "));
 
     // STRICTLY UNSEEN Raw Chinese Sentence-Pair Blind Exam 6 (24 pairs: UNSEEN entities, verbs & ALIEN symbols!)
-    let c6_blind: Vec<(&str, &str, usize)> = vec![
-        // Unseen `把` -> `被` valid swaps (TRUE = 1)
-        ("企鹅把西瓜吃掉了", "西瓜被企鹅吃掉了", 1),
-        ("机器人把火箭修好了", "火箭被机器人修好了", 1),
-        ("阿法克把贝塔推倒了", "贝塔被阿法克推倒了", 1),
-        ("雨点把泥土打湿了", "泥土被雨点打湿了", 1),
-        ("青蛙把害虫捉住了", "害虫被青蛙捉住了", 1),
-        ("狐狸把老虎骗住了", "老虎被狐狸骗住了", 1),
-        // Unseen `被` -> `把` valid swaps (TRUE = 1)
-        ("气球被钉子扎破了", "钉子把气球扎破了", 1),
-        ("伽马被德尔塔抱走了", "德尔塔把伽马抱走了", 1),
-        ("稻谷被农民收割了", "农民把稻谷收割了", 1),
-        // Unseen symmetric equivalence (TRUE = 1)
-        ("企鹅和海豹一样高", "海豹和企鹅一样高", 1),
-        ("阿法克和伽马一样快", "伽马和阿法克一样快", 1),
-        ("西瓜和南瓜一样甜", "南瓜和西瓜一样甜", 1),
-        // Unseen invalid actor/patient swaps WITHOUT `把↔被` (FALSE = 0)
-        ("企鹅把西瓜吃掉了", "西瓜把企鹅吃掉了", 0),
-        ("阿法克把贝塔推倒了", "贝塔把阿法克推倒了", 0),
-        ("狐狸把老虎骗住了", "老虎把狐狸骗住了", 0),
-        ("气球被钉子扎破了", "钉子被气球扎破了", 0),
-        ("伽马被德尔塔抱走了", "德尔塔被伽马抱走了", 0),
-        // Unseen same order WITH wrong `把->被` flip (FALSE = 0)
-        ("机器人把火箭修好了", "机器人被火箭修好了", 0),
-        ("青蛙把害虫捉住了", "青蛙被害虫捉住了", 0),
-        ("阿法克把贝塔推倒了", "阿法克被贝塔推倒了", 0),
-        // Unseen negation contradictions (FALSE = 0)
-        ("企鹅把西瓜吃掉了", "西瓜没被企鹅吃掉", 0),
-        ("阿法克把贝塔推倒了", "贝塔没被阿法克推倒", 0),
-        ("企鹅和海豹一样高", "海豹和企鹅不一样高", 0),
-        ("阿法克和伽马一样快", "伽马和阿法克不一样快", 0),
-    ];
+    let c6_blind = course6_exam();
     let eval_c6_blind = |b: &Grade1StudentBrain| -> (usize, usize) {
         let mut ok = 0usize;
         for &(p, h, gold) in &c6_blind {
@@ -1202,32 +1171,7 @@ pub fn run_grade2_school() -> Result<(), Box<dyn std::error::Error>> {
 
     // STRICTLY HELD-OUT Blind Exam 8 (18 unseen raw Chinese word problems:
     //   100% unseen entities/alien words, 2-digit numbers, AND 4 ZERO-SHOT compositional `÷ + c` / `÷ - c`!)
-    let c8_blind: Vec<(&str, usize, bool)> = vec![
-        // 1-step MUL (unseen entities + hard numbers!)
-        ("每箱有8个西瓜，买7箱，一共有几个？", 56, false),
-        ("每排有9只企鹅，站了6排，一共有几只？", 54, false),
-        ("每个口袋装7块贝塔石，装了8袋，一共有几块？", 56, false),
-        // 1-step DIV (unseen entities + hard numbers!)
-        ("有56个气球，平均分给8个班级，每班分几个？", 7, false),
-        ("有63颗伽马果，平均分给9只企鹅，每只分几颗？", 7, false),
-        ("有48架纸飞机，平均分给6个小朋友，每人分几架？", 8, false),
-        // 2-step MUL + ADD
-        ("每排有8棵柳树，种了7排，又种了9棵，一共有几棵？", 65, false),
-        ("每盒有9支蜡笔，买了6盒，又买来8支，现在一共有几支？", 62, false),
-        ("每盘有7个西瓜，端来8盘，又端来6个，一共有几个？", 62, false),
-        // 2-step MUL - SUB
-        ("每盒有8块橡皮，买了7盒，用掉了9块，还剩几块？", 47, false),
-        ("每袋有9颗松果，买了8袋，吃掉了15颗，还剩几颗？", 57, false),
-        ("每排有6个机器人，摆了9排，搬走了18个，还剩几个？", 36, false),
-        // 2-step ADD - SUB & ADD + ADD (2-digit carry & borrow!)
-        ("公交车原来有38个人，又上来27个人，下车了19个人，现在有几个人？", 46, false),
-        ("果园原来有46筐橘子，又摘了28筐，运走了35筐，还剩几筐？", 39, false),
-        // *** ZERO-SHOT COMPOSITIONAL 2-STEP `DIV + ADD` & `DIV - SUB` (NEVER SEEN IN TRAINING!) ***
-        ("有56个西瓜，平均分给7只企鹅，每只又买来6个，现在一共有几个？", 14, true),
-        ("有72块贝塔石，平均分给8个阿法克，每人又种了5块，一共有几块？", 14, true),
-        ("有63颗伽马果，平均分给9只企鹅，每只吃掉了3颗，还剩几颗？", 4, true),
-        ("有54支火箭笔，平均分给6个小朋友，每人用掉了4支，还剩几支？", 5, true),
-    ];
+    let c8_blind = course8_exam();
 
     let mut c8_ok = 0usize;
     let (mut comp_ok, mut comp_tot) = (0usize, 0usize);
@@ -1359,4 +1303,68 @@ pub fn run_grade2_school() -> Result<(), Box<dyn std::error::Error>> {
     println!("================================================================================");
 
     Ok(())
+}
+
+pub(crate) fn course6_exam() -> Vec<(&'static str, &'static str, usize)> {
+    vec![
+        // Unseen `把` -> `被` valid swaps (TRUE = 1)
+        ("企鹅把西瓜吃掉了", "西瓜被企鹅吃掉了", 1),
+        ("机器人把火箭修好了", "火箭被机器人修好了", 1),
+        ("阿法克把贝塔推倒了", "贝塔被阿法克推倒了", 1),
+        ("雨点把泥土打湿了", "泥土被雨点打湿了", 1),
+        ("青蛙把害虫捉住了", "害虫被青蛙捉住了", 1),
+        ("狐狸把老虎骗住了", "老虎被狐狸骗住了", 1),
+        // Unseen `被` -> `把` valid swaps (TRUE = 1)
+        ("气球被钉子扎破了", "钉子把气球扎破了", 1),
+        ("伽马被德尔塔抱走了", "德尔塔把伽马抱走了", 1),
+        ("稻谷被农民收割了", "农民把稻谷收割了", 1),
+        // Unseen symmetric equivalence (TRUE = 1)
+        ("企鹅和海豹一样高", "海豹和企鹅一样高", 1),
+        ("阿法克和伽马一样快", "伽马和阿法克一样快", 1),
+        ("西瓜和南瓜一样甜", "南瓜和西瓜一样甜", 1),
+        // Unseen invalid actor/patient swaps WITHOUT `把↔被` (FALSE = 0)
+        ("企鹅把西瓜吃掉了", "西瓜把企鹅吃掉了", 0),
+        ("阿法克把贝塔推倒了", "贝塔把阿法克推倒了", 0),
+        ("狐狸把老虎骗住了", "老虎把狐狸骗住了", 0),
+        ("气球被钉子扎破了", "钉子被气球扎破了", 0),
+        ("伽马被德尔塔抱走了", "德尔塔被伽马抱走了", 0),
+        // Unseen same order WITH wrong `把->被` flip (FALSE = 0)
+        ("机器人把火箭修好了", "机器人被火箭修好了", 0),
+        ("青蛙把害虫捉住了", "青蛙被害虫捉住了", 0),
+        ("阿法克把贝塔推倒了", "阿法克被贝塔推倒了", 0),
+        // Unseen negation contradictions (FALSE = 0)
+        ("企鹅把西瓜吃掉了", "西瓜没被企鹅吃掉", 0),
+        ("阿法克把贝塔推倒了", "贝塔没被阿法克推倒", 0),
+        ("企鹅和海豹一样高", "海豹和企鹅不一样高", 0),
+        ("阿法克和伽马一样快", "伽马和阿法克不一样快", 0),
+    ]
+}
+
+pub(crate) fn course8_exam() -> Vec<(&'static str, usize, bool)> {
+    vec![
+        // 1-step MUL (unseen entities + hard numbers!)
+        ("每箱有8个西瓜，买7箱，一共有几个？", 56, false),
+        ("每排有9只企鹅，站了6排，一共有几只？", 54, false),
+        ("每个口袋装7块贝塔石，装了8袋，一共有几块？", 56, false),
+        // 1-step DIV (unseen entities + hard numbers!)
+        ("有56个气球，平均分给8个班级，每班分几个？", 7, false),
+        ("有63颗伽马果，平均分给9只企鹅，每只分几颗？", 7, false),
+        ("有48架纸飞机，平均分给6个小朋友，每人分几架？", 8, false),
+        // 2-step MUL + ADD
+        ("每排有8棵柳树，种了7排，又种了9棵，一共有几棵？", 65, false),
+        ("每盒有9支蜡笔，买了6盒，又买来8支，现在一共有几支？", 62, false),
+        ("每盘有7个西瓜，端来8盘，又端来6个，一共有几个？", 62, false),
+        // 2-step MUL - SUB
+        ("每盒有8块橡皮，买了7盒，用掉了9块，还剩几块？", 47, false),
+        ("每袋有9颗松果，买了8袋，吃掉了15颗，还剩几颗？", 57, false),
+        ("每排有6个机器人，摆了9排，搬走了18个，还剩几个？", 36, false),
+        // 2-step ADD - SUB & ADD + ADD (2-digit carry & borrow!)
+        ("公交车原来有38个人，又上来27个人，下车了19个人，现在有几个人？", 46, false),
+        ("果园原来有46筐橘子，又摘了28筐，运走了35筐，还剩几筐？", 39, false),
+        // *** ZERO-SHOT COMPOSITIONAL 2-STEP `DIV + ADD` & `DIV - SUB` (NEVER SEEN IN TRAINING!) ***
+        ("有56个西瓜，平均分给7只企鹅，每只又买来6个，现在一共有几个？", 14, true),
+        ("有72块贝塔石，平均分给8个阿法克，每人又种了5块，一共有几块？", 14, true),
+        ("有63颗伽马果，平均分给9只企鹅，每只吃掉了3颗，还剩几颗？", 4, true),
+        ("有54支火箭笔，平均分给6个小朋友，每人用掉了4支，还剩几支？", 5, true),
+    ]
 }
