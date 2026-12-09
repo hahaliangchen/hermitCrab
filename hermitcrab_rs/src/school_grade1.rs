@@ -426,26 +426,37 @@ impl TextbookMemoryOrgan1 {
 
     /// Recall top-k lesson rooms given a partial fragment (IDF-weighted 3D room energy).
     pub fn recall_top_k(&self, query: &str, k: usize) -> Vec<(usize, f64)> {
+        self.recall_top_k_scoped(query, k, None)
+    }
+
+    pub(crate) fn recall_top_k_scoped(
+        &self, query: &str, k: usize, end: Option<usize>,
+    ) -> Vec<(usize, f64)> {
         let toks = tokenize_school_text(query);
-        let n_rooms = (self.rooms.len().max(1)) as f64;
+        let n_rooms = end.unwrap_or(self.rooms.len()).max(1) as f64;
         let mut scores: HashMap<u32, f64> = HashMap::new();
         let mut seen_q = HashSet::new();
         for t in toks {
             let Some(&wid) = self.word_to_id.get(&t) else { continue };
             if !seen_q.insert(wid) { continue; }
-            let df = (self.df[wid as usize] as f64).max(1.0);
+            let postings = &self.postings[wid as usize];
+            let len = end.map_or(postings.len(), |n| postings.partition_point(|p| (p.0 as usize) < n));
+            let df = (end.map_or(self.df[wid as usize] as f64, |_| len as f64)).max(1.0);
             // Smooth IDF + automatic hub-word suppression
             let df_ratio = df / n_rooms;
             if df_ratio > 0.25 { continue; }
             let idf = ((n_rooms + 1.0) / (df + 1.0)).ln().max(0.1);
             let mult = if t.chars().count() >= 2 { 1.8 } else { 0.8 };
-            for &(rid, v) in &self.postings[wid as usize] {
+            for &(rid, v) in &postings[..len] {
                 let align = dot3(v, self.rooms[rid as usize].e1).abs().max(0.25);
                 *scores.entry(rid).or_insert(0.0) += idf * mult * align;
             }
         }
         let mut ranked: Vec<(usize, f64)> = scores.into_iter().map(|(r, s)| (r as usize, s)).collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.sort_by(|a, b| {
+            let order = b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal);
+            if end.is_some() { order.then(a.0.cmp(&b.0)) } else { order }
+        });
         ranked.truncate(k);
         ranked
     }

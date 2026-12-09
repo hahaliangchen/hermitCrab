@@ -1,5 +1,5 @@
 //! Continuous grade-four schooling and a read-only, joint grade 1–4 exam.
-mod audit;
+pub(crate) mod audit;
 mod causal_exam;
 pub(crate) mod causal_rooms;
 pub(crate) mod curriculum;
@@ -33,7 +33,12 @@ const BOOKS: &[&str] = &[
 ];
 const CANDIDATES: usize = 32;
 
-fn rerank(memory: &TextbookMemoryOrgan1, query: &str, candidates: &[(usize, f64)]) -> Vec<usize> {
+fn rerank(
+    memory: &TextbookMemoryOrgan1,
+    query: &str,
+    candidates: &[(usize, f64)],
+    end: Option<usize>,
+) -> Vec<usize> {
     let mut words: Vec<_> = tokenize_school_text(query)
         .iter()
         .filter_map(|w| memory.word_to_id.get(w).copied())
@@ -50,7 +55,11 @@ fn rerank(memory: &TextbookMemoryOrgan1, query: &str, candidates: &[(usize, f64)
                 let i = postings
                     .binary_search_by_key(&(room as u32), |p| p.0)
                     .ok()?;
-                let idf = ((memory.rooms.len() as f64 + 1.0) / (postings.len() as f64 + 1.0)).ln();
+                let df = end.map_or(postings.len(), |n| {
+                    postings.partition_point(|p| (p.0 as usize) < n)
+                });
+                let idf =
+                    ((end.unwrap_or(memory.rooms.len()) as f64 + 1.0) / (df as f64 + 1.0)).ln();
                 Some((postings[i].1, idf))
             })
             .collect();
@@ -84,20 +93,31 @@ fn rerank(memory: &TextbookMemoryOrgan1, query: &str, candidates: &[(usize, f64)
         .collect()
 }
 
-fn recitation(
+pub(crate) fn recitation(
     memory: &TextbookMemoryOrgan1,
     grade: usize,
     questions: &[(&str, &str)],
     band: std::ops::Range<usize>,
     trace: bool,
 ) -> ([usize; 2], [usize; 2]) {
+    recitation_scoped(memory, grade, questions, band, trace, None)
+}
+
+fn recitation_scoped(
+    memory: &TextbookMemoryOrgan1,
+    grade: usize,
+    questions: &[(&str, &str)],
+    band: std::ops::Range<usize>,
+    trace: bool,
+    prefix: Option<usize>,
+) -> ([usize; 2], [usize; 2]) {
     let mut coarse = [0; 2];
     let mut local = [0; 2];
     for &(query, fragment) in questions {
         let gold = |&i: &usize| band.contains(&i) && memory.rooms[i].text.contains(fragment);
-        let pool = memory.recall_top_k(query, CANDIDATES);
+        let pool = memory.recall_top_k_scoped(query, CANDIDATES, prefix);
         let coarse_ids: Vec<_> = pool.iter().map(|&(i, _)| i).collect();
-        let ranked = rerank(memory, query, &pool);
+        let ranked = rerank(memory, query, &pool, prefix);
         for (s, k) in [1, 3].into_iter().enumerate() {
             coarse[s] += usize::from(coarse_ids.iter().take(k).any(gold));
             local[s] += usize::from(ranked.iter().take(k).any(gold));
@@ -722,6 +742,71 @@ impl Grade4Frozen {
         &self,
         snapshot: &TextbookMemoryOrgan1,
     ) -> Result<(), &'static str> {
+        self.verify_growth(snapshot, false)
+    }
+
+    pub(crate) fn append_grade5_lines(&mut self, lines: &[String]) {
+        let memory = &mut self.graduate.brain_mut().organ1;
+        for line in lines {
+            memory.store_lesson_line(line);
+        }
+    }
+
+    pub(crate) fn grade5_decimal(&self) -> &crate::school_grade2::DecimalSO3 {
+        self.graduate.decimal()
+    }
+
+    pub(crate) fn grade5_retake(
+        &self,
+        memory: &TextbookMemoryOrgan1,
+        prefix: Option<usize>,
+    ) -> [usize; 4] {
+        std::array::from_fn(|i| {
+            let questions = [G1_RECITE, G2_RECITE, G3_RECITE, exam::RECITE][i];
+            let start = if i == 0 { 0 } else { self.boundaries[i - 1] };
+            recitation_scoped(
+                memory,
+                i + 1,
+                questions,
+                start..self.boundaries[i],
+                false,
+                prefix,
+            )
+            .1[1]
+        })
+    }
+
+    pub(crate) fn grade5_verify_old_courses(&self) -> Result<(), &'static str> {
+        let after = audit_grade123(&self.graduate, false);
+        if after != self.old_scores {
+            return Err("grade 1–3 retake changed");
+        }
+        for (course, score, total) in after {
+            println!("[G5 Retake {course}] {score}/{total} unchanged");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn grade5_reading(&self, f: impl Fn(&str, &str) -> bool) -> (usize, usize, usize) {
+        let (mut old, mut new) = (0, 0);
+        for &(story, yes, no) in exam::READING {
+            for (hypothesis, gold) in [(yes, true), (no, false)] {
+                let input = reading_input(story, hypothesis, &self.affect, Some(&self.frequency));
+                let x = self.reading.1.features(&input);
+                old += usize::from(
+                    (self.graduate.brain().predict_layer(self.reading.0, x).0 == 1) == gold,
+                );
+                new += usize::from(f(story, hypothesis) == gold);
+            }
+        }
+        (old, new, exam::READING.len() * 2)
+    }
+
+    pub(crate) fn verify_growth(
+        &self,
+        snapshot: &TextbookMemoryOrgan1,
+        append_only: bool,
+    ) -> Result<(), &'static str> {
         let brain = self.graduate.brain();
         if self.reading.1.bits() != self.reading_bits
             || self.route_a.1.bits() != self.route_a_bits
@@ -732,16 +817,17 @@ impl Grade4Frozen {
         {
             return Err("domain mining changed a frozen encoder or sensory room");
         }
-        if snapshot.rooms.len() != brain.organ1.rooms.len()
-            || snapshot.id_to_word.len() != brain.organ1.id_to_word.len()
-            || snapshot.word_to_id.len() != brain.organ1.word_to_id.len()
-            || snapshot.df != brain.organ1.df
-            || snapshot.postings.len() != brain.organ1.postings.len()
-            || snapshot
-                .postings
-                .iter()
-                .zip(&brain.organ1.postings)
-                .any(|(a, b)| a.len() != b.len())
+        if !append_only
+            && (snapshot.rooms.len() != brain.organ1.rooms.len()
+                || snapshot.id_to_word.len() != brain.organ1.id_to_word.len()
+                || snapshot.word_to_id.len() != brain.organ1.word_to_id.len()
+                || snapshot.df != brain.organ1.df
+                || snapshot.postings.len() != brain.organ1.postings.len()
+                || snapshot
+                    .postings
+                    .iter()
+                    .zip(&brain.organ1.postings)
+                    .any(|(a, b)| a.len() != b.len()))
         {
             return Err("domain mining changed the frozen memory shape");
         }

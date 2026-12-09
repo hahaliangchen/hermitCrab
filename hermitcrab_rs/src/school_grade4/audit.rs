@@ -173,14 +173,14 @@ pub(super) fn inherited_rooms(graduate: &Grade123Bundle) -> Vec<(&'static str, V
 }
 
 /// The inverted index can grow, but the old room vectors, text, ids and posting prefixes may not change.
-pub(super) struct MemoryPrefix(TextbookMemoryOrgan1);
+pub(crate) struct MemoryPrefix(TextbookMemoryOrgan1);
 
 impl MemoryPrefix {
-    pub(super) fn capture(memory: &TextbookMemoryOrgan1) -> Self {
+    pub(crate) fn capture(memory: &TextbookMemoryOrgan1) -> Self {
         Self(memory.clone())
     }
 
-    pub(super) fn verify(&self, after: &TextbookMemoryOrgan1) -> Result<(), &'static str> {
+    pub(crate) fn verify(&self, after: &TextbookMemoryOrgan1) -> Result<(), &'static str> {
         Self::verify_unchanged(&self.0, after)
     }
 
