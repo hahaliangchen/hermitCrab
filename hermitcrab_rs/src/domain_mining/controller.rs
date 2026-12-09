@@ -15,21 +15,21 @@ struct Link {
     rms: f64,
 }
 
-pub(super) struct Controller {
+pub(crate) struct Controller {
     pub rooms: Vec<DomainRoom>,
     membership: Vec<Vec<usize>>,
     links: Vec<Vec<Link>>,
 }
 
 #[derive(Debug)]
-pub(super) enum Outcome {
+pub(crate) enum Outcome {
     Local,
     Closed,
     RejectedOpenLoop,
     Unreachable,
 }
 
-pub(super) struct Evidence {
+pub(crate) struct Evidence {
     pub outcome: Outcome,
     pub rooms: Vec<usize>,
     pub anchors: Vec<usize>,

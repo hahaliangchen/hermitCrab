@@ -1,10 +1,10 @@
 //! Unsupervised mining of frozen school memory. All learned state is disposable.
-mod cohesion;
-mod controller;
-mod cross_domain;
+pub(crate) mod cohesion;
+pub(crate) mod controller;
+pub(crate) mod cross_domain;
 mod interlock;
-mod lexicon;
-mod sandbox;
+pub(crate) mod lexicon;
+pub(crate) mod sandbox;
 
 use crate::school_grade4::{graduate_grade1_to_4, room_rotation};
 

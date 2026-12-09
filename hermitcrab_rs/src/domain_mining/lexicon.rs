@@ -33,7 +33,7 @@ struct Word {
 }
 
 #[derive(Default)]
-pub(super) struct SelfMinedLexicon {
+pub(crate) struct SelfMinedLexicon {
     words: HashMap<String, Word>,
     max_len: usize,
     min_support: usize,
@@ -457,7 +457,7 @@ impl SelfMinedLexicon {
     }
 }
 
-pub(super) struct TokenView {
+pub(crate) struct TokenView {
     pub ids: HashMap<String, u32>,
     pub names: Vec<String>,
     pub postings: Vec<Vec<u32>>,

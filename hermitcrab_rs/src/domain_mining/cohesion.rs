@@ -12,7 +12,7 @@ const EDGE: f64 = 0.27;
 const MAX_RESIDUAL: f64 = 0.24;
 const IDENTITY: Mat3 = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 
-pub(super) struct Graph<'a> {
+pub(crate) struct Graph<'a> {
     pub room_count: usize,
     pub names: &'a [String],
     pub df: Vec<u32>,
@@ -265,7 +265,7 @@ impl<'a> Graph<'a> {
 }
 
 #[derive(Clone)]
-pub(super) struct DomainRoom {
+pub(crate) struct DomainRoom {
     pub coords: BTreeMap<String, Vec3>,
     pub members: BTreeSet<usize>,
     pub mapping: Mat3,
@@ -506,7 +506,7 @@ impl DomainRoom {
     }
 }
 
-pub(super) fn mine(g: &Graph<'_>) -> (Vec<DomainRoom>, usize) {
+pub(crate) fn mine(g: &Graph<'_>) -> (Vec<DomainRoom>, usize) {
     let mut rooms: Vec<DomainRoom> = Vec::new();
     let mut memberships = vec![Vec::<usize>::new(); g.neighbors.len()];
     let mut splits = 0;

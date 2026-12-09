@@ -6,7 +6,7 @@ use super::controller::{report, Controller, Outcome};
 use super::cross_domain::{classify, distance, share_attribute, Classification};
 use super::lexicon::{example, SelfMinedLexicon, TokenView};
 
-const LINES: &[&str] = &[
+pub(crate) const LINES: &[&str] = &[
     "果园清晨采摘：苹果、橘子、梨、香蕉，样品留作观察。",
     "把苹果、橘子、梨、香蕉放进果篮，观察样品。",
     "苹果、橘子、梨、香蕉是果园的样品，剥皮后尝尝酸甜。",

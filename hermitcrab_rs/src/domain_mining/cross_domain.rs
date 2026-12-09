@@ -8,12 +8,12 @@ use super::cohesion::{DomainRoom, Graph};
 pub(super) const BOUNDARY: f64 = 0.55;
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum Classification {
+pub(crate) enum Classification {
     SameDomain,
     CrossDomainBridge,
 }
 
-pub(super) struct Distance {
+pub(crate) struct Distance {
     pub delta: f64,
     pub raw_left: Vec<usize>,
     pub raw_right: Vec<usize>,
@@ -90,7 +90,7 @@ pub(super) fn distance(
     })
 }
 
-pub(super) fn classify(d: &Distance) -> Classification {
+pub(crate) fn classify(d: &Distance) -> Classification {
     if d.delta < BOUNDARY {
         Classification::SameDomain
     } else {
@@ -98,7 +98,7 @@ pub(super) fn classify(d: &Distance) -> Classification {
     }
 }
 
-pub(super) fn share_attribute(class: &Classification, attribute: f64) -> f64 {
+pub(crate) fn share_attribute(class: &Classification, attribute: f64) -> f64 {
     match class {
         Classification::SameDomain => attribute,
         Classification::CrossDomainBridge => 0.0,

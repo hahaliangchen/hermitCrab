@@ -1,7 +1,7 @@
 //! Continuous grade-four schooling and a read-only, joint grade 1–4 exam.
 mod audit;
 mod causal_exam;
-mod causal_rooms;
+pub(crate) mod causal_rooms;
 mod curriculum;
 mod exam;
 mod geometry;
@@ -395,6 +395,68 @@ pub(crate) struct Grade4Frozen {
 }
 
 impl Grade4Frozen {
+    pub(crate) fn review_physics(&self) -> causal_rooms::ReviewPhysics<'_> {
+        causal_rooms::ReviewPhysics::new(&self.causal_room)
+    }
+
+    pub(crate) fn review_patient(&self, a: &str, v: &str, b: &str) -> Option<(f64, bool)> {
+        use crate::math3d::norm3;
+        let actor = [1., 0., 0.];
+        let patient = [0., 1., 0.];
+        let (actor_after, patient_after) =
+            self.state_rooms
+                .apply(&self.causal_room, a, v, b, (actor, patient))?;
+        Some((
+            norm3(crate::school_grade1::sub3(patient_after, patient)),
+            actor.map(f64::to_bits) == actor_after.map(f64::to_bits),
+        ))
+    }
+
+    pub(crate) fn review_action(
+        &self,
+        tagger: &jieba_rs::Jieba,
+        clause: &str,
+    ) -> Option<sensory_textbooks::Triple> {
+        let triple = sensory_textbooks::extract(tagger, clause)?;
+        let (a, v, b) = &triple;
+        let active = format!("{a}把{b}{v}了");
+        let passive = format!("{b}被{a}{v}了");
+        let wrong = format!("{a}被{b}{v}了");
+        (self.graduate.course6_equivalent(&active, &passive)
+            && !self.graduate.course6_equivalent(&active, &wrong))
+        .then_some(triple)
+    }
+
+    /// The sealed evaluator checks both directions before it calls the score closure.
+    /// No held-out items are returned to the learner, only scores for post-freeze auditing.
+    pub(crate) fn review_exam(
+        &self,
+        inputs: &std::collections::BTreeSet<sensory_textbooks::Triple>,
+        predict: impl Fn(&str, &str, &str) -> f64,
+    ) -> Result<(usize, Vec<u64>), String> {
+        let out = std::cell::RefCell::new(Vec::new());
+        let score = |a: &str, v: &str, b: &str| {
+            let s = predict(a, v, b);
+            out.borrow_mut().push(s.to_bits());
+            s
+        };
+        let room = self.causal_room.for_review_exam(inputs, &score);
+        let (right, total) = causal_exam::evaluate(&room)?;
+        let bits = out.into_inner();
+        if total != bits.len() || bits.iter().any(|&b| !f64::from_bits(b).is_finite()) {
+            return Err("invalid review exam score stream".into());
+        }
+        Ok((right, bits))
+    }
+
+    pub(crate) fn original_review_score(&self, a: &str, v: &str, b: &str) -> f64 {
+        self.causal_room.score(a, v, b)
+    }
+
+    pub(crate) fn review_gradient() -> f64 {
+        causal_rooms::MultiCausal3DRooms::check_gradient()
+    }
+
     pub(crate) fn memory(&self) -> &TextbookMemoryOrgan1 {
         &self.graduate.brain().organ1
     }

@@ -92,7 +92,7 @@ fn collect_nouns(tags: &[Tag<'_>]) -> Option<String> {
 
 /// Use POS for span boundaries, not a list of entities or physical verbs. Drop agentless
 /// passives, questions, unbound pronouns and clauses with explicit negation/modality.
-fn extract(jieba: &Jieba, clause: &str) -> Option<Triple> {
+pub(super) fn extract(jieba: &Jieba, clause: &str) -> Option<Triple> {
     let mut markers = clause.match_indices(['把', '被']);
     let (index, marker) = markers.next()?;
     if markers.next().is_some() {
