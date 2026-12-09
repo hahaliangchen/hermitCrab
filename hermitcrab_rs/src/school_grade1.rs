@@ -133,6 +133,97 @@ fn gate_and_deriv(v: [f64; 3]) -> (f64, [f64; 3]) {
     (g, [v[0] * factor, v[1] * factor, v[2] * factor])
 }
 
+/// ReLU-squared cosine resonance times the peer's physical transistor.
+fn cross_gate(parent: [f64; 3], peer: [f64; 3]) -> (f64, [f64; 3], [f64; 3]) {
+    let p = norm3(parent);
+    let c = norm3(peer);
+    if p <= 1e-9 || c <= 1e-9 {
+        return (0.0, [0.0; 3], [0.0; 3]);
+    }
+    let ph = scale3(parent, 1.0 / p);
+    let ch = scale3(peer, 1.0 / c);
+    let cosine = dot3(ph, ch);
+    if cosine <= 0.0 {
+        return (0.0, [0.0; 3], [0.0; 3]);
+    }
+    let (transistor, dt) = gate_and_deriv(peer);
+    let dc = 2.0 * cosine * transistor;
+    let dp = scale3(sub3(ch, scale3(ph, cosine)), dc / p);
+    let dcross = add3(scale3(sub3(ph, scale3(ch, cosine)), dc / c), scale3(dt, cosine * cosine));
+    (cosine * cosine * transistor, dp, dcross)
+}
+
+pub(crate) fn check_cross_room_gradient() -> f64 {
+    let mut rng = FastRng::new(0x407);
+    let mut cell = Atom3DCell::new(true, &mut rng);
+    cell.w_cross = rand_mat3(&mut rng, 0.2, 0.1);
+    let input = [0.1, 0.2, -0.1, 0.4, 0.1, -0.2, 0.3, -0.2, 0.1];
+    let parent = [0.5, 0.2, -0.1];
+    let peer = [0.3, -0.1, -0.2];
+    let dy = [-0.2, 0.3, 0.4];
+    let dl = [0.3, -0.1, -0.2];
+    let (cache, _, _) = cell.forward(input, Some(parent), Some(peer));
+    assert!(cache.g_cross > 0.0);
+    let mut gradients = Atom3DGrad::zero();
+    let (_, dp, dc) = cell.backward(&cache, dy, dl, &mut gradients);
+    let loss = |cell: &Atom3DCell, p, c| {
+        let (_, out, logits) = cell.forward(input, Some(p), Some(c));
+        dot3(out, dy) + dot3(logits, dl)
+    };
+    let mut error = 0.0f64;
+    let mut compare = |plus: f64, minus: f64, analytic: f64| {
+        let err = ((plus - minus) / 2e-6f64 - analytic).abs();
+        error = error.max(if err.is_finite() { err } else { f64::INFINITY });
+    };
+    for i in 0..3 {
+        for (is_parent, analytic) in [(true, dp[i]), (false, dc[i])] {
+            let eval = |h| {
+                let (mut p, mut c) = (parent, peer);
+                if is_parent { p[i] += h; } else { c[i] += h; }
+                loss(&cell, p, c)
+            };
+            compare(eval(1e-6), eval(-1e-6), analytic);
+        }
+        for j in 0..3 {
+            let original = cell.w_cross[i][j];
+            cell.w_cross[i][j] = original + 1e-6;
+            let plus = loss(&cell, parent, peer);
+            cell.w_cross[i][j] = original - 1e-6;
+            let minus = loss(&cell, parent, peer);
+            cell.w_cross[i][j] = original;
+            compare(plus, minus, gradients.w_cross[i][j]);
+        }
+    }
+    error
+}
+
+#[cfg(test)]
+mod school_grade4_cross_room_tests {
+    use super::*;
+
+    #[test]
+    fn orthogonal_and_opposite_peers_do_not_touch_output_or_gradients() {
+        let mut cell = Atom3DCell::new(true, &mut FastRng::new(9));
+        cell.w_cross = [[1.0; 3]; 3];
+        let parent = Some([1.0, 0.0, 0.0]);
+        let input = [0.2; 9];
+        let (_, y, logits) = cell.forward(input, parent, None);
+        for peer in [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0; 3]] {
+            let (cache, out, scores) = cell.forward(input, parent, Some(peer));
+            let mut grad = Atom3DGrad::zero();
+            let (_, _, dc) = cell.backward(&cache, [0.2; 3], [0.1; 3], &mut grad);
+            assert_eq!(cache.g_cross.to_bits(), 0);
+            assert_eq!(out.map(f64::to_bits), y.map(f64::to_bits));
+            assert_eq!(scores.map(f64::to_bits), logits.map(f64::to_bits));
+            assert_eq!(dc, [0.0; 3]);
+            assert_eq!(grad.w_cross, [[0.0; 3]; 3]);
+        }
+        let (cache, out, _) = cell.forward(input, parent, parent);
+        assert!(cache.g_cross > 0.0);
+        assert_ne!(out.map(f64::to_bits), y.map(f64::to_bits));
+        assert!(check_cross_room_gradient() < 1e-7);
+    }
+}
 #[inline]
 pub(crate) fn softmax3(logits: [f64; 3]) -> [f64; 3] {
     let m = logits[0].max(logits[1]).max(logits[2]);
@@ -557,6 +648,7 @@ pub struct Atom3DCell {
     pub w_m: [[f64; 3]; 3],
     pub w_r: [[f64; 3]; 3],
     pub w_prev: [[f64; 3]; 3], // Active ONLY when `has_prev_3d == true` (`3x12` vertical floor!)
+    pub w_cross: [[f64; 3]; 3],
     pub w_t: [[f64; 3]; 3],
     pub w_o: [[f64; 3]; 3],
     pub bias: [f64; 3],
@@ -570,6 +662,7 @@ struct Atom3DGrad {
     w_m: [[f64; 3]; 3],
     w_r: [[f64; 3]; 3],
     w_prev: [[f64; 3]; 3],
+    w_cross: [[f64; 3]; 3],
     w_t: [[f64; 3]; 3],
     w_o: [[f64; 3]; 3],
     bias: [f64; 3],
@@ -582,6 +675,10 @@ pub(crate) struct Atom3DCache {
     x_m: [f64; 3],
     x_r: [f64; 3],
     x_p: [f64; 3],
+    x_cross: [f64; 3],
+    g_cross: f64,
+    dg_parent: [f64; 3],
+    dg_cross: [f64; 3],
     g_l: f64, dg_l: [f64; 3],
     g_m: f64, dg_m: [f64; 3],
     g_r: f64, dg_r: [f64; 3],
@@ -598,6 +695,7 @@ impl Atom3DGrad {
     fn zero() -> Self {
         Self {
             w_l: [[0.0; 3]; 3], w_m: [[0.0; 3]; 3], w_r: [[0.0; 3]; 3], w_prev: [[0.0; 3]; 3],
+            w_cross: [[0.0; 3]; 3],
             w_t: [[0.0; 3]; 3], w_o: [[0.0; 3]; 3], bias: [0.0; 3],
             w_head: [[0.0; 3]; N_CLS], b_head: [0.0; N_CLS],
         }
@@ -613,6 +711,7 @@ impl Atom3DCell {
             w_m: rand_mat3(rng, 0.5, 0.35),
             w_r: rand_mat3(rng, 0.5, 0.35),
             w_prev: if has_prev_3d { rand_mat3(rng, 0.4, 0.30) } else { [[0.0; 3]; 3] },
+            w_cross: [[0.0; 3]; 3],
             w_t: rand_mat3(rng, 0.8, 0.25),
             w_o: rand_mat3(rng, 0.8, 0.25),
             bias: [0.0; 3],
@@ -625,7 +724,7 @@ impl Atom3DCell {
         }
     }
 
-    fn forward(&self, x9: [f64; 9], y_prev3: Option<[f64; 3]>) -> (Atom3DCache, [f64; 3], [f64; N_CLS]) {
+    fn forward(&self, x9: [f64; 9], y_prev3: Option<[f64; 3]>, peer: Option<[f64; 3]>) -> (Atom3DCache, [f64; 3], [f64; N_CLS]) {
         let x_l = [x9[0], x9[1], x9[2]];
         let x_m = [x9[3], x9[4], x9[5]];
         let x_r = [x9[6], x9[7], x9[8]];
@@ -642,6 +741,11 @@ impl Atom3DCell {
         for r in 0..3 {
             z[r] += g_l * wl_xl[r] + g_m * wm_xm[r] + g_r * wr_xr[r] + g_p * wp_xp[r];
         }
+        let x_cross = peer.unwrap_or([0.0; 3]);
+        let (g_cross, dg_parent, dg_cross) = peer.map_or((0.0, [0.0; 3], [0.0; 3]), |x| cross_gate(x_p, x));
+        if g_cross > 0.0 {
+            z = add3(z, scale3(mat3x3_mul_vec3(&self.w_cross, x_cross), g_cross));
+        }
         let h = [z[0].tanh(), z[1].tanh(), z[2].tanh()];
         let u = mat3x3_mul_vec3(&self.w_t, h);
         let wo_u = mat3x3_mul_vec3(&self.w_o, u);
@@ -650,12 +754,12 @@ impl Atom3DCell {
         for c in 0..N_CLS { logits[c] += dot3(self.w_head[c], y); }
         let cache = Atom3DCache {
             x_l, x_m, x_r, x_p, g_l, dg_l, g_m, dg_m, g_r, dg_r, g_p,
-            wl_xl, wm_xm, wr_xr, h, u, y,
+            x_cross, g_cross, dg_parent, dg_cross, wl_xl, wm_xm, wr_xr, h, u, y,
         };
         (cache, y, logits)
     }
 
-    fn backward(&self, c: &Atom3DCache, g_y_ext: [f64; 3], g_logits: [f64; N_CLS], g: &mut Atom3DGrad) -> ([f64; 9], [f64; 3]) {
+    fn backward(&self, c: &Atom3DCache, g_y_ext: [f64; 3], g_logits: [f64; N_CLS], g: &mut Atom3DGrad) -> ([f64; 9], [f64; 3], [f64; 3]) {
         let mut g_y = g_y_ext;
         for cl in 0..N_CLS {
             g.b_head[cl] += g_logits[cl];
@@ -696,14 +800,23 @@ impl Atom3DCell {
         let gx_l = add3(scale3(mat3t_mul_vec3(&self.w_l, g_z), c.g_l), scale3(c.dg_l, dot3(g_z, c.wl_xl)));
         let gx_m = add3(scale3(mat3t_mul_vec3(&self.w_m, g_z), c.g_m), scale3(c.dg_m, dot3(g_z, c.wm_xm)));
         let gx_r = add3(scale3(mat3t_mul_vec3(&self.w_r, g_z), c.g_r), scale3(c.dg_r, dot3(g_z, c.wr_xr)));
-        let gx_p = if self.has_prev_3d {
+        let mut gx_p = if self.has_prev_3d {
             let (_, dg) = gate_and_deriv(c.x_p);
             let projection = mat3x3_mul_vec3(&self.w_prev, c.x_p);
             add3(scale3(mat3t_mul_vec3(&self.w_prev, g_z), c.g_p), scale3(dg, dot3(g_z, projection)))
         } else {
             [0.0; 3]
         };
-        ([gx_l[0], gx_l[1], gx_l[2], gx_m[0], gx_m[1], gx_m[2], gx_r[0], gx_r[1], gx_r[2]], gx_p)
+        let mut gx_cross = [0.0; 3];
+        if c.g_cross > 0.0 {
+            let beta = dot3(g_z, mat3x3_mul_vec3(&self.w_cross, c.x_cross));
+            gx_p = add3(gx_p, scale3(c.dg_parent, beta));
+            gx_cross = add3(scale3(mat3t_mul_vec3(&self.w_cross, g_z), c.g_cross), scale3(c.dg_cross, beta));
+            for (row, dz) in g.w_cross.iter_mut().zip(g_z) {
+                for (entry, x) in row.iter_mut().zip(c.x_cross) { *entry += c.g_cross * dz * x; }
+            }
+        }
+        ([gx_l[0], gx_l[1], gx_l[2], gx_m[0], gx_m[1], gx_m[2], gx_r[0], gx_r[1], gx_r[2]], gx_p, gx_cross)
     }
 
     fn apply_grad(&mut self, g: &Atom3DGrad, lr: f64, wd: f64) {
@@ -720,6 +833,9 @@ impl Atom3DCell {
                 upd(&mut self.w_r[r][col], g.w_r[r][col], true);
                 if self.has_prev_3d {
                     upd(&mut self.w_prev[r][col], g.w_prev[r][col], true);
+                }
+                if g.w_cross[r][col] != 0.0 {
+                    upd(&mut self.w_cross[r][col], g.w_cross[r][col], true);
                 }
                 upd(&mut self.w_t[r][col], g.w_t[r][col], true);
                 upd(&mut self.w_o[r][col], g.w_o[r][col], true);
@@ -769,6 +885,8 @@ impl Atom3DCell {
 #[derive(Clone)]
 pub struct OnionLayer {
     pub layer: u8,
+    pub(crate) parent_idx: Option<usize>,
+    pub(crate) cross_peer: Option<usize>,
     pub frozen: bool,
     pub has_prev_3d: bool,
     pub name: String,
@@ -779,10 +897,26 @@ pub(crate) struct OnionLayerCache {
     pub(crate) cell_caches: Vec<Atom3DCache>,
 }
 
+struct FloorTrace {
+    cache: OnionLayerCache,
+    output: [f64; 3],
+    logits: [f64; N_CLS],
+}
+
 impl OnionLayer {
     pub fn new(layer: u8, name: String, has_prev_3d: bool, rng: &mut FastRng) -> Self {
+        let parent = has_prev_3d.then(|| usize::from(layer) - 2);
+        Self::with_edges(usize::from(layer) - 1, name, parent, None, rng)
+    }
+
+    pub(crate) fn with_edges(idx: usize, name: String, parent_idx: Option<usize>, cross_peer: Option<usize>, rng: &mut FastRng) -> Self {
+        assert!(parent_idx.is_none_or(|p| p < idx));
+        assert!(cross_peer.is_none_or(|p| p < idx && Some(p) != parent_idx && parent_idx.is_some()));
+        let has_prev_3d = parent_idx.is_some();
         Self {
-            layer,
+            layer: u8::try_from(idx + 1).expect("floor index fits in u8"),
+            parent_idx,
+            cross_peer,
             frozen: false,
             has_prev_3d,
             name,
@@ -794,7 +928,8 @@ impl OnionLayer {
         let rows = self.cells.len() * 3;
         let cols = if self.has_prev_3d { 12 } else { 9 };
         if self.has_prev_3d {
-            format!("{}x{} ({}x3D on L{})", rows, cols, self.cells.len(), self.layer - 1)
+            format!("{}x{} ({}x3D on L{}{})", rows, cols, self.cells.len(), self.parent_idx.unwrap() + 1,
+                self.cross_peer.map_or_else(String::new, |peer| format!(" ↔ L{}", peer + 1)))
         } else {
             format!("{}x{} ({}x3D)", rows, cols, self.cells.len())
         }
@@ -814,11 +949,15 @@ impl OnionLayer {
     }
 
     pub(crate) fn forward(&self, x9: [f64; 9], y_prev3: Option<[f64; 3]>) -> (OnionLayerCache, [f64; 3], [f64; N_CLS]) {
+        self.forward_with_peer(x9, y_prev3, None)
+    }
+
+    fn forward_with_peer(&self, x9: [f64; 9], y_prev3: Option<[f64; 3]>, peer: Option<[f64; 3]>) -> (OnionLayerCache, [f64; 3], [f64; N_CLS]) {
         let mut cell_caches = Vec::with_capacity(self.cells.len());
         let mut y_sum = [0.0; 3];
         let mut logits = [0.0; N_CLS];
         for cell in &self.cells {
-            let (cc, yc, lc) = cell.forward(x9, y_prev3);
+            let (cc, yc, lc) = cell.forward(x9, y_prev3, peer);
             y_sum = add3(y_sum, yc);
             for cl in 0..N_CLS { logits[cl] += lc[cl]; }
             cell_caches.push(cc);
@@ -841,7 +980,7 @@ impl OnionLayer {
         let mut gx9_total = [0.0; 9];
         for (cell, cc) in self.cells.iter_mut().zip(cache.cell_caches.iter()) {
             let mut g = Atom3DGrad::zero();
-            let (gx9, _) = cell.backward(cc, g_y_cell, g_logits, &mut g);
+            let (gx9, _, _) = cell.backward(cc, g_y_cell, g_logits, &mut g);
             for i in 0..9 { gx9_total[i] += gx9[i]; }
             cell.apply_grad(&g, lr, wd);
         }
@@ -1088,28 +1227,48 @@ impl Grade1StudentBrain {
         }
     }
 
-    /// Compute the frozen lower floor's 3D output `y_prev3` feeding into `target_idx` (`3x12` vertical stack!).
-    pub fn prev_floor_3d(&self, target_idx: usize, x9: [f64; 9]) -> Option<[f64; 3]> {
-        if target_idx == 0 {
-            return None;
-        }
-        let mut y_prev: Option<[f64; 3]> = None;
-        for idx in 0..target_idx {
-            let (_, y3, _) = self.layers[idx].forward(x9, y_prev);
-            y_prev = Some(y3);
-        }
-        y_prev
+    /// Evaluate only the requested floor's dependency graph. Both edges point to
+    /// earlier frozen sources, and a shared ancestor is evaluated at most once.
+    fn evaluate_floor(&self, idx: usize, x9: [f64; 9], trace: &mut [Option<FloorTrace>]) {
+        if trace[idx].is_some() { return; }
+        let floor = &self.layers[idx];
+        let mut source = |edge: Option<usize>| edge.map(|source| {
+            assert!(source < idx, "floor edges must point backward");
+            self.evaluate_floor(source, x9, trace);
+            trace[source].as_ref().expect("evaluated source").output
+        });
+        let parent = source(floor.parent_idx);
+        let peer = source(floor.cross_peer);
+        let (cache, output, logits) = floor.forward_with_peer(x9, parent, peer);
+        trace[idx] = Some(FloorTrace { cache, output, logits });
     }
 
-    /// Forward cleanly up to a specific Onion floor (`L1: 3x9/6x9`, `L2+: 3x12` standing on frozen lower floor!).
+    fn trace_floor(&self, target: usize, x9: [f64; 9]) -> Vec<Option<FloorTrace>> {
+        let mut trace = (0..=target).map(|_| None).collect::<Vec<_>>();
+        self.evaluate_floor(target, x9, &mut trace);
+        trace
+    }
+
+    /// Compatibility adapter for the original, peer-less legacy training routines.
+    pub fn prev_floor_3d(&self, target_idx: usize, x9: [f64; 9]) -> Option<[f64; 3]> {
+        let idx = self.layers[target_idx].parent_idx?;
+        let trace = self.trace_floor(idx, x9);
+        Some(trace[idx].as_ref()?.output)
+    }
+
+    pub(crate) fn cross_gate_on(&self, target: usize, x9: [f64; 9]) -> bool {
+        if self.layers[target].cross_peer.is_none() { return false; }
+        let trace = self.trace_floor(target, x9);
+        trace[target].as_ref().unwrap().cache.cell_caches.iter().any(|c| c.g_cross > 0.0)
+    }
+
     pub fn predict_layer(&self, layer_idx: usize, x9: [f64; 9]) -> (usize, [f64; 3]) {
-        let y_prev = self.prev_floor_3d(layer_idx, x9);
-        let (_, _, logits) = self.layers[layer_idx].forward(x9, y_prev);
-        let probs = softmax3(logits);
+        let trace = self.trace_floor(layer_idx, x9);
+        let probs = softmax3(trace[layer_idx].as_ref().unwrap().logits);
         (argmax3(probs), probs)
     }
 
-    /// Backpropagate through the frozen stack to its shared text input. Only the target floor steps.
+    /// Propagate input gradients through both edges, stepping only the target floor.
     pub(crate) fn train_text_floor(
         &mut self,
         target: usize,
@@ -1117,36 +1276,29 @@ impl Grade1StudentBrain {
         label: usize,
         lr: f64,
     ) -> [f64; 9] {
-        let mut caches = Vec::with_capacity(target + 1);
-        let mut previous = None;
-        let mut logits = [0.0; N_CLS];
-        for floor in &self.layers[..=target] {
-            let (cache, output, scores) = floor.forward(x9, previous);
-            caches.push(cache);
-            previous = Some(output);
-            logits = scores;
-        }
-        let mut d_logits = softmax3(logits);
-        d_logits[label] -= 1.0;
-        let mut prev_gradient = [0.0; 3];
+        let trace = self.trace_floor(target, x9);
+        let mut target_gradient = softmax3(trace[target].as_ref().unwrap().logits);
+        target_gradient[label] -= 1.0;
+        let mut gradients = vec![[0.0; 3]; trace.len()];
         let mut input_gradient = [0.0; 9];
-        for i in (0..=target).rev() {
+        for (i, step) in trace.into_iter().enumerate().rev() {
+            let Some(step) = step else { continue; };
             let floor = &mut self.layers[i];
             let gain = 1.0 / floor.cells.len() as f64;
-            let mut next_prev_gradient = [0.0; 3];
-            for (cell, cache) in floor.cells.iter_mut().zip(&caches[i].cell_caches) {
+            let mut dp = [0.0; 3];
+            let mut dc = [0.0; 3];
+            let dy = scale3(gradients[i], gain);
+            let dl = if i == target { target_gradient } else { [0.0; N_CLS] };
+            for (cell, cache) in floor.cells.iter_mut().zip(&step.cache.cell_caches) {
                 let mut params = Atom3DGrad::zero();
-                let (dx, dp) = cell.backward(cache, scale3(prev_gradient, gain), d_logits, &mut params);
-                for (sum, grad) in input_gradient.iter_mut().zip(dx) {
-                    *sum += grad;
-                }
-                next_prev_gradient = add3(next_prev_gradient, dp);
-                if i == target && lr != 0.0 {
-                    cell.apply_grad(&params, lr, 0.0);
-                }
+                let (dx, parent, peer) = cell.backward(cache, dy, dl, &mut params);
+                for (sum, grad) in input_gradient.iter_mut().zip(dx) { *sum += grad; }
+                dp = add3(dp, parent);
+                dc = add3(dc, peer);
+                if i == target && lr != 0.0 { cell.apply_grad(&params, lr, 0.0); }
             }
-            prev_gradient = next_prev_gradient;
-            d_logits = [0.0; N_CLS];
+            if let Some(p) = floor.parent_idx { gradients[p] = add3(gradients[p], dp); }
+            if let Some(c) = floor.cross_peer { gradients[c] = add3(gradients[c], dc); }
         }
         input_gradient
     }
@@ -1156,8 +1308,9 @@ impl Grade1StudentBrain {
         if subset.is_empty() { return 1.0; }
         let mut ok = 0usize;
         for p in &subset {
-            let y_prev = self.prev_floor_3d(layer_idx, p.x9);
-            let (_, y3, logits_layer) = self.layers[layer_idx].forward(p.x9, y_prev);
+            let trace = self.trace_floor(layer_idx, p.x9);
+            let target = trace[layer_idx].as_ref().unwrap();
+            let (y3, logits_layer) = (target.output, target.logits);
             let (_, _, logits_top) = self.top64.forward(y3);
             let combined = [
                 logits_layer[0] + 0.5 * logits_top[0],

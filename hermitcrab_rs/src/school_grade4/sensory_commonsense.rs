@@ -12,10 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jieba_rs::Jieba;
 
-use super::sensory_textbooks::{TextbookSentence, Triple};
+use super::sensory_textbooks::TextbookSentence;
 
-use crate::math3d::{cross3, dot3, norm3, unit3, FastRng};
-use crate::school_grade1::{is_cjk, scale3, sub3, PureSensoryOrgan3};
+use crate::school_grade1::{is_cjk, PureSensoryOrgan3};
 
 /// Strictly general Grades 1-4 Chinese elementary emotional & moral-attitude bipolar pairs.
 /// ZERO exam-specific verbs or phrasing — pure standard elementary vocabulary only!
@@ -340,227 +339,7 @@ pub(super) fn sentence_sensory_polarity(organ3: &PureSensoryOrgan3, text: &str) 
     }
 }
 
-// ============================================================================
-// Physical Action-Direction Commonsense Room (`CausalActionRoom`)
-//   Pure 3D Antisymmetric Lie-Bracket Geometry: s(A, V, B) = (e_A × e_B) · e_V
-//   Guarantees s(B, V, A) = -s(A, V, B) identically!
-// ============================================================================
-
-const ELEMENTARY_PHYSICS: &[(&str, &str, &str)] = &[
-    // Heat/Dry/Melt family (shared anchors connect 太阳/阳光/火焰/热风 -> 衣服/湿布/积雪/冰块/露珠!)
-    ("太阳", "晒干", "衣服"),
-    ("太阳", "晒干", "湿布"),
-    ("阳光", "晒干", "湿布"),
-    ("阳光", "烤干", "衣服"),
-    ("太阳", "融化", "积雪"),
-    ("火焰", "融化", "冰块"),
-    ("火焰", "融化", "积雪"),
-    ("火焰", "烤干", "湿布"),
-    ("热风", "吹干", "露珠"),
-    ("热风", "晒干", "露珠"),
-    ("阳光", "吹干", "露珠"),
-    // Weather / Nature family
-    ("清水", "扑灭", "火焰"),
-    ("雨水", "打湿", "泥土"),
-    ("雨水", "打湿", "树叶"),
-    ("大风", "吹落", "树叶"),
-    ("大风", "吹散", "浓雾"),
-    ("小猫", "抓住", "老鼠"),
-    ("太阳", "照亮", "大地"),
-];
-
-pub(super) struct CausalActionRoom {
-    pub(super) entities: BTreeMap<String, [f64; 3]>,
-    pub(super) verbs: BTreeMap<String, [f64; 3]>,
-    frozen: bool,
-    seen: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
-}
-
-impl CausalActionRoom {
-    pub(super) fn new() -> Self {
-        Self {
-            entities: BTreeMap::new(),
-            verbs: BTreeMap::new(),
-            frozen: false,
-            seen: BTreeMap::new(),
-        }
-    }
-
-    fn seed_3d(key: &str, salt: u64) -> [f64; 3] {
-        let mut h = 0xcbf29ce484222325_u64 ^ salt;
-        for b in key.bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
-        }
-        let mut rng = FastRng::new(h);
-        scale3(
-            unit3([rng.next_normal(), rng.next_normal(), rng.next_normal()]),
-            0.35,
-        )
-    }
-
-    fn ensure(&mut self, a: &str, v: &str, b: &str) {
-        self.entities
-            .entry(a.to_string())
-            .or_insert_with(|| Self::seed_3d(a, 0x1111));
-        self.entities
-            .entry(b.to_string())
-            .or_insert_with(|| Self::seed_3d(b, 0x1111));
-        self.verbs
-            .entry(v.to_string())
-            .or_insert_with(|| Self::seed_3d(v, 0x2222));
-    }
-
-    /// Antisymmetric 3D scalar triple product: `s(A, V, B) = (e_A × e_B) · e_V`.
-    pub(super) fn score(&self, a: &str, v: &str, b: &str) -> f64 {
-        let (Some(&ea), Some(&ev), Some(&eb)) = (
-            self.entities.get(a),
-            self.verbs.get(v),
-            self.entities.get(b),
-        ) else {
-            return 0.0;
-        };
-        dot3(cross3(ea, eb), ev)
-    }
-
-    /// Differentiable logistic loss + exact analytical gradients `(loss, g_ea, g_ev, g_eb)`.
-    /// Trains BOTH positive `(A, V, B) -> +1` and reversed `(B, V, A) -> -1` (naturally identical gradient!).
-    pub(super) fn loss_and_grad(
-        &self,
-        a: &str,
-        v: &str,
-        b: &str,
-        label_pos: bool,
-    ) -> (f64, [f64; 3], [f64; 3], [f64; 3]) {
-        let ea = self.entities[a];
-        let ev = self.verbs[v];
-        let eb = self.entities[b];
-        let s = dot3(cross3(ea, eb), ev);
-        let y = if label_pos { 1.0 } else { -1.0 };
-        let z = y * s;
-        let loss = (-z).max(0.0) + (-z.abs()).exp().ln_1p();
-        let ds = -y / (1.0 + z.exp());
-        // d((ea x eb) . ev) / d(ea) = eb x ev
-        // d((ea x eb) . ev) / d(eb) = ev x ea
-        // d((ea x eb) . ev) / d(ev) = ea x eb
-        let g_ea = scale3(cross3(eb, ev), ds);
-        let g_eb = scale3(cross3(ev, ea), ds);
-        let g_ev = scale3(cross3(ea, eb), ds);
-        (loss, g_ea, g_ev, g_eb)
-    }
-
-    /// Exact central finite-difference gradient check (< 1e-7).
-    pub(super) fn check_gradient() -> f64 {
-        let mut room = Self::new();
-        room.ensure("太阳", "晒干", "衣服");
-        let (_, g_a, g_v, g_b) = room.loss_and_grad("太阳", "晒干", "衣服", true);
-        let eps = 1e-6;
-        let mut max_err = 0.0f64;
-        for (is_verb, key, ana) in [
-            (false, "太阳", g_a),
-            (true, "晒干", g_v),
-            (false, "衣服", g_b),
-        ] {
-            for k in 0..3 {
-                let map = if is_verb {
-                    &mut room.verbs
-                } else {
-                    &mut room.entities
-                };
-                let base = map[key][k];
-                map.get_mut(key).unwrap()[k] = base + eps;
-                let lp = room.loss_and_grad("太阳", "晒干", "衣服", true).0;
-                let map = if is_verb {
-                    &mut room.verbs
-                } else {
-                    &mut room.entities
-                };
-                map.get_mut(key).unwrap()[k] = base - eps;
-                let lm = room.loss_and_grad("太阳", "晒干", "衣服", true).0;
-                let map = if is_verb {
-                    &mut room.verbs
-                } else {
-                    &mut room.entities
-                };
-                map.get_mut(key).unwrap()[k] = base;
-                let num = (lp - lm) / (2.0 * eps);
-                let error = (num - ana[k]).abs();
-                max_err = max_err.max(if error.is_finite() {
-                    error
-                } else {
-                    f64::INFINITY
-                });
-            }
-        }
-        max_err
-    }
-
-    /// One source-ordered pass. Each record only changes its three active 3D slots.
-    pub(super) fn train(&mut self, examples: &[Triple]) {
-        assert!(!self.frozen);
-        for (a, v, b) in ELEMENTARY_PHYSICS.iter().map(|&(a, v, b)| (a, v, b)).chain(
-            examples
-                .iter()
-                .map(|(a, v, b)| (a.as_str(), v.as_str(), b.as_str())),
-        ) {
-            if !self
-                .seen
-                .entry(a.into())
-                .or_default()
-                .entry(v.into())
-                .or_default()
-                .insert(b.into())
-            {
-                continue;
-            }
-            self.ensure(a, v, b);
-            // Bounded local correction, not repeated passes over the accumulated corpus.
-            for _ in 0..16 {
-                if self.score(a, v, b) >= 1.0 {
-                    break;
-                }
-                let (_, ga, gv, gb) = self.loss_and_grad(a, v, b, true);
-                let update = |value: &mut [f64; 3], gradient: [f64; 3]| {
-                    *value = sub3(*value, scale3(gradient, 0.16));
-                    let norm = norm3(*value);
-                    if norm > 2.0 {
-                        *value = scale3(*value, 2.0 / norm);
-                    }
-                };
-                update(self.entities.get_mut(a).unwrap(), ga);
-                update(self.verbs.get_mut(v).unwrap(), gv);
-                update(self.entities.get_mut(b).unwrap(), gb);
-            }
-        }
-        self.frozen = true;
-        let room = &*self;
-        let scores = self.seen.iter().flat_map(|(a, verbs)| {
-            verbs
-                .iter()
-                .flat_map(move |(v, objects)| objects.iter().map(move |b| room.score(a, v, b)))
-        });
-        let (right, total) = scores.fold((0, 0), |(right, total), s| {
-            (right + usize::from(s > 0.0), total + 1)
-        });
-        println!("[Causal training] {} foundation + {} textbook records; {right}/{total} unique directions retained; {} entities / {} verbs", ELEMENTARY_PHYSICS.len(), examples.len(), self.entities.len(), self.verbs.len());
-    }
-
-    pub(super) fn saw(&self, a: &str, v: &str, b: &str) -> bool {
-        assert!(self.frozen);
-        self.seen
-            .get(a)
-            .and_then(|verbs| verbs.get(v))
-            .is_some_and(|objects| objects.contains(b))
-    }
-
-    pub(super) fn bits(&self) -> Vec<u64> {
-        self.entities
-            .values()
-            .chain(self.verbs.values())
-            .flat_map(|v| v.map(f64::to_bits))
-            .chain([self.frozen.into()])
-            .collect()
-    }
-}
+pub(super) use super::causal_rooms::MultiCausal3DRooms as CausalActionRoom;
 
 #[cfg(test)]
 mod tests {
@@ -607,7 +386,7 @@ mod tests {
     fn causal_direction_flips_and_unseen_slots_return_zero() {
         let mut room = CausalActionRoom::new();
         let test = ("工人".to_owned(), "搬".to_owned(), "箱子".to_owned());
-        room.train(&[test]);
+        room.train(&[test]).unwrap();
         let forward = room.score("工人", "搬", "箱子");
         assert!(forward > 0.0);
         assert_eq!(forward, -room.score("箱子", "搬", "工人"));

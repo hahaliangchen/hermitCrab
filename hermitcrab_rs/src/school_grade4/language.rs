@@ -569,19 +569,26 @@ pub(super) fn check_gradient(brain: &mut Grade1StudentBrain, input: &TextInput) 
 pub(super) fn teach(
     brain: &mut Grade1StudentBrain,
     name: &str,
+    parent: usize,
+    peer: Option<usize>,
     lessons: &[(TextInput, usize)],
     freeze_log: &mut super::audit::FreezeAudit,
 ) -> Result<(usize, Encoder), &'static str> {
     let mut encoder = Encoder::default();
     let idx = brain.layers.len();
+    assert!(parent < idx && brain.layers[parent].frozen);
+    assert!(peer.is_none_or(|i| i < idx && brain.layers[i].frozen));
     // Isolate the incoming course on its own floor; use the inherited 64x64 fuse to check old probes.
     let fuse: Vec<_> = (0..idx).map(|i| brain.eval_probes_on_layer(i)).collect();
-    brain.layers.push(OnionLayer::new(
-        (idx + 1) as u8,
+    brain.layers.push(OnionLayer::with_edges(
+        idx,
         name.into(),
-        true,
+        Some(parent),
+        peer,
         &mut brain.rng,
     ));
+    // Mitosis in one subject must not advance another subject's initialization stream.
+    let mut sibling_rng = FastRng::new(brain.rng.clone().next_u64());
     brain.split_count += 1;
     let mut documents = BTreeMap::new();
     for (input, _) in lessons {
@@ -634,7 +641,7 @@ pub(super) fn teach(
         if misses.is_empty() || sibling == 2 {
             break;
         }
-        brain.layers[idx].grow_horizontal_3d_sibling(&mut brain.rng);
+        brain.layers[idx].grow_horizontal_3d_sibling(&mut sibling_rng);
         brain.horiz_growth_count += 1;
         encoder.frozen = true;
         freeze_log.record_frozen_cells(brain, idx);
@@ -642,6 +649,21 @@ pub(super) fn teach(
     encoder.frozen = true;
     brain.layers[idx].freeze_all();
     freeze_log.record_floor(brain, idx);
+    if peer.is_some() {
+        let open = lessons
+            .iter()
+            .filter(|(x, _)| brain.cross_gate_on(idx, encoder.features(x)))
+            .count();
+        let max_weight = brain.layers[idx]
+            .cells
+            .iter()
+            .flat_map(|cell| cell.w_cross.iter().flatten().map(|w| w.abs()))
+            .fold(0.0, f64::max);
+        println!(
+            "[Floor cross {name}] open={open}/{} | max |W_cross|={max_weight:.6}",
+            lessons.len()
+        );
+    }
     if fuse
         .iter()
         .enumerate()

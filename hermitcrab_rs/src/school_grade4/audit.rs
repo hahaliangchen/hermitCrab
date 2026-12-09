@@ -9,6 +9,7 @@ fn cell_bits(cell: &Atom3DCell) -> Vec<u64> {
         cell.w_m,
         cell.w_r,
         cell.w_prev,
+        cell.w_cross,
         cell.w_t,
         cell.w_o,
         cell.w_head,
@@ -37,6 +38,8 @@ fn floor_bits(brain: &Grade1StudentBrain, i: usize) -> Vec<u64> {
         floor.frozen.into(),
         floor.has_prev_3d.into(),
         floor.cells.len() as u64,
+        floor.parent_idx.map_or(0, |idx| idx as u64 + 1),
+        floor.cross_peer.map_or(0, |idx| idx as u64 + 1),
     ]
     .into_iter()
     .chain(floor.name.bytes().map(u64::from))

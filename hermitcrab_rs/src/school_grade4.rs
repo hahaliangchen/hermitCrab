@@ -1,10 +1,13 @@
 //! Continuous grade-four schooling and a read-only, joint grade 1–4 exam.
 mod audit;
 mod causal_exam;
+mod causal_rooms;
 mod curriculum;
 mod exam;
 mod geometry;
 mod language;
+mod patient_state;
+mod room_rotation;
 mod sensory_commonsense;
 mod sensory_textbooks;
 mod textbook_windows;
@@ -329,9 +332,49 @@ fn reading_dev(
     correct
 }
 
+/// Perturb the reading floor on a disposable clone and compare every math lesson's logits.
+fn verify_subject_isolation(
+    brain: &Grade1StudentBrain,
+    reading: &FrozenRoute,
+    reading_lessons: &[(TextInput, usize)],
+    math: [(&FrozenRoute, &[(TextInput, usize)]); 2],
+) -> Result<(), &'static str> {
+    let mut probe = brain.clone();
+    for cell in &mut probe.layers[reading.0].cells {
+        cell.bias[0] += 0.371;
+        cell.b_head[1] += 0.237;
+    }
+    let changed = reading_lessons
+        .iter()
+        .filter(|(input, _)| {
+            let x = reading.1.features(input);
+            brain.predict_layer(reading.0, x).1.map(f64::to_bits)
+                != probe.predict_layer(reading.0, x).1.map(f64::to_bits)
+        })
+        .count();
+    let mut total = 0;
+    for (route, lessons) in math {
+        for (input, _) in lessons {
+            let x = route.1.features(input);
+            if brain.predict_layer(route.0, x).1.map(f64::to_bits)
+                != probe.predict_layer(route.0, x).1.map(f64::to_bits)
+            {
+                return Err("reading floor perturbation changed math probabilities");
+            }
+            total += 1;
+        }
+    }
+    if changed == 0 || total == 0 {
+        return Err("vacuous subject isolation probe");
+    }
+    println!("[Subject isolation] L8 perturbation changed {changed}/{} reading probabilities; math bit-identical={total}/{total}", reading_lessons.len());
+    Ok(())
+}
+
 pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut graduate = graduate_grade1_and_2_and_3()?;
+    let (grammar, conjunction, math_parent) = graduate.subject_floors();
     let memory_prefix = MemoryPrefix::capture(&graduate.brain().organ1);
     let mut boundaries = graduate.room_boundaries().to_vec();
     let mut freeze = FreezeAudit::default();
@@ -363,11 +406,24 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         &TextInput::problem("课桌排了5列，每列摆好4张，还需添2张，一共有多少张？"),
     );
     let role_err = QuantityRoles::check_gradient();
+    let cross_err = crate::school_grade1::check_cross_room_gradient();
+    let bridge_err = room_rotation::check_bridge_gradient();
+    let state_err = patient_state::check_gradient();
+    println!("[G4 room gradients] bridge={bridge_err:.3e} | patient={state_err:.3e}");
     let causal_err = sensory_commonsense::CausalActionRoom::check_gradient();
-    println!("[G4 gradients] angle={angle_err:.3e} | reading QK→3x12={reading_err:.3e} | math QK→3x12={math_err:.3e} | quantity roles={role_err:.3e} | causal 3D={causal_err:.3e}");
-    if ![angle_err, reading_err, math_err, role_err, causal_err]
-        .into_iter()
-        .all(|e| e.is_finite() && e < GRAD_LIMIT)
+    println!("[G4 gradients] angle={angle_err:.3e} | reading QK→3x12={reading_err:.3e} | math QK→3x12={math_err:.3e} | quantity roles={role_err:.3e} | causal 3D={causal_err:.3e} | floor cross={cross_err:.3e}");
+    if ![
+        angle_err,
+        reading_err,
+        math_err,
+        role_err,
+        causal_err,
+        cross_err,
+        bridge_err,
+        state_err,
+    ]
+    .into_iter()
+    .all(|e| e.is_finite() && e < GRAD_LIMIT)
     {
         return Err("grade-four finite-difference gate failed".into());
     }
@@ -421,8 +477,12 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         return Err("no textbook action directions passed the extraction gate".into());
     }
     let mut causal_room = sensory_commonsense::CausalActionRoom::new();
-    causal_room.train(&extracted);
-    freeze.record_rooms(&[("Causal3D", causal_room.bits())]);
+    causal_room.train(&extracted)?;
+    let state_rooms = patient_state::PatientRooms::teach(&causal_room, patient_state::LESSONS)?;
+    freeze.record_rooms(&[
+        ("Causal3D", causal_room.bits()),
+        ("PatientState", state_rooms.bits()),
+    ]);
 
     let mut angle = AngleSO3::new();
     angle.learn();
@@ -435,6 +495,8 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
             let route = language::teach(
                 &mut baseline,
                 "L8:开发对照（无频率抑制）",
+                conjunction,
+                Some(grammar),
                 &unweighted,
                 &mut baseline_audit,
             )?;
@@ -452,17 +514,39 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
     let reading = language::teach(
         graduate.brain_mut(),
         "L8:跨句阅读",
+        conjunction,
+        Some(grammar),
         &reading_lessons,
         &mut freeze,
     )?;
     let reading_bits = reading.1.bits();
     let (first, next) = curriculum::problems();
-    let route_a = language::teach(graduate.brain_mut(), "L9a:第一步算子", &first, &mut freeze)?;
+    let route_a = language::teach(
+        graduate.brain_mut(),
+        "L9a:第一步算子",
+        math_parent,
+        Some(conjunction),
+        &first,
+        &mut freeze,
+    )?;
     let route_a_bits = route_a.1.bits();
-    let route_b = language::teach(graduate.brain_mut(), "L9b:组合算子", &next, &mut freeze)?;
+    let route_b = language::teach(
+        graduate.brain_mut(),
+        "L9b:组合算子",
+        route_a.0,
+        None,
+        &next,
+        &mut freeze,
+    )?;
     let route_b_bits = route_b.1.bits();
     let roles = QuantityRoles::teach(curriculum::DIVISION_ROLES)?;
     let role_bits = roles.bits();
+    verify_subject_isolation(
+        graduate.brain(),
+        &reading,
+        &reading_lessons,
+        [(&route_a, &first), (&route_b, &next)],
+    )?;
     if curriculum_only {
         let mastered = reading_lessons
             .iter()
@@ -541,6 +625,8 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
     println!("[C14] raw Chinese discourse (Organ 3 + QK→L8)={correct}/{reading_total}; bit-identical opposite-label pairs={collisions}/{}", exam::READING.len());
     let (causal_ok, causal_tot) = causal_exam::evaluate(&causal_room)?;
     println!("[C14b] Zero-Shot 3D Physical Causality (太阳晒干露珠 vs 露珠晒干太阳)={causal_ok}/{causal_tot}");
+    let (patient_ok, patient_total) = patient_state::evaluate(&state_rooms, &causal_room)?;
+    println!("[Patient blind] bound-role state transfer={patient_ok}/{patient_total}");
     let geometry_ok = math_exam(&angle, &decimal);
     let mut score = 0;
     let mut composition = (0, 0);
@@ -585,7 +671,9 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         return Err("frozen grade-four encoder drift".into());
     }
     let mut rooms = inherited_rooms(&graduate);
+    causal_room.verify()?;
     rooms.push(("Causal3D", causal_room.bits()));
+    rooms.push(("PatientState", state_rooms.bits()));
     rooms.push(("Angle", angle.bits()));
     println!("[Growth] {} floors / {} horizontal siblings / {} SO(3) generators (fixed point shares Decimal)",
         brain.layers.len(), brain.horiz_growth_count, rooms.len());
@@ -596,6 +684,7 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
     let graduated = all_recall
         && correct == reading_total
         && causal_ok == causal_tot
+        && patient_ok == patient_total
         && geometry_ok
         && score == exam::PROBLEMS.len();
     println!(

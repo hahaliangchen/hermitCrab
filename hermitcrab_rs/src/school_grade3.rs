@@ -722,6 +722,9 @@ impl Grade123Bundle {
     pub(crate) fn brain(&self) -> &Grade1StudentBrain { &self.b12.brain }
     pub(crate) fn brain_mut(&mut self) -> &mut Grade1StudentBrain { &mut self.b12.brain }
     pub(crate) fn decimal(&self) -> &DecimalSO3 { &self.b12.dec_so3 }
+    pub(crate) fn subject_floors(&self) -> (usize, usize, usize) {
+        (self.b12.l4_idx, self.l6_idx, self.l7_idx)
+    }
     pub(crate) fn course6_equivalent(&self, premise: &str, hypothesis: &str) -> bool {
         let bundle = &self.b12;
         let features = bundle.pair_enc.encode_pair(premise, hypothesis).0;
