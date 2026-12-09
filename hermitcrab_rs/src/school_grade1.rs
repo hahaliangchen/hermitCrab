@@ -36,22 +36,22 @@ const FORGET_THRESHOLD: f64 = 0.05;
 // ============================================================================
 
 #[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 #[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+pub(crate) fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
 #[inline]
-fn mat3t_mul_vec3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+pub(crate) fn mat3t_mul_vec3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [
         m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
         m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
@@ -74,7 +74,7 @@ fn rand_mat3(rng: &mut FastRng, diag: f64, std: f64) -> [[f64; 3]; 3] {
 ///   R(w) = (I + S)(I - S)^{-1}, where S = [w]_x.
 /// Strictly guarantees R^T R = I_3, det(R) = +1, rational & smooth everywhere, ZERO trig drift!
 #[inline]
-fn cayley_so3(w: [f64; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn cayley_so3(w: [f64; 3]) -> [[f64; 3]; 3] {
     let (x, y, z) = (w[0], w[1], w[2]);
     let w2 = x * x + y * y + z * z;
     let inv = 1.0 / (1.0 + w2);
@@ -86,7 +86,7 @@ fn cayley_so3(w: [f64; 3]) -> [[f64; 3]; 3] {
 }
 
 /// Exact analytical Jacobian dR/dw_k (3 matrices of 3x3) for Cayley SO(3)!
-fn cayley_so3_derivs(w: [f64; 3]) -> [[[f64; 3]; 3]; 3] {
+pub(crate) fn cayley_so3_derivs(w: [f64; 3]) -> [[[f64; 3]; 3]; 3] {
     let (x, y, z) = (w[0], w[1], w[2]);
     let d = 1.0 + x * x + y * y + z * z;
     let inv = 1.0 / d;
@@ -134,7 +134,7 @@ fn gate_and_deriv(v: [f64; 3]) -> (f64, [f64; 3]) {
 }
 
 #[inline]
-fn softmax3(logits: [f64; 3]) -> [f64; 3] {
+pub(crate) fn softmax3(logits: [f64; 3]) -> [f64; 3] {
     let m = logits[0].max(logits[1]).max(logits[2]);
     let e0 = (logits[0] - m).exp();
     let e1 = (logits[1] - m).exp();
@@ -144,7 +144,7 @@ fn softmax3(logits: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
-fn argmax3(v: [f64; 3]) -> usize {
+pub(crate) fn argmax3(v: [f64; 3]) -> usize {
     if v[1] >= v[0] && v[1] >= v[2] { 1 } else if v[2] >= v[0] && v[2] >= v[1] { 2 } else { 0 }
 }
 
@@ -161,11 +161,11 @@ pub struct TextbookEquation {
 }
 
 #[inline]
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c)
 }
 
-fn clean_textbook_file(path: &str) -> Vec<String> {
+pub(crate) fn clean_textbook_file(path: &str) -> Vec<String> {
     let Ok(f) = File::open(path) else { return Vec::new(); };
     let mut out = Vec::new();
     for line_res in BufReader::new(f).lines() {
@@ -244,7 +244,7 @@ fn extract_math_equations(lines: &[String]) -> Vec<TextbookEquation> {
 }
 
 /// Extract clean multi-char Chinese tokens & numbers (zero external dictionary!).
-fn tokenize_school_text(s: &str) -> Vec<String> {
+pub(crate) fn tokenize_school_text(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
@@ -577,7 +577,7 @@ struct Atom3DGrad {
     b_head: [f64; N_CLS],
 }
 
-struct Atom3DCache {
+pub(crate) struct Atom3DCache {
     x_l: [f64; 3],
     x_m: [f64; 3],
     x_r: [f64; 3],
@@ -768,8 +768,8 @@ pub struct OnionLayer {
     pub cells: Vec<Atom3DCell>,
 }
 
-struct OnionLayerCache {
-    cell_caches: Vec<Atom3DCache>,
+pub(crate) struct OnionLayerCache {
+    pub(crate) cell_caches: Vec<Atom3DCache>,
 }
 
 impl OnionLayer {
@@ -806,7 +806,7 @@ impl OnionLayer {
         self.cells.len()
     }
 
-    fn forward(&self, x9: [f64; 9], y_prev3: Option<[f64; 3]>) -> (OnionLayerCache, [f64; 3], [f64; N_CLS]) {
+    pub(crate) fn forward(&self, x9: [f64; 9], y_prev3: Option<[f64; 3]>) -> (OnionLayerCache, [f64; 3], [f64; N_CLS]) {
         let mut cell_caches = Vec::with_capacity(self.cells.len());
         let mut y_sum = [0.0; 3];
         let mut logits = [0.0; N_CLS];
@@ -821,7 +821,7 @@ impl OnionLayer {
         (OnionLayerCache { cell_caches }, y3_out, logits)
     }
 
-    fn backward_and_step(
+    pub(crate) fn backward_and_step(
         &mut self,
         cache: &OnionLayerCache,
         g_y_ext: [f64; 3],
@@ -901,7 +901,7 @@ impl TopBuffer64 {
         (h1, h2, logits)
     }
 
-    fn backward_and_step(&mut self, y3: [f64; 3], h1: &[f64; TOP_DIM], h2: &[f64; TOP_DIM], d_logits: [f64; N_CLS], lr: f64) -> [f64; 3] {
+    pub(crate) fn backward_and_step(&mut self, y3: [f64; 3], h1: &[f64; TOP_DIM], h2: &[f64; TOP_DIM], d_logits: [f64; N_CLS], lr: f64) -> [f64; 3] {
         let mut g_h2 = [0.0; TOP_DIM];
         for c in 0..N_CLS {
             self.b_out[c] -= lr * d_logits[c].clamp(-2.0, 2.0);
@@ -966,9 +966,9 @@ impl PureSensoryOrgan3 {
 
 #[derive(Clone)]
 pub struct ProbeSample {
-    x9: [f64; 9],
-    label: usize,
-    course_layer: usize, // which onion layer owns this skill
+    pub(crate) x9: [f64; 9],
+    pub(crate) label: usize,
+    pub(crate) course_layer: usize, // which onion layer owns this skill
 }
 
 /// Learnable word-context polarity/operator reader (ZERO hardcoded `"一共"/"还剩"` rules!):
@@ -1349,11 +1349,11 @@ fn verify_grade1_gradients() -> (f64, f64) {
 // ============================================================================
 
 #[derive(Clone)]
-struct FactTriple {
-    subj: String,
-    rel: String,
-    obj: String,
-    pol: f64, // +1.0 or -1.0
+pub(crate) struct FactTriple {
+    pub(crate) subj: String,
+    pub(crate) rel: String,
+    pub(crate) obj: String,
+    pub(crate) pol: f64, // +1.0 or -1.0
 }
 
 /// Pure structural 9D signature for relation comparison (ZERO entity memorization!):
@@ -1381,7 +1381,7 @@ fn encode_relation_9d(
 /// Active Memory Search (Multi-Hop Working-Memory Blackboard):
 /// Given premises in working memory, actively searches 1-hop, 2-hop, and 3-hop transitive chains
 /// (including inverse-relation normalization via Organ 3!) before querying Onion Layer 1 `3x9`!
-fn active_memory_spatial_search(
+pub(crate) fn active_memory_spatial_search(
     brain: &Grade1StudentBrain,
     layer_idx: usize,
     premises: &[FactTriple],
@@ -1451,7 +1451,7 @@ fn active_memory_spatial_search(
 }
 
 /// Extract the first two positive integers appearing in a Chinese Grade-1 word problem.
-fn extract_two_numbers(text: &str) -> Option<(usize, usize)> {
+pub(crate) fn extract_two_numbers(text: &str) -> Option<(usize, usize)> {
     let mut nums = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -1982,7 +1982,7 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
 // 10. Strictly Held-Out Blind Exam Builders (Unseen Entities + Alien Symbols + Multi-Hop!)
 // ============================================================================
 
-fn build_course2_blind_exam() -> Vec<(Vec<FactTriple>, FactTriple, usize)> {
+pub(crate) fn build_course2_blind_exam() -> Vec<(Vec<FactTriple>, FactTriple, usize)> {
     let mut items = Vec::new();
     let entity_sets = [
         ("课桌", "黑板", "讲台", "窗户"),
@@ -2094,7 +2094,7 @@ fn build_course2_blind_exam() -> Vec<(Vec<FactTriple>, FactTriple, usize)> {
     items
 }
 
-fn build_course3_blind_exam() -> Vec<([f64; 9], usize)> {
+pub(crate) fn build_course3_blind_exam() -> Vec<([f64; 9], usize)> {
     let mut rng = FastRng::new(333444);
     let mut out = Vec::new();
     let j = |r: &mut FastRng| r.next_normal() * 0.08;
