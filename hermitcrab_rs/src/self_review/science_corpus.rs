@@ -1,6 +1,6 @@
 //! A disposable, source-labelled extension of the frozen textbook memory.
-use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{self, BufRead, BufReader};
 
 use crate::school_grade1::{is_cjk, TextbookMemoryOrgan1};
 use crate::school_grade4::textbook_windows;
@@ -10,10 +10,58 @@ use super::{
     svo_miner::{independent, Form, Mining, Witness},
 };
 
+// These are the two approved local inputs. Do not enumerate neighboring corpora.
+const COMMONSENSE: &[(&str, usize, &[&str])] = &[
+    ("wikihow_en_zh", usize::MAX, &["zh"]),
+    ("zh_commonsense_sft_15k", 2500, &["q", "a"]),
+];
+
+fn common_rooms(
+    reader: impl BufRead,
+    limit: usize,
+    fields: &[&str],
+    mut add: impl FnMut(usize, &str),
+) -> io::Result<usize> {
+    let mut records = 0;
+    for line in reader.lines().take(limit) {
+        let line = line?;
+        let row: serde_json::Value = serde_json::from_str(&line).map_err(io::Error::other)?;
+        for &field in fields {
+            let text = row[field].as_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("record {} lacks {field}", records + 1),
+                )
+            })?;
+            for paragraph in text.lines() {
+                for sentence in paragraph.split_inclusive(['。', '！', '？', '；', '!', '?', ';'])
+                {
+                    let sentence = sentence
+                        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '#'));
+                    if (6..=160).contains(&sentence.chars().filter(|&c| is_cjk(c)).count()) {
+                        // Keep questions as context, never as asserted cause in the SVO miner.
+                        if field == "q" && !sentence.ends_with(['？', '?']) {
+                            add(records, &format!("{sentence}？"));
+                        } else {
+                            add(records, sentence);
+                        }
+                    }
+                }
+            }
+        }
+        records += 1;
+    }
+    Ok(records)
+}
+
+#[derive(Clone)]
 pub(super) struct ScienceCorpus {
     pub memory: TextbookMemoryOrgan1,
     original: usize,
     books: Vec<(usize, String)>,
+    science_end: usize,
+    sources: Vec<(usize, String)>,
+    groups: Vec<usize>,
 }
 
 fn native_han(text: &str) -> io::Result<usize> {
@@ -33,6 +81,9 @@ impl ScienceCorpus {
             memory: original.clone(),
             original: original.rooms.len(),
             books: Vec::new(),
+            science_end: 0,
+            sources: Vec::new(),
+            groups: Vec::new(),
         };
         for grade in 1..=4 {
             for term in 1..=2 {
@@ -83,20 +134,79 @@ impl ScienceCorpus {
             }
         }
         println!(
-            "[SR Science corpus] base={} science={} optional commonsense=0 (not loaded)",
+            "[SR Science corpus] base={} science={}",
             out.original,
             out.memory.rooms.len() - out.original
         );
+        out.science_end = out.memory.rooms.len();
         Ok(out)
     }
 
-    pub fn is_science(&self, room: usize) -> bool {
-        room >= self.original
+    pub fn with_commonsense(&self) -> io::Result<Self> {
+        let mut output = self.clone();
+        output.science_end = output.memory.rooms.len();
+        let mut known: HashSet<String> =
+            output.memory.rooms.iter().map(|r| r.text.clone()).collect();
+        for &(name, limit, fields) in COMMONSENSE {
+            let path = format!("data/chinese_open/commonsense/{name}.jsonl");
+            let file = std::fs::File::open(&path)?;
+            let start = output.memory.rooms.len();
+            output.sources.push((start, name.into()));
+            let mut current = None;
+            let mut group = start;
+            let records = common_rooms(BufReader::new(file), limit, fields, |record, text| {
+                if current != Some(record) {
+                    current = Some(record);
+                    group = output.memory.rooms.len();
+                }
+                if known.insert(text.to_owned()) && output.memory.store_lesson_line(text) > 0 {
+                    output.groups.push(group);
+                }
+            })
+            .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+            let delta = output.memory.rooms.len() - start;
+            if records == 0 || delta == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{path}: no usable records"),
+                ));
+            }
+            println!("[SR Commonsense source] {name} records={records} rooms={delta}");
+        }
+        debug_assert_eq!(
+            output.groups.len(),
+            output.memory.rooms.len() - output.science_end
+        );
+        Ok(output)
+    }
+
+    pub fn group(&self, room: usize) -> usize {
+        room.checked_sub(self.science_end)
+            .and_then(|i| self.groups.get(i))
+            .copied()
+            .unwrap_or(room)
+    }
+
+    /// 0: original books, 1: science, 2: wikiHow, 3: commonsense QA.
+    pub fn source(&self, room: usize) -> usize {
+        if room < self.original {
+            return 0;
+        }
+        if room < self.science_end {
+            return 1;
+        }
+        2 + self
+            .sources
+            .iter()
+            .skip(1)
+            .filter(|(start, _)| room >= *start)
+            .count()
     }
 
     pub fn label(&self, room: usize) -> &str {
         self.books
             .iter()
+            .chain(&self.sources)
             .rev()
             .find(|(i, _)| room >= *i)
             .map_or("base 1–4", |(_, id)| id.as_str())
@@ -113,8 +223,8 @@ pub(super) fn admissions(rows: &Mining) -> BTreeMap<&Triple, Admission<'_>> {
     let mut verbs = BTreeMap::<&str, Vec<(&Triple, &Witness)>>::new();
     for (t, ws) in rows.eligible() {
         for w in ws {
-            bias.entry(&t.0).or_default()[0].insert(w.room);
-            bias.entry(&t.2).or_default()[1].insert(w.room);
+            bias.entry(&t.0).or_default()[0].insert(w.group);
+            bias.entry(&t.2).or_default()[1].insert(w.group);
             verbs.entry(&t.1).or_default().push((t, w));
         }
     }
@@ -174,6 +284,23 @@ mod tests {
         cohesion::Graph,
         lexicon::{SelfMinedLexicon, TokenView},
     };
+
+    #[test]
+    fn common_reader_is_bounded_and_does_not_assert_questions() {
+        let input = concat!(
+            "{\"q\":\"这段只是测试问题\",\"a\":\"这段内容用来做测试。这也是同一条资料。\"}\n",
+            "not parsed past limit\n",
+        );
+        let mut rooms = vec![];
+        let n = common_rooms(std::io::Cursor::new(input), 1, &["q", "a"], |id, s| {
+            rooms.push((id, s.to_owned()))
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(rooms.len(), 3);
+        assert!(rooms[0].1.ends_with('？'));
+        assert!(rooms.iter().all(|(id, _)| *id == 0));
+    }
 
     #[test]
     fn rejects_absent_or_tiny_pdf_text_layer() {

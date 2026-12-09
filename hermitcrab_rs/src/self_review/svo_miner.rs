@@ -19,6 +19,7 @@ pub(super) enum Form {
 #[derive(PartialEq, Eq)]
 pub(super) struct Witness {
     pub room: usize,
+    pub group: usize,
     pub form: Form,
     pub text: String,
     // Outer token immediately to either side of each role (A, V, B).
@@ -140,6 +141,27 @@ fn form(tagger: &Jieba, tags: &[Tag<'_>]) -> Option<(Triple, Form)> {
         .iter()
         .position(|t| verb(t) || fused_result(tagger, t.word))?;
     let a = subject(&tags[..i])?;
+    // A one-character apparent noun immediately followed by a result marker can
+    // instead be the first half of a headless imperative. Without an explicit
+    // noun phrase, reject the ambiguity even if the POS tagger misses the compound.
+    if a.chars().count() == 1
+        && complement(tags[i].word)
+        && tags
+            .get(i.wrapping_sub(1))
+            .is_some_and(|prior| prior.word == a)
+    {
+        let joined = format!("{}{}", a, tags[i].word);
+        let standalone = tagger.tag(&a, false);
+        let compound = tagger.tag(&joined, false);
+        if i == 1
+            || standalone.iter().any(verb)
+            || compound
+                .iter()
+                .any(|t| t.word == joined && (verb(t) || t.tag == "ad"))
+        {
+            return None;
+        }
+    }
     let tail = &tags[i + 1..];
     let mut cursor = 0;
     if tail.first().is_some_and(|t| {
@@ -251,6 +273,7 @@ fn collect(
             t,
             Witness {
                 room,
+                group: room,
                 form,
                 text: text.to_owned(),
                 slots: [left, action, right],
@@ -388,7 +411,7 @@ impl Mining {
 }
 
 pub(super) fn distinct(a: &Witness, b: &Witness) -> bool {
-    if a.room == b.room {
+    if a.group == b.group {
         return false;
     }
     let norm = |w: &Witness| w.text.chars().filter(|c| is_cjk(*c)).collect::<String>();
@@ -405,14 +428,14 @@ pub(super) fn independent(witnesses: &[Witness]) -> usize {
     ordered.sort_by_key(|w| (w.text.len(), w.room));
     for w in ordered {
         let normalized: String = w.text.chars().filter(|c| is_cjk(*c)).collect();
-        if rooms.contains(&w.room)
+        if rooms.contains(&w.group)
             || text
                 .iter()
                 .any(|s| normalized.contains(s) || s.contains(&normalized))
         {
             continue;
         }
-        rooms.insert(w.room);
+        rooms.insert(w.group);
         text.push(normalized);
     }
     rooms.len()
@@ -453,6 +476,22 @@ mod tests {
             Some(&Form::Sequence)
         );
         assert_eq!(rows.len(), 4, "{rows:?}");
+    }
+
+    #[test]
+    fn result_imperatives_do_not_create_a_verb_subject() {
+        let tagger = Jieba::new();
+        let lex = SelfMinedLexicon::mine([]);
+        let mut found = Vec::new();
+        collect(
+            "画出它的设计图。写出答案。找出线索。厨师切开面包。",
+            0,
+            &lex,
+            &tagger,
+            &|_, _| None,
+            |t, _| found.push(t),
+        );
+        assert_eq!(found, vec![("厨师".into(), "切开".into(), "面包".into())]);
     }
 
     #[test]

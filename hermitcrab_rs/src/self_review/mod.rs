@@ -19,6 +19,7 @@ use crate::school_grade1::TextbookMemoryOrgan1;
 use crate::school_grade4::{graduate_grade1_to_4, room_rotation, Grade4Frozen};
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let started = std::time::Instant::now();
     let gradient = [
         split::gradient_error(),
         Grade4Frozen::review_gradient(),
@@ -35,7 +36,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let frozen = graduate_grade1_to_4(false)?;
     let original = frozen.memory().clone();
-    let corpus = science_corpus::ScienceCorpus::load(frozen.memory())?;
+    let science = science_corpus::ScienceCorpus::load(frozen.memory())?;
+    let corpus = science.with_commonsense()?;
     let lex = SelfMinedLexicon::mine(corpus.memory.rooms.iter().map(|r| r.text.as_str()));
     let view = TokenView::build(&corpus.memory, &lex);
     let graph = Graph::macro_graph(&corpus.memory, &view, &lex.paradigms(&view));
@@ -61,12 +63,14 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     loop_engine::run(
         &frozen,
         &corpus,
+        &science,
         &domains,
         &sandbox,
         &teacher::AutomatedTeacher,
     )?;
     frozen.verify_mining(&original)?;
     println!("[SR freeze] original floors/cells/SO(3)/physical rooms/Organ 1: 0.0000000000");
+    println!("[SR total] {:.3}s", started.elapsed().as_secs_f64());
     Ok(())
 }
 

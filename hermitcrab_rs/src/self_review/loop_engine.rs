@@ -175,7 +175,7 @@ impl Pool<'_> {
             let admitted = admissions(&rows);
             let teacher_directions: BTreeSet<_> =
                 self.demonstrations.iter().flatten().cloned().collect();
-            let mut written_sources = [0_usize; 2];
+            let mut written_sources = [0_usize; 4];
             for (t, ws) in rows.eligible() {
                 if state.physics.taught(t)
                     || state.physics.taught(&reverse(t))
@@ -187,7 +187,7 @@ impl Pool<'_> {
                     .get(t)
                     .filter(|a| matches!(teacher.attested(a.witnesses.len()), Feedback::Approve))
                 {
-                    let science = ws.iter().any(|w| self.corpus.is_science(w.room));
+                    let origin = ws.iter().map(|w| self.corpus.source(w.room)).max().unwrap();
                     if show && approved.len() < 30 {
                         let witnesses = reason
                             .witnesses
@@ -195,12 +195,11 @@ impl Pool<'_> {
                             .map(|w| (self.corpus.label(w.room), w.room, w.text.as_str()))
                             .collect::<Vec<_>>();
                         println!(
-                            "[SR Science admitted] {t:?} exact={} source={} {witnesses:?}",
-                            reason.exact,
-                            if science { "science" } else { "base" }
+                            "[SR final admitted] {t:?} exact={} origin={origin} {witnesses:?}",
+                            reason.exact
                         );
                     }
-                    written_sources[usize::from(science)] += 1;
+                    written_sources[origin] += 1;
                     approved.push(t.clone());
                 } else {
                     delta.pending += 1;
@@ -210,8 +209,11 @@ impl Pool<'_> {
                 delta.svo += state.physics.teach(&approved)?;
                 if show {
                     println!(
-                        "[SR Science writes] base={} science={} optional commonsense=0",
-                        written_sources[0], written_sources[1]
+                        "[SR final writes] base={} science={} wikihow={} qa={}",
+                        written_sources[0],
+                        written_sources[1],
+                        written_sources[2],
+                        written_sources[3]
                     );
                 }
             }
@@ -394,35 +396,94 @@ fn exam_with_judge(
         domains,
         roles,
     };
+    let tier2 = std::cell::Cell::new(0);
     let exam = frozen.review_exam(checked, |a, v, b| {
         let triple = (a.to_owned(), v.to_owned(), b.to_owned());
         let answer = judge.causal(&triple);
+        if answer.projected {
+            tier2.set(tier2.get() + 1);
+        }
         if show {
             answer.print(&voice(&triple));
         }
         probe_bits.borrow_mut().push(answer.bits);
         answer.score
     })?;
+    if show {
+        println!("[SR Tier 2 C14b] projected={}", tier2.get());
+    }
     Ok((exam, probe_bits.into_inner()))
 }
 
 fn scan(frozen: &Grade4Frozen, corpus: &ScienceCorpus, domains: &HomeworkGenerator<'_>) -> Mining {
-    Mining::scan(
+    let mut rows = Mining::scan(
         &corpus.memory,
         domains.lexicon,
         domains.graph,
         |tagger, text| frozen.review_action(tagger, text),
-    )
+    );
+    for witnesses in rows.raw.values_mut() {
+        for w in witnesses {
+            w.group = corpus.group(w.room);
+        }
+    }
+    rows
+}
+
+fn stage_mining(
+    frozen: &Grade4Frozen,
+    memory: &crate::school_grade1::TextbookMemoryOrgan1,
+) -> Mining {
+    use crate::domain_mining::lexicon::{SelfMinedLexicon, TokenView};
+    let lexicon = SelfMinedLexicon::mine(memory.rooms.iter().map(|r| r.text.as_str()));
+    let view = TokenView::build(memory, &lexicon);
+    let graph = Graph::macro_graph(memory, &view, &lexicon.paradigms(&view));
+    Mining::scan(memory, &lexicon, &graph, |tagger, text| {
+        frozen.review_action(tagger, text)
+    })
+}
+
+fn geometry_exam(
+    frozen: &Grade4Frozen,
+    checked: &BTreeSet<Triple>,
+    physics: &OrientedRooms,
+    stage: &str,
+) -> Result<(usize, Vec<u64>), String> {
+    frozen.review_exam(checked, |a, v, b| {
+        let (s, proof) = match physics.evidence(a, v, b) {
+            Ok(Some(e)) => (e.score, e.trace),
+            Ok(None) => (0.0, "无同房动词配对及角色锚点".into()),
+            Err(_) => (0.0, "房间方向冲突".into()),
+        };
+        println!("[SR stage {stage}] {a}/{v}/{b} {s:+.6}；{proof}");
+        s
+    })
+}
+
+fn source_counts(corpus: &ScienceCorpus, rows: &Mining) -> [usize; 4] {
+    let mut counts = [0; 4];
+    for witnesses in rows.raw.values() {
+        for source in witnesses
+            .iter()
+            .map(|w| corpus.source(w.room))
+            .collect::<BTreeSet<_>>()
+        {
+            counts[source] += 1;
+        }
+    }
+    counts
 }
 
 pub fn run(
     frozen: &Grade4Frozen,
     corpus: &ScienceCorpus,
+    science: &ScienceCorpus,
     domains: &HomeworkGenerator<'_>,
     sandbox: &HomeworkGenerator<'_>,
     teacher: &impl Teacher,
 ) -> Result<(), String> {
     let mut rows = scan(frozen, corpus, domains);
+    let mut science_rows = stage_mining(frozen, &science.memory);
     let replacements = domains.substitutions(frozen.memory());
     let source_examples = domains.controller.examples(domains.graph);
     let real = domains
@@ -441,14 +502,25 @@ pub fn run(
     };
     let elementary = Grade4Frozen::elementary_directions();
     let trusted: BTreeSet<_> = demos.iter().flatten().chain(&elementary).cloned().collect();
-    let candidates_to_check = rows.raw.keys().cloned().collect();
+    let mut base_rows = stage_mining(frozen, frozen.memory());
+    let candidates_to_check = rows
+        .raw
+        .keys()
+        .chain(science_rows.raw.keys())
+        .chain(base_rows.raw.keys())
+        .cloned()
+        .collect();
     let quarantine = frozen.screen_review_inputs(&trusted, &candidates_to_check)?;
     rows.raw.retain(|t, _| !quarantine.contains(t));
+    science_rows.raw.retain(|t, _| !quarantine.contains(t));
+    base_rows.raw.retain(|t, _| !quarantine.contains(t));
     let checked = rows
         .raw
         .keys()
+        .chain(science_rows.raw.keys())
+        .chain(base_rows.raw.keys())
         .cloned()
-        .chain(trusted)
+        .chain(trusted.iter().cloned())
         .collect::<BTreeSet<_>>();
     let mut probes = checked.iter().cloned().collect::<Vec<_>>();
     let candidates = [
@@ -456,6 +528,8 @@ pub fn run(
         ("热风", "烘干", "毛巾"),
         ("暖气", "烘干", "手套"),
         ("玻璃", "凝结", "月光"),
+        ("火炉", "吹散", "衣服"),
+        ("水滴", "烘干", "书页"),
     ];
     probes.extend(candidates.map(|(a, v, b)| (a.into(), v.into(), b.into())));
     let public_probes: BTreeSet<Triple> = candidates
@@ -481,40 +555,60 @@ pub fn run(
     );
     rows.audit();
     let roles = Roles::build(&rows, corpus.memory.rooms.len());
-    let original_lex = crate::domain_mining::lexicon::SelfMinedLexicon::mine(
-        frozen.memory().rooms.iter().map(|r| r.text.as_str()),
-    );
-    let original_view =
-        crate::domain_mining::lexicon::TokenView::build(frozen.memory(), &original_lex);
-    let original_graph = Graph::macro_graph(
-        frozen.memory(),
-        &original_view,
-        &original_lex.paradigms(&original_view),
-    );
-    let mut base_rows = Mining::scan(
-        frozen.memory(),
-        &original_lex,
-        &original_graph,
-        |tagger, text| frozen.review_action(tagger, text),
-    );
-    let base_quarantine =
-        frozen.screen_review_inputs(&BTreeSet::new(), &base_rows.raw.keys().cloned().collect())?;
-    base_rows.raw.retain(|t, _| !base_quarantine.contains(t));
     let base_roles = Roles::build(&base_rows, frozen.memory().rooms.len());
-    let added = rows
-        .raw
-        .values()
-        .filter(|w| w.iter().any(|w| corpus.is_science(w.room)))
-        .count();
-    println!("[SR Science stages] base candidates={} role profiles={} → expanded candidates={} role profiles={} science witnesses={} quarantined={}",
-        base_rows.raw.len(),base_roles.profile_count(),rows.raw.len(),roles.profile_count(),added,quarantine.len());
+    let science_roles = Roles::build(&science_rows, science.memory.rooms.len());
+    println!("[SR corpus stages] base rooms={} candidates={} profiles={} | science rooms={} candidates={} profiles={} origins={:?} | commonsense rooms={} candidates={} profiles={} origins={:?} | quarantined={}",
+        frozen.memory().rooms.len(),base_rows.raw.len(),base_roles.profile_count(),
+        science.memory.rooms.len(),science_rows.raw.len(),science_roles.profile_count(),source_counts(science,&science_rows),
+        corpus.memory.rooms.len(),rows.raw.len(),roles.profile_count(),source_counts(corpus,&rows),quarantine.len());
     let mut oriented = OrientedRooms::default();
     if oriented.teach(&elementary)? != elementary.len() {
         return Err("incomplete oriented elementary curriculum".into());
     }
-    let (oriented_ok, oriented_bits) = frozen.review_exam(&checked_with_probes, |a, v, b| {
-        oriented.evidence(a, v, b).map_or(0.0, |p| p.score)
-    })?;
+    let (oriented_ok, oriented_bits) =
+        geometry_exam(frozen, &checked_with_probes, &oriented, "oriented-only")?;
+    let (n_basic, b_basic) = oriented.counts();
+    let mut science_written = [0usize; 4];
+    let mut science_lesson = Vec::new();
+    for (t, admission) in admissions(&science_rows) {
+        if trusted.contains(t)
+            || trusted.contains(&reverse(t))
+            || !matches!(
+                teacher.attested(admission.witnesses.len()),
+                Feedback::Approve
+            )
+        {
+            continue;
+        }
+        let witnesses = &science_rows.raw[t];
+        let origin = witnesses
+            .iter()
+            .map(|w| science.source(w.room))
+            .max()
+            .unwrap();
+        science_written[origin] += 1;
+        if science_lesson.len() < 30 {
+            println!(
+                "[SR science admitted] {t:?} origin={} witnesses={:?}",
+                origin,
+                admission
+                    .witnesses
+                    .iter()
+                    .map(|w| (science.label(w.room), w.room, w.text.as_str()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        science_lesson.push(t.clone());
+    }
+    if oriented.teach(&science_lesson)? != science_lesson.len() {
+        return Err("incomplete science lesson".into());
+    }
+    for lesson in &demos {
+        oriented.teach(lesson)?;
+    }
+    let (science_ok, science_bits) =
+        geometry_exam(frozen, &checked_with_probes, &oriented, "science")?;
+    println!("[SR science writes] origins={science_written:?} | lesson rooms/bridges={n_basic}/{b_basic} → {:?}, teacher demos held fixed in both extended stages",oriented.counts());
     println!(
         "[SR pool] {} corpus candidates, {} replacement proposals, {} lesson triples",
         rows.raw.len(),
@@ -586,28 +680,25 @@ pub fn run(
     }
     let ((after_ok, after_bits), after_judge) =
         exam_with_judge(frozen, &state, &checked_with_probes, domains, &roles, true)?;
-    let abstain = |bits: &[u64]| bits.iter().filter(|&&b| f64::from_bits(b) == 0.0).count();
-    println!(
-        "[SR C14b stages] old {base_ok}/{} abstain={} → oriented-only {oriented_ok}/{} abstain={} → expanded {after_ok}/{} abstain={} overlap=0",
-        base_bits.len(),
-        abstain(&base_bits),
-        oriented_bits.len(),
-        abstain(&oriented_bits),
-        after_bits.len(),
-        abstain(&after_bits)
-    );
-    for (i, ((&old, &orientation), &with_science)) in base_bits
-        .iter()
-        .zip(&oriented_bits)
-        .zip(&after_bits)
-        .enumerate()
-    {
+    for (stage, correct, bits) in [
+        ("old", base_ok, &base_bits),
+        ("oriented-only", oriented_ok, &oriented_bits),
+        ("science", science_ok, &science_bits),
+        ("commonsense+Tier2", after_ok, &after_bits),
+    ] {
+        let abstain = bits.iter().filter(|&&b| f64::from_bits(b) == 0.0).count();
         println!(
-            "[SR C14b item {:02}] {:+.6} → {:+.6} → {:+.6}",
-            i + 1,
-            f64::from_bits(old),
-            f64::from_bits(orientation),
-            f64::from_bits(with_science)
+            "[SR C14b stages] {stage} {correct}/{} misses={} abstain={abstain} overlap=0",
+            bits.len(),
+            bits.len() - correct - abstain
+        );
+    }
+    for (i, &old) in base_bits.iter().enumerate() {
+        let [old, only, science, after] =
+            [old, oriented_bits[i], science_bits[i], after_bits[i]].map(f64::from_bits);
+        println!(
+            "[SR C14b item {:02}] {old:+.6} → {only:+.6} → {science:+.6} → {after:+.6}",
+            i + 1
         );
     }
     let (n, b) = state.physics.counts();
@@ -627,16 +718,14 @@ pub fn run(
         domains,
         roles: &roles,
     };
-    let unsupported = candidates[candidates.len() - 1];
-    let unsupported = (
-        unsupported.0.into(),
-        unsupported.1.into(),
-        unsupported.2.into(),
-    );
+    let unsupported = candidates[3..]
+        .iter()
+        .map(|&(a, v, b)| (a.into(), v.into(), b.into()))
+        .collect::<BTreeSet<Triple>>();
     for t in &public_probes {
         for t in [t.clone(), reverse(t)] {
             let result = judge.causal(&t);
-            if (t == unsupported || t == reverse(&unsupported))
+            if (unsupported.contains(&t) || unsupported.contains(&reverse(&t)))
                 && (!result.unknown() || result.score.to_bits() != 0)
             {
                 return Err("unsupported causal probe was not rejected".into());

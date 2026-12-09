@@ -173,6 +173,9 @@ pub(super) struct OrientedRooms {
     conflicts: usize,
 }
 
+#[derive(Debug)]
+pub(super) struct DirectionConflict;
+
 pub(super) struct Evidence {
     pub score: f64,
     pub bridge_error: Option<f64>,
@@ -232,7 +235,9 @@ impl OrientedRooms {
                 .enumerate()
                 .filter_map(|(i, r)| {
                     let flags = r.get(t).map(|s| s.is_some());
-                    (flags[1] || (flags[0] && flags[2]))
+                    flags
+                        .iter()
+                        .any(|&present| present)
                         .then_some((i, flags.into_iter().filter(|&f| f).count()))
                 })
                 .max_by_key(|&(i, count)| (count, std::cmp::Reverse(i)))
@@ -272,9 +277,14 @@ impl OrientedRooms {
             .map(|(id, room)| RoleFrame::from_oriented(id, &room.slots, &room.facts))
     }
 
-    pub fn evidence(&self, a: &str, v: &str, b: &str) -> Option<Evidence> {
+    pub fn evidence(
+        &self,
+        a: &str,
+        v: &str,
+        b: &str,
+    ) -> Result<Option<Evidence>, DirectionConflict> {
         if a == b {
-            return None;
+            return Ok(None);
         }
         let mut best: Option<(usize, Evidence)> = None;
         for (a0, b0) in [(a.min(b), a.max(b)), (a.max(b), a.min(b))] {
@@ -284,7 +294,11 @@ impl OrientedRooms {
                        x: [Vec3; 3],
                        i: usize,
                        link: Option<&Link>| {
-                let mut support = BTreeSet::new();
+                if !self.rooms[i].aligned(x) {
+                    return true;
+                }
+                let mut support = [false; 2];
+                let mut role_anchors = [None; 3];
                 let mut proof = Vec::new();
                 let facts = self.rooms[i]
                     .facts
@@ -300,31 +314,35 @@ impl OrientedRooms {
                         exact = true;
                     }
                     let flags: [bool; 3] = std::array::from_fn(|k| names(&t)[k] == names(fact)[k]);
-                    for (code, [p, q]) in [[0, 1], [1, 2], [0, 2]].into_iter().enumerate() {
-                        if flags[p] && flags[q] {
-                            support.insert(code);
+                    support[0] |= flags[0] && flags[1];
+                    support[1] |= flags[1] && flags[2];
+                    for (role, present) in flags.into_iter().enumerate() {
+                        if present {
+                            role_anchors[role].get_or_insert(fact);
                         }
                     }
-                    if flags.into_iter().filter(|&f| f).count() >= 2 && !proof.contains(&fact) {
+                    if flags[1] && (flags[0] || flags[2]) && !proof.contains(&fact) {
                         proof.push(fact);
                     }
                 }
-                // A same-role co-location is not enough: require both A–V and V–B observations.
-                if !(support.contains(&0) && support.contains(&1)) {
-                    return true;
-                }
+                let rank = match support {
+                    [true, true] if exact => 3,
+                    [true, true] => 2,
+                    [true, false] | [false, true] => {
+                        let other = if support[0] { 2 } else { 0 };
+                        let Some(anchor) = role_anchors[other] else {
+                            return true;
+                        };
+                        proof.push(anchor);
+                        1
+                    }
+                    [false, false] => return true,
+                };
                 let s = signed(x);
                 if s < 0.1 || !s.is_finite() {
                     return true;
                 }
                 assert!((s + signed([x[2], x[1], x[0]])).abs() < 1e-12);
-                let rank = if exact {
-                    3
-                } else if link.is_none() {
-                    2
-                } else {
-                    1
-                };
                 if best.as_ref().is_some_and(|(_, e)| e.score.signum() != sign) {
                     return false;
                 }
@@ -346,7 +364,7 @@ impl OrientedRooms {
                         Evidence {
                             score: sign * s,
                             bridge_error: link.map(|l| orthogonality(&l.rotation)),
-                            trace: format!("{geometry}；见证 {proof:?}"),
+                            trace: format!("Rank {rank} {geometry}；见证 {proof:?}"),
                         },
                     ));
                 }
@@ -355,7 +373,7 @@ impl OrientedRooms {
             for (i, room) in self.rooms.iter().enumerate() {
                 if let [Some(a), Some(v), Some(b)] = room.get(&t) {
                     if !add(&mut best, [a, v, b], i, None) {
-                        return None;
+                        return Err(DirectionConflict);
                     }
                 }
             }
@@ -373,16 +391,14 @@ impl OrientedRooms {
                         local[k].or_else(|| foreign[k].map(|e| mat3x3_mul_vec3(&r, e)))
                     });
                     if let [Some(a), Some(v), Some(b)] = x {
-                        if self.rooms[i].aligned([a, v, b])
-                            && !add(&mut best, [a, v, b], i, Some(l))
-                        {
-                            return None;
+                        if !add(&mut best, [a, v, b], i, Some(l)) {
+                            return Err(DirectionConflict);
                         }
                     }
                 }
             }
         }
-        best.map(|(_, e)| e)
+        Ok(best.map(|(_, e)| e))
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -461,15 +477,82 @@ mod tests {
     }
 
     #[test]
+    fn shared_entities_raise_single_witness_rank_but_unrelated_actions_stay_unknown() {
+        let mut rooms = OrientedRooms::default();
+        // Put all three words of each negative in a room using role overlaps,
+        // without ever observing the queried verb with either queried participant.
+        rooms
+            .teach(&[
+                t("火炉", "烘干", "毛巾"),
+                t("台灯", "照亮", "毛巾"),
+                t("台灯", "照亮", "书页"),
+                t("水滴", "打湿", "毛巾"),
+                t("阵风", "吹干", "毛巾"),
+                t("阵风", "吹散", "砂粒"),
+                t("火炉", "烘干", "衣服"),
+                t("石块", "压住", "报纸"),
+            ])
+            .unwrap();
+        assert!(rooms.rooms.iter().any(|r| r
+            .get(&t("火炉", "吹散", "衣服"))
+            .iter()
+            .all(Option::is_some)));
+        assert!(rooms.rooms.iter().any(|r| r
+            .get(&t("水滴", "烘干", "书页"))
+            .iter()
+            .all(Option::is_some)));
+        for (a, v, b) in [
+            ("玻璃", "凝结", "月光"),
+            ("火炉", "吹散", "衣服"),
+            ("水滴", "烘干", "书页"),
+        ] {
+            for (x, y) in [(a, b), (b, a)] {
+                let proof = rooms.evidence(x, v, y).unwrap();
+                assert!(proof.is_none());
+                assert_eq!(proof.map_or(0.0, |p| p.score).to_bits(), 0);
+            }
+        }
+        let forward = rooms.evidence("火炉", "烘干", "书页").unwrap().unwrap();
+        assert!(forward.trace.starts_with("Rank 1"));
+        assert_eq!(
+            (-forward.score).to_bits(),
+            rooms
+                .evidence("书页", "烘干", "火炉")
+                .unwrap()
+                .unwrap()
+                .score
+                .to_bits()
+        );
+        let exact = rooms.evidence("火炉", "烘干", "毛巾").unwrap().unwrap();
+        assert!(exact.trace.starts_with("Rank 3"));
+    }
+
+    #[test]
+    fn conflicting_room_directions_do_not_choose_the_higher_score() {
+        let pos = t("甲", "推开", "乙");
+        let neg = reverse(&pos);
+        let mut rooms = OrientedRooms::default();
+        rooms.seal(OrientedCausalRoom::new(0).fit(&pos).unwrap());
+        rooms.seal(OrientedCausalRoom::new(1).fit(&neg).unwrap());
+        assert!(rooms.evidence("甲", "推开", "乙").is_err());
+        assert!(rooms.evidence("乙", "推开", "甲").is_err());
+    }
+
+    #[test]
     fn holds_sign_for_unseen_crosses_and_keeps_sealed_room_on_role_conflict() {
         let (mut rooms, v) = (OrientedRooms::default(), "推动");
         let train = [t("甲", v, "丁"), t("乙", v, "丙"), t("甲", v, "戊")];
         assert_eq!(rooms.teach(&train).unwrap(), 3);
-        let s = rooms.evidence("甲", v, "丙").unwrap().score;
+        let s = rooms.evidence("甲", v, "丙").unwrap().unwrap().score;
         assert!(s > 0.1);
         assert_eq!(
             (-s).to_bits(),
-            rooms.evidence("丙", v, "甲").unwrap().score.to_bits()
+            rooms
+                .evidence("丙", v, "甲")
+                .unwrap()
+                .unwrap()
+                .score
+                .to_bits()
         );
         let sealed = rooms.rooms[0].bits();
         let other = [t("甲", v, "己"), t("己", v, "戊"), t("乙", v, "丁")];
@@ -477,6 +560,6 @@ mod tests {
         assert!(rooms.conflict_count() > 0);
         assert_eq!(rooms.rooms[0].bits(), sealed);
         assert!(rooms.bridge_error() < 1e-12);
-        assert!(rooms.evidence("辛", v, "丙").is_none());
+        assert!(rooms.evidence("辛", v, "丙").unwrap().is_none());
     }
 }

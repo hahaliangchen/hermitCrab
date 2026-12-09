@@ -48,6 +48,7 @@ pub struct Judgment {
     pub bits: Vec<u64>,
     pub rotation: Option<Mat3>,
     pub score: f64,
+    pub projected: bool,
 }
 
 impl Judgment {
@@ -69,6 +70,7 @@ impl Judgment {
                 .collect(),
             rotation: None,
             score: 0.0,
+            projected: false,
         }
     }
     pub fn unknown(&self) -> bool {
@@ -116,6 +118,14 @@ impl EpistemicJudge<'_> {
     pub fn causal(&self, t: &Triple) -> Judgment {
         let (a, v, b) = t;
         let direct = self.physics.evidence(a, v, b);
+        if direct.is_err() {
+            return Judgment::new(
+                Verdict::Unknown(UnknownReason::NoIndependentAnchors),
+                "多个右手系房给出互逆方向；拒答，不启动 Tier 2。".into(),
+                &[0.0, 0.0],
+            );
+        }
+        let direct = direct.ok().flatten();
         let (mut s, mut rev, bridge, mut trace) =
             direct.map_or((0.0, 0.0, None, String::new()), |e| {
                 (
@@ -134,6 +144,7 @@ impl EpistemicJudge<'_> {
                 )
             });
         let rev_bridge = bridge;
+        let mut projected = false;
         if s == 0.0 && rev == 0.0 {
             match self.roles.infer(
                 self.domains.graph,
@@ -144,6 +155,7 @@ impl EpistemicJudge<'_> {
                 b,
             ) {
                 Ok(proof) => {
+                    projected = true;
                     s = proof.score;
                     rev = -s;
                     trace = format!("Tier 2 积木角色投影：{}", proof.trace);
@@ -166,6 +178,7 @@ impl EpistemicJudge<'_> {
         };
         let mut answer = Judgment::new(verdict, format!("{trace}；{note}"), &[s, rev]);
         answer.score = s;
+        answer.projected = projected;
         answer
             .bits
             .extend(answer.explanation.bytes().map(u64::from));

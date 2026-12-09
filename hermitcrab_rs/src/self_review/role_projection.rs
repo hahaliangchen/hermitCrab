@@ -143,11 +143,11 @@ impl<'a> Roles<'a> {
                         }
                     }
                     for &key in &keys {
-                        seen.entry(key).or_default().insert(w.room);
+                        seen.entry(key).or_default().insert(w.group);
                     }
                     rows.entry((slot, word.as_str()))
                         .or_default()
-                        .push((t, w.room, keys));
+                        .push((t, w.group, keys));
                 }
             }
         }
