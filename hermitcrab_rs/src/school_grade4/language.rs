@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::math3d::{dot3, norm3, unit3, FastRng};
 use crate::school_grade1::{
     add3, scale3, sub3, tokenize_school_text, Grade1StudentBrain, OnionLayer, ProbeSample,
+    PureSensoryOrgan3,
 };
 
 pub(super) const GRAD_LIMIT: f64 = 1e-7;
@@ -18,6 +19,8 @@ pub(super) struct TextInput {
     views: [BTreeSet<String>; 3],
     query: BTreeSet<String>,
     shared: [f64; 3],
+    sensory: [f64; 3],
+    query_sensory: f64,
     reading: bool,
 }
 
@@ -48,6 +51,8 @@ impl TextInput {
             views,
             query,
             shared,
+            sensory: [0.0; 3],
+            query_sensory: 0.0,
             reading: false,
         }
     }
@@ -75,6 +80,26 @@ impl TextInput {
                 .sum::<f64>();
             hits / input.query.len().max(1) as f64
         });
+        input
+    }
+
+    pub(super) fn reading_with_sensory(
+        story: &str,
+        hypothesis: &str,
+        organ3: &PureSensoryOrgan3,
+    ) -> Self {
+        let sentences = split(story, &['。', '！', '？', '；', '!', '?', ';']);
+        let first = sentences.first().copied().unwrap_or_default();
+        let second = sentences.get(1).copied().unwrap_or_default();
+        let rest = sentences.get(2..).unwrap_or_default().join("。");
+        let mut input = Self::reading(story, hypothesis);
+        input.sensory = [
+            super::sensory_commonsense::sentence_sensory_polarity(organ3, first),
+            super::sensory_commonsense::sentence_sensory_polarity(organ3, second),
+            super::sensory_commonsense::sentence_sensory_polarity(organ3, &rest),
+        ];
+        input.query_sensory =
+            super::sensory_commonsense::sentence_sensory_polarity(organ3, hypothesis);
         input
     }
 
@@ -206,8 +231,19 @@ impl Encoder {
                 |w: [f64; 2]| add3(scale3(keys[0].vector, w[0]), scale3(keys[1].vector, w[1]));
             let matched = mix(focus);
             let contrast = sub3(mix([focus[1], focus[0]]), keys[2].vector);
-            // This residual bypasses the value vectors, including entirely unknown sentences.
-            let x = [matched, contrast, input.shared]
+            // Decoupled Organ 3 sensory polarity routed by the exact same ReLU^2 hero focus!
+            // When Organ 3 is empty (all 0.0), this reduces identically to `input.shared`.
+            let pol_matched = focus[0] * input.sensory[0] + focus[1] * input.sensory[1];
+            let pol_contrast = focus[1] * input.sensory[0] + focus[0] * input.sensory[1];
+            let pol_outcome = input.sensory[2];
+            let residual = [
+                input.shared[0] + 0.85 * pol_matched,
+                input.shared[1] + 0.85 * pol_contrast,
+                input.shared[2]
+                    + 0.85 * (pol_outcome * input.query_sensory)
+                    + 0.45 * (pol_matched * input.query_sensory),
+            ];
+            let x = [matched, contrast, residual]
                 .concat()
                 .try_into()
                 .unwrap();

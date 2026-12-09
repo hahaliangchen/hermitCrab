@@ -4,6 +4,7 @@ mod curriculum;
 mod exam;
 mod geometry;
 mod language;
+mod sensory_commonsense;
 mod textbook_windows;
 
 use std::time::Instant;
@@ -318,8 +319,9 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         &TextInput::problem("课桌排了5列，每列摆好4张，还需添2张，一共有多少张？"),
     );
     let role_err = QuantityRoles::check_gradient();
-    println!("[G4 gradients] angle={angle_err:.3e} | reading QK→3x12={reading_err:.3e} | math QK→3x12={math_err:.3e} | quantity roles={role_err:.3e}");
-    if ![angle_err, reading_err, math_err, role_err]
+    let causal_err = sensory_commonsense::CausalActionRoom::check_gradient();
+    println!("[G4 gradients] angle={angle_err:.3e} | reading QK→3x12={reading_err:.3e} | math QK→3x12={math_err:.3e} | quantity roles={role_err:.3e} | causal 3D={causal_err:.3e}");
+    if ![angle_err, reading_err, math_err, role_err, causal_err]
         .into_iter()
         .all(|e| e.is_finite() && e < GRAD_LIMIT)
     {
@@ -359,10 +361,21 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         graduate.brain().organ1.id_to_word.len()
     );
 
+    // Course 14-Pre: Expand decoupled Organ 3 (`PureSensoryOrgan3`) with general elementary attitude/moral polarity
+    // (strictly 0.000 on neutral objects & alien entities) + train 3D Antisymmetric Physical Causality Room!
+    let (att_pairs, neutral_ok, neutral_tot) =
+        sensory_commonsense::teach_elementary_attitude_organ3(&mut graduate.brain_mut().organ3);
+    println!(
+        "[C14-Organ3] Taught {att_pairs} general elementary attitude bipolar pairs | Neutral/Alien Purity={neutral_ok}/{neutral_tot} (strictly 0.000!)"
+    );
+    let mut causal_room = sensory_commonsense::CausalActionRoom::new();
+    causal_room.train_elementary_physics();
+    freeze.record_rooms(&[("Causal3D", causal_room.bits())]);
+
     let mut angle = AngleSO3::new();
     angle.learn();
     freeze.record_rooms(&[("Angle", angle.bits())]);
-    let reading_lessons = curriculum::reading();
+    let reading_lessons = curriculum::reading(&graduate.brain().organ3);
     let reading = language::teach(
         graduate.brain_mut(),
         "L8:跨句阅读",
@@ -424,8 +437,8 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
     let mut correct = 0;
     let mut collisions = 0;
     for (story, positive, negative) in exam::READING {
-        let features =
-            [positive, negative].map(|query| reading.1.features(&TextInput::reading(story, query)));
+        let features = [positive, negative]
+            .map(|query| reading.1.features(&TextInput::reading_with_sensory(story, query, &brain.organ3)));
         collisions += usize::from(features[0].map(f64::to_bits) == features[1].map(f64::to_bits));
         for ((query, gold), x) in [(*positive, 1), (*negative, 0)].into_iter().zip(features) {
             let got = brain.predict_layer(reading.0, x).0;
@@ -436,7 +449,9 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         }
     }
     let reading_total = 2 * exam::READING.len();
-    println!("[C14] raw Chinese discourse={correct}/{reading_total}; bit-identical opposite-label pairs={collisions}/{}", exam::READING.len());
+    println!("[C14] raw Chinese discourse (Organ 3 + QK→L8)={correct}/{reading_total}; bit-identical opposite-label pairs={collisions}/{}", exam::READING.len());
+    let (causal_ok, causal_tot) = sensory_commonsense::eval_physical_causality_exam(&causal_room);
+    println!("[C14b] Zero-Shot 3D Physical Causality (太阳晒干露珠 vs 露珠晒干太阳)={causal_ok}/{causal_tot}");
     let geometry_ok = math_exam(&angle, &decimal);
     let mut score = 0;
     let mut composition = (0, 0);
@@ -479,6 +494,7 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         return Err("frozen grade-four encoder drift".into());
     }
     let mut rooms = inherited_rooms(&graduate);
+    rooms.push(("Causal3D", causal_room.bits()));
     rooms.push(("Angle", angle.bits()));
     println!("[Growth] {} floors / {} horizontal siblings / {} SO(3) generators (fixed point shares Decimal)",
         brain.layers.len(), brain.horiz_growth_count, rooms.len());

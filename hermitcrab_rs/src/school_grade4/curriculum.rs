@@ -1,7 +1,8 @@
 //! Teacher supervision only. Exam fixtures are deliberately kept out of this module.
 use super::language::TextInput;
+use crate::school_grade1::PureSensoryOrgan3;
 
-pub(super) fn reading() -> Vec<(TextInput, usize)> {
+pub(super) fn reading(organ3: &PureSensoryOrgan3) -> Vec<(TextInput, usize)> {
     let stories = [
         (
             "晨曦看见巷口积水便架好木板。阿顺却说这不值得费力。后来她还为行人撑伞。",
@@ -78,8 +79,8 @@ pub(super) fn reading() -> Vec<(TextInput, usize)> {
         .into_iter()
         .flat_map(|(p, yes, no)| {
             [
-                (TextInput::reading(p, yes), 1),
-                (TextInput::reading(p, no), 0),
+                (TextInput::reading_with_sensory(p, yes, organ3), 1),
+                (TextInput::reading_with_sensory(p, no, organ3), 0),
             ]
         })
         .collect()
