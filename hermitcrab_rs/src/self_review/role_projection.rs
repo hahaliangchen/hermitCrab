@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::domain_mining::{cohesion::Graph, controller::Controller, interlock};
 use crate::math3d::{cross3, dot3, norm3};
 use crate::school_grade1::{add3, scale3, sub3};
-use crate::school_grade4::{causal_rooms::ReviewPhysics, room_rotation::Vec3};
+use crate::school_grade4::{causal_rooms::RoleFrame, room_rotation::Vec3};
 
 use super::{homework::Triple, svo_miner::Mining};
 
@@ -123,6 +123,9 @@ fn same_domain(delta: f64) -> bool {
 }
 
 impl<'a> Roles<'a> {
+    pub fn profile_count(&self) -> usize {
+        self.rows.len()
+    }
     pub fn build(mining: &'a Mining, docs: usize) -> Self {
         let mut rows = BTreeMap::<_, Row<'_>>::new();
         let mut seen = BTreeMap::<_, BTreeSet<_>>::new();
@@ -186,11 +189,11 @@ impl<'a> Roles<'a> {
         (weights, sources)
     }
 
-    pub fn infer(
+    pub fn infer<'r>(
         &self,
         graph: &Graph<'_>,
         domains: &Controller,
-        physics: &ReviewPhysics<'_>,
+        frames: impl Iterator<Item = RoleFrame<'r>> + Clone,
         a: &str,
         v: &str,
         b: &str,
@@ -207,7 +210,7 @@ impl<'a> Roles<'a> {
             let query_ports =
                 std::array::from_fn::<_, 3, _>(|i| self.profile(i, query[i], query, graph));
             // A candidate can only come from an actually taught role in this room.
-            for room in physics.role_frames() {
+            for room in frames.clone() {
                 let mut slots = Vec::new();
                 for (i, &word) in query.iter().enumerate() {
                     let w = room.roles(i);
@@ -465,22 +468,43 @@ mod tests {
         });
         let roles = Roles::build(&profiles, corpus.rooms.len());
         let original = crate::school_grade4::causal_rooms::MultiCausal3DRooms::default();
-        let mut physics = ReviewPhysics::new(&original);
+        let mut physics = crate::school_grade4::causal_rooms::ReviewPhysics::new(&original);
         physics.projection_fixture(&[
             ("乙", "压紧", "按钮", [1., 0.05, 0.]),
             ("丙", "压紧", "按钮", [1., -0.05, 0.]),
         ]);
         let bits = physics.bits();
         let a = roles
-            .infer(&graph, &domains, &physics, "甲", "压紧", "按钮")
+            .infer(
+                &graph,
+                &domains,
+                physics.role_frames(),
+                "甲",
+                "压紧",
+                "按钮",
+            )
             .unwrap();
         let b = roles
-            .infer(&graph, &domains, &physics, "按钮", "压紧", "甲")
+            .infer(
+                &graph,
+                &domains,
+                physics.role_frames(),
+                "按钮",
+                "压紧",
+                "甲",
+            )
             .unwrap();
         assert!(a.trace.contains("留一 2 次"));
         assert_eq!(a.score.to_bits(), (-b.score).to_bits());
         assert!(roles
-            .infer(&graph, &domains, &physics, "玻璃", "凝结", "月光")
+            .infer(
+                &graph,
+                &domains,
+                physics.role_frames(),
+                "玻璃",
+                "凝结",
+                "月光"
+            )
             .is_err());
         assert_eq!(physics.bits(), bits);
     }

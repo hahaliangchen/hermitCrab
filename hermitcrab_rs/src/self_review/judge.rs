@@ -1,5 +1,6 @@
 use super::{
     homework::{reverse, voice, CrossTask, HomeworkGenerator, Replacement, Triple},
+    oriented_causal::OrientedRooms,
     role_projection::Roles,
     split::VConflictSplitRoom,
 };
@@ -8,7 +9,6 @@ use crate::domain_mining::{
     cross_domain::{self, Classification},
 };
 use crate::school_grade4::{
-    causal_rooms::ReviewPhysics,
     room_rotation::{orthogonality, Mat3},
     Grade4Frozen,
 };
@@ -106,34 +106,39 @@ impl Judgment {
     }
 }
 
-pub struct EpistemicJudge<'a, 'b> {
+pub struct EpistemicJudge<'a> {
     pub frozen: &'a Grade4Frozen,
-    pub physics: &'a ReviewPhysics<'b>,
+    pub physics: &'a OrientedRooms,
     pub domains: &'a HomeworkGenerator<'a>,
     pub roles: &'a Roles<'a>,
 }
-impl EpistemicJudge<'_, '_> {
+impl EpistemicJudge<'_> {
     pub fn causal(&self, t: &Triple) -> Judgment {
         let (a, v, b) = t;
-        let (mut s, bridge) = self.physics.evidence(a, v, b);
-        let (mut rev, rev_bridge) = self.physics.evidence(b, v, a);
-        // Preserve the original grader's decision even for a nonzero score below the
-        // explanation margin. Tier 2 never replaces an existing original answer.
-        let original = self.frozen.original_review_score(a, v, b);
-        if original != 0.0 {
-            s = original;
-            rev = self.frozen.original_review_score(b, v, a);
-        }
-        let mut trace = if bridge.is_some() || self.frozen.original_review_bridge(a, v, b) {
-            "Tier 1 SO(3)桥".to_owned()
-        } else {
-            "Tier 1 原房/复习房字面匹配".to_owned()
-        };
+        let direct = self.physics.evidence(a, v, b);
+        let (mut s, mut rev, bridge, mut trace) =
+            direct.map_or((0.0, 0.0, None, String::new()), |e| {
+                (
+                    e.score,
+                    -e.score,
+                    e.bridge_error,
+                    format!(
+                        "Tier 1 右手系{}：{}",
+                        if e.bridge_error.is_some() {
+                            "SO(3)桥"
+                        } else {
+                            "直接"
+                        },
+                        e.trace
+                    ),
+                )
+            });
+        let rev_bridge = bridge;
         if s == 0.0 && rev == 0.0 {
             match self.roles.infer(
                 self.domains.graph,
                 self.domains.controller,
-                self.physics,
+                self.physics.role_frames(),
                 a,
                 v,
                 b,

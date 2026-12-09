@@ -2,7 +2,9 @@
 mod homework;
 mod judge;
 mod loop_engine;
+mod oriented_causal;
 mod role_projection;
+mod science_corpus;
 mod split;
 mod svo_miner;
 mod teacher;
@@ -22,19 +24,21 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         Grade4Frozen::review_gradient(),
         room_rotation::check_bridge_gradient(),
         role_projection::gradient_error(),
+        oriented_causal::gradient_error(),
     ];
     println!(
-        "[SR gradients] V-split={:.3e} causal={:.3e} Cayley={:.3e} role projection={:.3e}",
-        gradient[0], gradient[1], gradient[2], gradient[3]
+        "[SR gradients] V-split={:.3e} causal={:.3e} Cayley={:.3e} role projection={:.3e} hemisphere={:.3e}",
+        gradient[0], gradient[1], gradient[2], gradient[3], gradient[4]
     );
     if !gradient.into_iter().all(|x| x.is_finite() && x < 1e-7) {
         return Err("self-review finite-difference gate failed".into());
     }
     let frozen = graduate_grade1_to_4(false)?;
     let original = frozen.memory().clone();
-    let lex = SelfMinedLexicon::mine(frozen.memory().rooms.iter().map(|r| r.text.as_str()));
-    let view = TokenView::build(frozen.memory(), &lex);
-    let graph = Graph::macro_graph(frozen.memory(), &view, &lex.paradigms(&view));
+    let corpus = science_corpus::ScienceCorpus::load(frozen.memory())?;
+    let lex = SelfMinedLexicon::mine(corpus.memory.rooms.iter().map(|r| r.text.as_str()));
+    let view = TokenView::build(&corpus.memory, &lex);
+    let graph = Graph::macro_graph(&corpus.memory, &view, &lex.paradigms(&view));
     let controller = Controller::new(&graph, mine(&graph).0);
     let domains = homework::HomeworkGenerator {
         graph: &graph,
@@ -54,7 +58,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         controller: &toy_controller,
         lexicon: &toy_lex,
     };
-    loop_engine::run(&frozen, &domains, &sandbox, &teacher::AutomatedTeacher)?;
+    loop_engine::run(
+        &frozen,
+        &corpus,
+        &domains,
+        &sandbox,
+        &teacher::AutomatedTeacher,
+    )?;
     frozen.verify_mining(&original)?;
     println!("[SR freeze] original floors/cells/SO(3)/physical rooms/Organ 1: 0.0000000000");
     Ok(())

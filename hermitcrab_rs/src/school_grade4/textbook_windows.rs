@@ -30,7 +30,7 @@ pub(super) fn read(path: &str) -> std::io::Result<Vec<String>> {
     Ok(windows(&std::fs::read_to_string(path)?))
 }
 
-fn windows(raw: &str) -> Vec<String> {
+pub(crate) fn windows(raw: &str) -> Vec<String> {
     let mut rooms = Vec::new();
     let flush = |pending: &mut String, rooms: &mut Vec<String>| {
         if !pending.is_empty() {

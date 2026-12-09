@@ -387,6 +387,16 @@ impl Mining {
     }
 }
 
+pub(super) fn distinct(a: &Witness, b: &Witness) -> bool {
+    if a.room == b.room {
+        return false;
+    }
+    let norm = |w: &Witness| w.text.chars().filter(|c| is_cjk(*c)).collect::<String>();
+    let x = norm(a);
+    let y = norm(b);
+    !x.contains(&y) && !y.contains(&x)
+}
+
 pub(super) fn independent(witnesses: &[Witness]) -> usize {
     // Near-duplicate snippets and multiple parses from the same printed room cannot vote twice.
     let mut rooms = BTreeSet::new();

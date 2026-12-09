@@ -149,6 +149,7 @@ type ScoreFallback<'a> = dyn Fn(&str, &str, &str) -> f64 + 'a;
 pub(crate) struct MultiCausal3DRooms<'a> {
     overlay: Option<(&'a MultiCausal3DRooms<'a>, &'a ScoreFallback<'a>)>,
     review_inputs: Option<&'a BTreeSet<Triple>>,
+    overlap_hit: Option<&'a std::cell::RefCell<Option<Triple>>>,
     cells: Vec<ActionCell>,
     snapshots: Vec<Vec<u64>>,
     links: Vec<Link>,
@@ -288,6 +289,10 @@ impl<'a> MultiCausal3DRooms<'a> {
         probe
     }
 
+    pub(super) fn capture_review_overlap(&mut self, hit: &'a std::cell::RefCell<Option<Triple>>) {
+        self.overlap_hit = Some(hit);
+    }
+
     pub(super) fn room_count(&self) -> usize {
         self.cells.len()
     }
@@ -421,10 +426,19 @@ impl<'a> MultiCausal3DRooms<'a> {
 
     pub(super) fn saw(&self, a: &str, v: &str, b: &str) -> bool {
         if let Some((original, _)) = self.overlay {
-            return original.saw(a, v, b)
-                || self
-                    .review_inputs
-                    .is_some_and(|rows| rows.contains(&(a.into(), v.into(), b.into())));
+            if original.saw(a, v, b) {
+                return true;
+            }
+            if self
+                .review_inputs
+                .is_some_and(|rows| rows.contains(&(a.into(), v.into(), b.into())))
+            {
+                if let Some(hit) = self.overlap_hit {
+                    *hit.borrow_mut() = Some((a.into(), v.into(), b.into()));
+                }
+                return true;
+            }
+            return false;
         }
         self.seen.contains(&(a.into(), v.into(), b.into()))
     }
@@ -483,18 +497,31 @@ impl<'a> MultiCausal3DRooms<'a> {
 
 pub(crate) struct RoleFrame<'a> {
     pub id: usize,
-    cell: &'a ActionCell,
+    cell: Option<&'a ActionCell>,
+    oriented: Option<(&'a [BTreeMap<String, Vec3>; 3], &'a BTreeSet<Triple>)>,
 }
 
 impl<'a> RoleFrame<'a> {
+    pub(crate) fn from_oriented(
+        id: usize,
+        maps: &'a [BTreeMap<String, Vec3>; 3],
+        facts: &'a BTreeSet<Triple>,
+    ) -> Self {
+        Self {
+            id,
+            cell: None,
+            oriented: Some((maps, facts)),
+        }
+    }
     pub(crate) fn roles(&self, slot: usize) -> BTreeMap<&'a str, (Vec3, &'a Triple)> {
-        let map = if slot == 1 {
-            &self.cell.verbs
+        let (map, facts) = if let Some((maps, facts)) = self.oriented {
+            (&maps[slot], facts)
         } else {
-            &self.cell.entities
+            let c = self.cell.unwrap();
+            (if slot == 1 { &c.verbs } else { &c.entities }, &c.facts)
         };
         let mut result = BTreeMap::new();
-        for t in &self.cell.facts {
+        for t in facts {
             let word = [&t.0, &t.1, &t.2][slot];
             result.entry(word.as_str()).or_insert((map[word], t));
         }
@@ -735,13 +762,17 @@ impl<'a> ReviewPhysics<'a> {
         self.rooms.seal(cell);
     }
 
-    pub(crate) fn role_frames(&self) -> impl Iterator<Item = RoleFrame<'_>> {
+    pub(crate) fn role_frames(&self) -> impl Iterator<Item = RoleFrame<'_>> + Clone {
         self.base
             .cells
             .iter()
             .chain(&self.rooms.cells)
             .enumerate()
-            .map(|(id, cell)| RoleFrame { id, cell })
+            .map(|(id, cell)| RoleFrame {
+                id,
+                cell: Some(cell),
+                oriented: None,
+            })
     }
 
     pub(crate) fn counts(&self) -> (usize, usize) {
@@ -785,13 +816,14 @@ mod tests {
             (items[1].2.clone(), items[1].1.clone(), items[1].0.clone())
         );
         for item in items {
-            let forbidden = BTreeSet::from([item]);
+            let forbidden = BTreeSet::from([item.clone()]);
             let fail_if_scored =
                 |_: &str, _: &str, _: &str| panic!("overlap was not checked first");
-            let err = super::super::causal_exam::evaluate(
-                &base.for_review_exam(&forbidden, &fail_if_scored),
-            )
-            .unwrap_err();
+            let hit = RefCell::new(None);
+            let mut guarded = base.for_review_exam(&forbidden, &fail_if_scored);
+            guarded.capture_review_overlap(&hit);
+            let err = super::super::causal_exam::evaluate(&guarded).unwrap_err();
+            assert_eq!(*hit.borrow(), Some(item));
             assert!(err.starts_with("causal blind overlap:"));
         }
     }
@@ -874,7 +906,7 @@ mod tests {
     }
 }
 
-const ELEMENTARY_PHYSICS: &[(&str, &str, &str)] = &[
+pub(super) const ELEMENTARY_PHYSICS: &[(&str, &str, &str)] = &[
     // Heat/Dry/Melt family (shared anchors connect 太阳/阳光/火焰/热风 -> 衣服/湿布/积雪/冰块/露珠!)
     ("太阳", "晒干", "衣服"),
     ("太阳", "晒干", "湿布"),

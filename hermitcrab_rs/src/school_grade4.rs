@@ -10,7 +10,7 @@ mod patient_state;
 pub(crate) mod room_rotation;
 mod sensory_commonsense;
 mod sensory_textbooks;
-mod textbook_windows;
+pub(crate) mod textbook_windows;
 
 use std::time::Instant;
 
@@ -395,10 +395,6 @@ pub(crate) struct Grade4Frozen {
 }
 
 impl Grade4Frozen {
-    pub(crate) fn review_physics(&self) -> causal_rooms::ReviewPhysics<'_> {
-        causal_rooms::ReviewPhysics::new(&self.causal_room)
-    }
-
     pub(crate) fn review_patient(&self, a: &str, v: &str, b: &str) -> Option<(f64, bool)> {
         use crate::math3d::norm3;
         let actor = [1., 0., 0.];
@@ -449,8 +445,44 @@ impl Grade4Frozen {
         Ok((right, bits))
     }
 
-    pub(crate) fn original_review_bridge(&self, a: &str, v: &str, b: &str) -> bool {
-        self.causal_room.bridge_used(a, v, b)
+    pub(crate) fn elementary_directions() -> Vec<sensory_textbooks::Triple> {
+        causal_rooms::ELEMENTARY_PHYSICS
+            .iter()
+            .map(|&(a, v, b)| (a.into(), v.into(), b.into()))
+            .collect()
+    }
+
+    // Use the sealed examiner as a firewall; the reader never gets the exam items.
+    pub(crate) fn screen_review_inputs(
+        &self,
+        trusted: &std::collections::BTreeSet<sensory_textbooks::Triple>,
+        candidates: &std::collections::BTreeSet<sensory_textbooks::Triple>,
+    ) -> Result<std::collections::BTreeSet<sensory_textbooks::Triple>, String> {
+        let mut inputs = trusted
+            .union(candidates)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut quarantined = std::collections::BTreeSet::new();
+        loop {
+            let found = std::cell::RefCell::new(None);
+            let score = |a: &str, v: &str, b: &str| self.original_review_score(a, v, b);
+            let mut guard = self.causal_room.for_review_exam(&inputs, &score);
+            guard.capture_review_overlap(&found);
+            let result = causal_exam::evaluate(&guard);
+            match (result, found.into_inner()) {
+                (Ok(_), None) => return Ok(quarantined),
+                (Err(e), Some(t)) if trusted.contains(&t) => return Err(e),
+                (Err(_), Some(t)) => {
+                    println!("[SR overlap quarantine] removed corpus observation {t:?} before teaching/indexing");
+                    if !inputs.remove(&t) {
+                        return Err("exam guard identified a missing corpus row".into());
+                    }
+                    quarantined.insert(t);
+                }
+                (Err(e), None) => return Err(e),
+                (Ok(_), Some(_)) => return Err("exam did not reject overlap".into()),
+            }
+        }
     }
 
     pub(crate) fn original_review_score(&self, a: &str, v: &str, b: &str) -> f64 {
