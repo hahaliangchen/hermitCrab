@@ -5,7 +5,7 @@ use jieba_rs::{Jieba, Tag};
 
 use super::bezier_thought::{DynamicBezierChain, Point, Trace};
 use super::curriculum::{EVENTS, PROCESS, QUERIES, STORIES};
-use crate::math3d::dot3;
+use crate::math3d::{dot3, FastRng};
 use crate::school_grade1::{add3, is_cjk, scale3, sub3, PureSensoryOrgan3};
 
 #[derive(Default, Clone)]
@@ -83,10 +83,131 @@ fn prefix(a: &str, b: &str) -> usize {
         .count()
 }
 
-fn decision_loss(w: Point, keys: Point, label: f64) -> (f64, Point) {
-    let margin = label * dot3(w, keys);
-    let loss = (-margin).max(0.) + (-margin.abs()).exp().ln_1p();
-    (loss, scale3(keys, -label / (1. + margin.exp())))
+const KEYS: usize = 6;
+type Keys = [Point; KEYS];
+
+#[derive(Clone)]
+struct MergeCell {
+    weights: [[Point; KEYS]; 3],
+    bias: Point,
+    output: Point,
+}
+
+impl MergeCell {
+    fn new(rng: &mut FastRng) -> Self {
+        Self {
+            weights: std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| 0.35 * rng.next_normal()))
+            }),
+            bias: [0.25; 3],
+            output: std::array::from_fn(|_| 0.45 * rng.next_normal()),
+        }
+    }
+
+    fn pre(&self, x: &Keys) -> Point {
+        std::array::from_fn(|j| {
+            self.bias[j]
+                + self.weights[j]
+                    .iter()
+                    .zip(x)
+                    .map(|(&w, &k)| dot3(w, k))
+                    .sum::<f64>()
+        })
+    }
+
+    fn score(&self, x: &Keys) -> f64 {
+        dot3(self.output, self.pre(x).map(|a| a.max(0.).powi(2)))
+    }
+
+    fn gradient(&self, x: &Keys, slope: f64) -> Self {
+        let z = self.pre(x).map(|a| a.max(0.));
+        let bias = std::array::from_fn(|j| 2. * slope * self.output[j] * z[j]);
+        Self {
+            weights: std::array::from_fn(|j| x.map(|p| scale3(p, bias[j]))),
+            bias,
+            output: z.map(|a| slope * a * a),
+        }
+    }
+
+    fn params(&self) -> impl Iterator<Item = &f64> {
+        self.weights
+            .iter()
+            .flatten()
+            .flatten()
+            .chain(&self.bias)
+            .chain(&self.output)
+    }
+
+    fn params_mut(&mut self) -> impl Iterator<Item = &mut f64> {
+        self.weights
+            .iter_mut()
+            .flatten()
+            .flatten()
+            .chain(&mut self.bias)
+            .chain(&mut self.output)
+    }
+}
+
+struct MergeHead([MergeCell; 2]);
+
+impl MergeHead {
+    fn new() -> Self {
+        let mut rng = FastRng::new(0x50218);
+        Self(std::array::from_fn(|_| MergeCell::new(&mut rng)))
+    }
+
+    fn score(&self, x: &Keys, count: usize) -> f64 {
+        self.0[..count].iter().map(|c| c.score(x)).sum()
+    }
+
+    fn learn(&mut self, lessons: &[(Keys, f64)], cell: usize) {
+        for _ in 0..420 {
+            let mut writes = 0;
+            for (x, y) in lessons {
+                let margin = y * self.score(x, cell + 1);
+                if margin >= 1. {
+                    continue;
+                }
+                let slope = -y / (1. + margin.exp());
+                let g = self.0[cell].gradient(x, slope);
+                for (p, d) in self.0[cell].params_mut().zip(g.params()) {
+                    *p -= 0.045 * d;
+                }
+                writes += 1;
+            }
+            if writes == 0 {
+                break;
+            }
+        }
+    }
+}
+
+struct MultiBezierBundle {
+    tracks: [Vec<Point>; 3],
+    alignment: [f64; 2],
+}
+
+fn fit_samples(mut track: Vec<Point>) -> Vec<Point> {
+    if track.is_empty() {
+        track.push([0.; 3]);
+    }
+    while track.len() < 3 {
+        if track.len() == 2 {
+            track.insert(1, scale3(add3(track[0], track[1]), 0.5));
+        } else {
+            track.push(track[0]);
+        }
+    }
+    track
+}
+
+fn resonance(a: Point, b: Point) -> f64 {
+    let n = (dot3(a, a) * dot3(b, b)).sqrt();
+    if n > 1e-10 {
+        (dot3(a, b) / n).max(0.).powi(2)
+    } else {
+        0.
+    }
 }
 
 pub(super) struct Narrative<'a> {
@@ -94,7 +215,8 @@ pub(super) struct Narrative<'a> {
     affect: &'a PureSensoryOrgan3,
     tagger: Jieba,
     pub chain: DynamicBezierChain,
-    readout: Point,
+    outcome: DynamicBezierChain,
+    readout: MergeHead,
 }
 
 const CLASSES: [&str; 4] = ["践行", "旁观", "先疑后转", "先赞后弃"];
@@ -108,11 +230,13 @@ impl<'a> Narrative<'a> {
             affect,
             tagger: Jieba::new(),
             chain: DynamicBezierChain::default(),
-            readout: [0.; 3],
+            outcome: DynamicBezierChain::default(),
+            readout: MergeHead::new(),
         };
         for &(story, subject, class) in STORIES {
-            let (states, _) = out.trajectory(story, subject);
-            out.chain.observe(class, &states);
+            let b = out.bundle(story, subject);
+            out.chain.observe(class, &b.tracks[0]);
+            out.outcome.observe(0, &b.tracks[2]);
         }
         let mut lessons = Vec::new();
         for ((story, _, _), (yes, no)) in STORIES.iter().zip(QUERIES) {
@@ -122,18 +246,19 @@ impl<'a> Narrative<'a> {
                 }
             }
         }
-        for _ in 0..64 {
-            for &(k, label) in &lessons {
-                let (_, g) = decision_loss(out.readout, k, label);
-                out.readout = sub3(out.readout, scale3(g, 0.16));
-            }
-        }
+        out.readout.learn(&lessons, 0);
+        let first = out.readout.0[0]
+            .params()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>();
+        out.readout.learn(&lessons, 1);
+        assert!(out.readout.0[0].params().map(|v| v.to_bits()).eq(first));
         let hits = lessons
             .iter()
-            .filter(|(k, y)| dot3(out.readout, *k) * y > 0.)
+            .filter(|(k, y)| out.readout.score(k, 2) * y > 0.)
             .count();
         println!(
-            "[G5 narrative curriculum] learned proposition head {hits}/{}",
+            "[G5 narrative curriculum] two-cell merge {hits}/{}; first cell bit drift=0",
             lessons.len()
         );
         out
@@ -172,20 +297,21 @@ impl<'a> Narrative<'a> {
         p
     }
 
-    fn trajectory(&self, story: &str, query: &str) -> (Vec<Point>, f64) {
+    fn bundle(&self, story: &str, query: &str) -> MultiBezierBundle {
         let tags = self.tagger.tag(query, true);
         let subject = initial_actor(&tags).unwrap_or("");
         let query_tokens = atoms(query.strip_prefix(subject).unwrap_or(query));
-        let mut actor = [None::<(usize, Point)>; 2];
-        let (mut matched, mut other) = (0.0_f64, 0.0_f64);
-        let mut p = Vec::new();
-        let mut turn = 0;
+        let mut previous = [None::<(usize, Point)>; 2];
+        let mut tracks: [Vec<Point>; 3] = Default::default();
+        let mut alignment = [0.0_f64; 2];
+        let mut turn = 0usize;
         for sentence in story
             .split(['。', '！', '？', '；'])
             .filter(|s| !s.trim().is_empty())
         {
-            let mut current = None;
-            let mut event = None;
+            let mut active = None;
+            let mut sums = [[0.; 3]; 3];
+            let mut counts = [0; 3];
             for clause in sentence
                 .split(['，', '、', '：'])
                 .map(str::trim)
@@ -195,84 +321,128 @@ impl<'a> Narrative<'a> {
                 let tags = self.tagger.tag(clause, true);
                 let observed = initial_actor(&tags);
                 let shared = prefix(query, clause);
-                let predicate = observed
-                    .and_then(|name| clause.strip_prefix(name))
-                    .unwrap_or(clause);
+                let predicate = if shared >= 2 && observed.is_none() {
+                    let end = clause
+                        .char_indices()
+                        .nth(shared.min(3))
+                        .map_or(clause.len(), |(i, _)| i);
+                    &clause[end..]
+                } else {
+                    observed
+                        .and_then(|a| clause.strip_prefix(a))
+                        .unwrap_or(clause)
+                };
                 let state = self.state(predicate);
-                let local = if shared >= 2
+                // The outcome track receives all clauses with no role-label writeback.
+                let event = self.encoder.text(clause);
+                sums[2] = add3(sums[2], [event[1], event[1], event[2]]);
+                counts[2] += 1;
+                let side = if shared >= 2
                     || (!subject.is_empty() && !pronoun(subject) && observed == Some(subject))
                 {
                     Some(0)
                 } else if observed.is_some_and(pronoun) {
-                    let score = actor.map(|a| {
-                        a.map_or(0., |(i, p)| {
-                            let resonance = dot3(p, state);
-                            ((1. / (turn - i) as f64).sqrt() / (1. + (-resonance).max(0.))
-                                + resonance.max(0.))
-                            .powi(2)
+                    let score = previous.map(|p| {
+                        p.map_or(0., |(i, v)| {
+                            let q = dot3(state, v);
+                            ((1. / (turn - i) as f64).sqrt() / (1. + (-q).max(0.)) + q.max(0.))
+                                .powi(2)
                         })
                     });
                     (score[0] != score[1]).then_some(usize::from(score[1] > score[0]))
                 } else if observed.is_some() {
                     Some(1)
                 } else {
-                    current
+                    active
                 };
-                if let Some(side) = local {
-                    actor[side] = Some((turn, state));
-                    current = Some(side);
-                    let k = affinity(&query_tokens, &atoms(predicate));
-                    if side == 0 {
-                        matched = matched.max(k);
-                        event = Some(event.map_or(state, |p| scale3(add3(p, state), 0.5)));
-                    } else {
-                        other = other.max(k);
-                    }
+                if let Some(side) = side {
+                    previous[side] = Some((turn, state));
+                    active = Some(side);
+                    sums[side] = add3(sums[side], state);
+                    counts[side] += 1;
+                    alignment[side] =
+                        alignment[side].max(affinity(&query_tokens, &atoms(predicate)));
                 }
             }
-            if let Some(event) = event {
-                p.push(event);
+            for i in 0..3 {
+                if counts[i] > 0 {
+                    tracks[i].push(scale3(sums[i], 1. / counts[i] as f64));
+                }
             }
         }
-        if p.is_empty() {
-            p.push([0.; 3]);
+        MultiBezierBundle {
+            tracks: tracks.map(fit_samples),
+            alignment,
         }
-        while p.len() < 3 {
-            if p.len() == 2 {
-                p.insert(1, scale3(add3(p[0], p[1]), 0.5));
-            } else {
-                p.push(p[0]);
-            }
-        }
-        if p.len() > 5 {
-            p = (0..5).map(|i| p[i * (p.len() - 1) / 4]).collect();
-        }
-        (p, matched - other)
     }
 
-    fn features(&self, story: &str, hypothesis: &str) -> Option<(Point, usize, Trace)> {
-        let (states, binding) = self.trajectory(story, hypothesis);
-        let tags = self.tagger.tag(hypothesis, true);
-        let subject = initial_actor(&tags).unwrap_or("");
-        let query = self.state(hypothesis.strip_prefix(subject).unwrap_or(hypothesis));
-        let (class, trace) = self.chain.nearest(&states)?;
-        let last = states[states.len() - 1];
-        let orientation = if query[0].abs() > 0.12 { query[0] } else { 0.4 };
-        let confidence = 1. / (1. + trace.error + trace.closure);
-        let first = states[0];
+    fn features(&self, story: &str, hypothesis: &str) -> Option<(Keys, usize, Trace)> {
+        let bundle = self.bundle(story, hypothesis);
+        let [actor, other, event] = &bundle.tracks;
+        let [a, b, e] = bundle.tracks.each_ref().map(|p| *p.last().unwrap());
+        let query = self.state(hypothesis);
+        let (class, trace) = self.chain.nearest(actor)?;
+        let costs = self.chain.class_costs::<4>(actor);
+        let prior = costs.map(|r| 1. / (1. + r));
+        let t0 = actor[0];
+        let every = f64::from(
+            ["始终", "一直", "一向", "从未"]
+                .iter()
+                .any(|w| hypothesis.contains(w)),
+        );
+        let recent = f64::from(
+            ["后来", "最后", "最终", "起初", "原先"]
+                .iter()
+                .any(|w| hypothesis.contains(w)),
+        );
+        let coverage = 1. / (1. + trace.error + trace.closure);
+        let other_fit = self
+            .chain
+            .nearest(other)
+            .map_or(0., |(_, t)| 1. / (1. + t.error + t.closure));
+        let event_fit = self
+            .outcome
+            .nearest(event)
+            .map_or(0., |(_, t)| 1. / (1. + t.error + t.closure));
+        let p = if query[0].abs() > 0.12 {
+            query[0]
+        } else {
+            0.35
+        };
+        let alignment = bundle.alignment;
         let keys = [
-            orientation * (last[0] + 0.45 * last[1]),
-            binding,
-            orientation * (last[0] - first[0]),
+            [prior[0], prior[1], prior[2]],
+            [prior[3], coverage, other_fit],
+            [t0[0] * p, a[0] * p, (a[0] - t0[0]) * p],
+            [(a[0] - b[0]) * p, a[1] - b[1], alignment[0] - alignment[1]],
+            [
+                event_fit * resonance(a, e),
+                event_fit * resonance(b, e),
+                e[2],
+            ],
+            [every, recent, p],
         ];
-        Some((scale3(keys, confidence), class, trace))
+        Some((keys, class, trace))
     }
 
     pub fn judge(&self, story: &str, hypothesis: &str) -> (bool, Option<(&'static str, Trace)>) {
         self.features(story, hypothesis)
-            .map_or((false, None), |(keys, class, trace)| {
-                (dot3(self.readout, keys) > 0., Some((CLASSES[class], trace)))
+            .map_or((false, None), |(k, class, trace)| {
+                (
+                    self.readout.score(&k, 2) > 0.,
+                    Some((CLASSES[class], trace)),
+                )
             })
+    }
+
+    pub fn bits(&self) -> (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<u64>) {
+        let readout = self
+            .readout
+            .0
+            .iter()
+            .flat_map(|c| c.params().map(|v| v.to_bits()))
+            .collect();
+        (self.chain.bits(), self.outcome.bits(), readout)
     }
 }
 
@@ -289,18 +459,31 @@ impl Process {
             .flat_map(|(phases, arc)| phases.iter().zip(arc).map(|(&s, &p)| (s, p)))
             .collect();
         encoder.fit(&rows);
-        let mut chain = DynamicBezierChain::default();
+        let axis = PROCESS
+            .iter()
+            .map(|(_, arc)| sub3(arc[arc.len() - 1], arc[0]))
+            .fold([0.; 3], add3);
+        let mut chain = DynamicBezierChain::relative(axis);
         for (i, (phases, _)) in PROCESS.iter().enumerate() {
-            chain.observe(i, &phases.map(|s| encoder.text(s)));
+            chain.observe(i, &phases.map(|s| Self::phase(&encoder, s)));
         }
         Self { encoder, chain }
     }
 
+    fn phase(encoder: &EventEncoder, text: &str) -> Point {
+        // Match known local fragments without treating unmatched prose as zero-valued votes.
+        let known = atoms(text)
+            .into_iter()
+            .filter(|k| encoder.0.contains_key(k))
+            .collect();
+        encoder.state(&known)
+    }
+
     pub fn judge(&self, text: &[&str]) -> Option<(bool, Trace)> {
-        let states: Vec<_> = text.iter().map(|s| self.encoder.text(s)).collect();
+        let states: Vec<_> = text.iter().map(|s| Self::phase(&self.encoder, s)).collect();
         let (_, trace) = self.chain.nearest(&states)?;
         Some((
-            trace.error <= 0.36 && trace.closure <= 0.49 && trace.peak <= 0.59,
+            trace.error <= 0.25 && trace.closure <= 0.55 && trace.peak <= 0.44,
             trace,
         ))
     }
@@ -323,15 +506,20 @@ pub(super) fn gradient_error() -> f64 {
             max = max.max((a - d).abs());
         }
     }
-    let w = [0.13, -0.2, 0.7];
-    let k = [-0.6, 0.2, 0.5];
-    let (_, g) = decision_loss(w, k, -1.);
-    for (i, &a) in g.iter().enumerate() {
-        let (mut p, mut n) = (w, w);
-        p[i] += 1e-6;
-        n[i] -= 1e-6;
-        let d = (decision_loss(p, k, -1.).0 - decision_loss(n, k, -1.).0) / 2e-6;
-        max = max.max((a - d).abs());
+    let mut h = MergeHead::new();
+    let inputs = std::array::from_fn(|i| [0.2 * i as f64, -0.3, 0.08]);
+    let objective = |s: f64| s.max(0.) + (-s.abs()).exp().ln_1p();
+    let ds = 1. / (1. + (-h.score(&inputs, 2)).exp());
+    for i in 0..2 {
+        let grad = h.0[i].gradient(&inputs, ds);
+        for (j, g) in grad.params().enumerate() {
+            *h.0[i].params_mut().nth(j).unwrap() += 1e-6;
+            let plus = objective(h.score(&inputs, 2));
+            *h.0[i].params_mut().nth(j).unwrap() -= 2e-6;
+            let minus = objective(h.score(&inputs, 2));
+            *h.0[i].params_mut().nth(j).unwrap() += 1e-6;
+            max = max.max((g - (plus - minus) / 2e-6).abs());
+        }
     }
     max
 }
@@ -339,6 +527,20 @@ pub(super) fn gradient_error() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_actor_and_outcome_tracks_reuse_frozen_curves() {
+        let affect = PureSensoryOrgan3::new();
+        let n = Narrative::teach(&affect);
+        let story = "小张耐心修补。小陈站着旁观。小张动手完成。她修好送回。";
+        let sealed = n.bits();
+        let a = n.bundle(story, "小张耐心修补");
+        let b = n.bundle(story, "小陈耐心修补");
+        assert_ne!(a.tracks[0], a.tracks[1]);
+        assert_eq!(a.tracks[2], b.tracks[2]);
+        assert!(n.features(story, "小张耐心修补").is_some());
+        assert_eq!(n.bits(), sealed);
+    }
 
     #[test]
     fn open_text_projection_has_exact_gradient() {

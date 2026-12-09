@@ -2,13 +2,14 @@
 use crate::school_grade4::number_spans;
 
 use super::{
+    bezier_thought::{path_bend, Point},
     decimal_ext::DecimalExt,
     equation_so3::{EquationSO3, Lexicon},
 };
 
 type Answer = Result<String, &'static str>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Op {
     Add = 0,
     Sub = 1,
@@ -35,6 +36,14 @@ enum Plan {
     Product = 1,
     HalfProduct = 2,
     SumProductHalf = 3,
+}
+
+// Interrogative quantity syntax; a glyph is never classified by an inventory of units.
+fn unit_at_question(question: &str) -> Option<&str> {
+    let (_, suffix) = question
+        .rsplit_once("多少")
+        .or_else(|| question.rsplit_once('几'))?;
+    unit_at(suffix)
 }
 
 struct Quantity<'a> {
@@ -280,46 +289,6 @@ const CHAIN_LESSONS: &[(&str, &[Op], bool)] = &[
         &[Div, Add],
         true,
     ),
-    (
-        "每袋饲料3.2千克，买来5袋，用去2千克，再均分成4份，每份多少？",
-        &[Mul, Sub, Div],
-        false,
-    ),
-    (
-        "每盒水彩笔2.8元，买了8盒，再加上1.6元包装费，平均由3人分摊，每人付多少钱？",
-        &[Mul, Add, Div],
-        false,
-    ),
-    (
-        "24千克果料平均分给6人，每人另领1.5千克，每人又用了0.8千克，还剩多少？",
-        &[Div, Add, Sub],
-        false,
-    ),
-    (
-        "甲车每小时走9.8千米，行驶4小时，又向前行5.6千米，随后倒退2千米，离起点多远？",
-        &[Mul, Add, Sub],
-        false,
-    ),
-    (
-        "每瓶有2.5升清洁液，买了6瓶，再增加4升，清洗用掉7升，最后剩多少？",
-        &[Mul, Add, Sub],
-        false,
-    ),
-    (
-        "有72千克糖，按每箱4千克装好，每箱卖7元，还要扣除6元运费，实收多少？",
-        &[Div, Mul, Sub],
-        false,
-    ),
-    (
-        "仓库原有14.5吨煤，又运进8.5吨，再卖出3吨，剩下的平均分给4处，每处多少？",
-        &[Add, Sub, Div],
-        false,
-    ),
-    (
-        "有36块磁铁，取走4块，均分给8组，每组另得2块，现在每组几块？",
-        &[Sub, Div, Add],
-        false,
-    ),
 ];
 
 // A route label denotes an abacus program. Height annotations teach selection of its role
@@ -398,10 +367,140 @@ const SHAPE_LESSONS: &[(&str, Plan, Option<usize>)] = &[
     ),
 ];
 
+const BEAM: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Unit<'a> {
+    Unknown,
+    Single(&'a str),
+    Product(&'a str, &'a str),
+    Ratio(&'a str, &'a str),
+}
+
+impl<'a> Unit<'a> {
+    fn at(unit: Option<&'a str>) -> Self {
+        unit.map_or(Self::Unknown, Self::Single)
+    }
+
+    fn relation(&self, other: &Self) -> usize {
+        if matches!(self, Self::Unknown) || matches!(other, Self::Unknown) {
+            2
+        } else if self == other {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn advance(&self, op: Op, rhs: &Self) -> Result<Self, &'static str> {
+        use Unit::*;
+        match (op, self, rhs) {
+            (Add | Sub, l, r) if l.relation(r) == 1 => {
+                Err("addition or subtraction changed the positional unit")
+            }
+            (Add | Sub, Unknown, r) => Ok(r.clone()),
+            (Add | Sub, l, _) => Ok(l.clone()),
+            (Mul, Ratio(n, d), Single(r)) | (Mul, Single(r), Ratio(n, d)) if d == r => {
+                Ok(Single(n))
+            }
+            (Mul, Single(l), Single(r)) => Ok(Product(l, r)),
+            (Div, Product(l, r), Single(d)) if l == d => Ok(Single(r)),
+            (Div, Product(l, r), Single(d)) if r == d => Ok(Single(l)),
+            (Div, Single(l), Single(r)) if l != r => Ok(Ratio(l, r)),
+            (Div, Single(_), Single(_)) => Ok(Unknown),
+            _ => Ok(Unknown),
+        }
+    }
+
+    fn answers(&self, target: Option<&str>) -> bool {
+        match (self, target) {
+            (Self::Single(u), Some(t)) | (Self::Ratio(u, _), Some(t)) => *u == t,
+            (Self::Product(_, _), Some(_)) => false,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Route<'a> {
+    value: String,
+    unit: Unit<'a>,
+    last: Op,
+    cost: f64,
+    steps: Vec<String>,
+    points: Vec<Point>,
+}
+
+// Re-use the exact abacus in both directions. Multiplication by zero is lossy,
+// so verify it by its zero result rather than asking for an undefined inverse.
+fn closed_step(dec: &DecimalExt<'_>, op: Op, a: &str, b: &str) -> Answer {
+    let value = op.run(dec, a, b)?;
+    let inverse = match op {
+        Add => dec.sub(&value, b),
+        Sub => dec.add(&value, b),
+        Mul if dec.add(b, "0")?.as_str() == "0" => {
+            return if value == "0" {
+                Ok(value)
+            } else {
+                Err("zero-product closure failed")
+            };
+        }
+        Mul => dec.div(&value, b),
+        Div => dec.mul(&value, b),
+    }?;
+    if inverse != dec.add(a, "0")? {
+        return Err("abacus inverse did not close");
+    }
+    Ok(value)
+}
+
+fn consider<T>(result: Result<T, &'static str>, step: &str, trace: bool) -> Option<T> {
+    match result {
+        Ok(x) => Some(x),
+        Err(reason) => {
+            if trace {
+                println!("[G5 branch pruned] {step}: {reason}");
+            }
+            None
+        }
+    }
+}
+
+fn ranked(scores: [f64; 4], floor: f64) -> Vec<(usize, f64)> {
+    let mass = scores.iter().sum::<f64>() + 4. * floor;
+    let mut choices = scores
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| (i, -((s + floor) / mass).ln()))
+        .collect::<Vec<_>>();
+    choices.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    choices
+}
+
+fn trim_beam(routes: &mut Vec<Route<'_>>, trace: bool) {
+    routes.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+    let mut seen = Vec::new();
+    routes.retain(|p| {
+        let key = (p.value.clone(), p.unit.clone(), p.last);
+        let keep = !seen.contains(&key) && seen.len() < BEAM;
+        if keep {
+            seen.push(key);
+        } else if trace {
+            println!(
+                "[G5 branch pruned] {:?}: duplicate or below beam width",
+                p.steps
+            );
+        }
+        keep
+    });
+}
+
 pub(super) struct MathG5 {
     plan: Lexicon,
     first: Lexicon,
     next: Lexicon,
+    change: Lexicon,
+    follow_dimensions: [[usize; 3]; 4],
     cascade: [Lexicon; 4],
     order: Lexicon,
     division_role: Lexicon,
@@ -416,6 +515,8 @@ impl MathG5 {
             plan: Lexicon::default(),
             first: Lexicon::default(),
             next: Lexicon::default(),
+            change: Lexicon::default(),
+            follow_dimensions: [[0; 3]; 4],
             order: Lexicon::default(),
             division_role: Lexicon::default(),
             height: Lexicon::default(),
@@ -423,9 +524,26 @@ impl MathG5 {
             dimensions: [[0; 3]; 4],
             height_positions: [0; 3],
         };
+        for (up, down) in [
+            ("增加", "减少"),
+            ("加上", "减去"),
+            ("添入", "取出"),
+            ("补上", "扣除"),
+            ("又添", "拿走"),
+            ("多付", "少付"),
+            ("收入", "支出"),
+            ("另收", "用掉"),
+        ] {
+            room.change.teach(up, Add as usize);
+            room.change.teach(down, Sub as usize);
+        }
         for &(text, ops, reverse) in CHAIN_LESSONS {
             let p = Problem::read(text);
             assert_eq!(p.quantities.len(), ops.len() + 1);
+            assert!(
+                p.quantities.len() <= 3,
+                "recursive compositions are held out"
+            );
             room.plan.teach(&p.masked, Plan::Chain as usize);
             room.first.teach(&p.first_view(), ops[0] as usize);
             room.dimensions[ops[0] as usize][p.dimension(0, 1)] += 1;
@@ -438,6 +556,8 @@ impl MathG5 {
             }
             for (i, (quantity, &op)) in p.quantities[2..].iter().zip(&ops[1..]).enumerate() {
                 room.next.teach(&quantity.local, op as usize);
+                let same = p.dimension(0, i + 2).min(p.dimension(1, i + 2));
+                room.follow_dimensions[op as usize][same] += 1;
                 room.cascade[ops[i] as usize].teach(&quantity.local, op as usize);
             }
         }
@@ -458,42 +578,167 @@ impl MathG5 {
         Lexicon::gradient_error()
     }
 
-    fn initial(&self, p: &Problem<'_>, view: &str) -> Option<Op> {
+    fn initial_scores(&self, p: &Problem<'_>, view: &str) -> [f64; 4] {
         let dim = p.dimension(0, 1);
         let mut scores = self.first.scores(view);
         for (score, counts) in scores.iter_mut().zip(self.dimensions) {
-            // Smoothed positional equality evidence changes the relative strength of text votes.
-            // It cannot select an operation in the absence of learned text evidence.
             let count: usize = counts.iter().sum();
             *score *= 0.5 + (counts[dim] as f64 + 1.0) / (count as f64 + 3.0);
         }
-        Lexicon::best(scores, 4).map(|i| Op::ALL[i])
+        scores
     }
 
-    fn chain(&self, dec: &DecimalExt<'_>, p: &Problem<'_>) -> Answer {
+    fn next_scores(&self, current: &Route<'_>, q: &Quantity<'_>, question: &str) -> [f64; 4] {
+        let general = self.next.scores(&q.local);
+        let conditioned = self.cascade[current.last as usize].scores(&q.local);
+        let event = self.change.scores(&q.local);
+        let tail = self.next.scores(question);
+        let relation = current.unit.relation(&Unit::at(q.unit));
+        std::array::from_fn(|i| {
+            let n: usize = self.follow_dimensions[i].iter().sum();
+            let dim = (self.follow_dimensions[i][relation] as f64 + 1.) / (n as f64 + 3.);
+            (general[i] + 0.35 * conditioned[i] + 0.8 * event[i] + 0.05 * tail[i]) * (0.5 + dim)
+        })
+    }
+
+    fn chain<'a>(
+        &self,
+        dec: &DecimalExt<'_>,
+        p: &Problem<'a>,
+        plan_cost: f64,
+        trace: bool,
+    ) -> Option<Route<'a>> {
         let view = p.first_view();
-        let op = self.initial(p, &view).ok_or("uncertain first operation")?;
-        let (mut a, mut b) = (p.quantities[0].value, p.quantities[1].value);
-        if matches!(op, Div) {
-            let contrast =
-                |scores: [f64; 4]| (scores[0] - scores[1]) / (1.0 + scores[0] + scores[1]);
-            let first = contrast(self.division_role.scores(&p.quantities[0].local));
-            let second = contrast(self.division_role.scores(&p.quantities[1].local));
-            if second - first > contrast(self.order.scores(&view)) {
-                (a, b) = (b, a);
+        let start = self.initial_scores(p, &view);
+        let contrast = |s: [f64; 4]| (s[0] - s[1]) / (1. + s[0] + s[1]);
+        let f = |i: usize| contrast(self.division_role.scores(&p.quantities[i].local));
+        let order = (f(0) - f(1) + contrast(self.order.scores(&view))).clamp(-1., 1.);
+        let mut routes = Vec::new();
+        let target = unit_at_question(&p.question)
+            .filter(|&unit| p.quantities.iter().any(|q| q.unit == Some(unit)));
+        for (label, cost) in ranked(start, 0.02) {
+            let op = Op::ALL[label];
+            for &flip in if matches!(op, Div) {
+                &[false, true][..]
+            } else {
+                &[false][..]
+            } {
+                let (i, j) = if flip { (1, 0) } else { (0, 1) };
+                let (a, b) = (&p.quantities[i], &p.quantities[j]);
+                let step = format!("{} {op:?} {}", a.value, b.value);
+                let lhs = Unit::at(a.unit);
+                let rhs = Unit::at(b.unit);
+                let Some(value) = consider(closed_step(dec, op, a.value, b.value), &step, trace)
+                else {
+                    continue;
+                };
+                // Multiplication of a rate by a count can preserve either factor's
+                // positional unit. Keep both possibilities until later dimensional evidence.
+                let units = match (&lhs, &rhs, op) {
+                    (Unit::Single(l), Unit::Single(r), Mul) if l != r => {
+                        vec![lhs.clone(), rhs.clone()]
+                    }
+                    (_, _, Div) if lhs.relation(&rhs) == 1 => vec![lhs.clone(), Unit::Unknown],
+                    _ => consider(lhs.advance(op, &rhs), &step, trace)
+                        .into_iter()
+                        .collect(),
+                };
+                for unit in units {
+                    let role_cost = if op == Div {
+                        0.35 * (if flip { order } else { -order })
+                    } else {
+                        0.
+                    };
+                    let anchor = if p.quantities.len() == 2 {
+                        target
+                    } else {
+                        p.quantities[2..]
+                            .iter()
+                            .filter_map(|q| q.unit)
+                            .find(|&u| a.unit == Some(u) || b.unit == Some(u))
+                    };
+                    let unit_cost = if anchor.is_some() && !unit.answers(anchor) {
+                        0.32
+                    } else {
+                        0.
+                    };
+                    routes.push(Route {
+                        value: value.clone(),
+                        unit,
+                        last: op,
+                        cost: plan_cost + cost + role_cost + unit_cost,
+                        steps: vec![step.clone()],
+                        points: vec![[0.; 3], [1., (-cost).exp(), 1.]],
+                    });
+                }
             }
         }
-        let mut result = op.run(dec, a, b)?;
-        let mut previous = op as usize;
-        for quantity in &p.quantities[2..] {
-            let general = self.next.scores(&quantity.local);
-            let conditioned = self.cascade[previous].scores(&quantity.local);
-            let scores = std::array::from_fn(|i| general[i] + 0.35 * conditioned[i]);
-            let next = Lexicon::best(scores, 4).ok_or("uncertain follow-up operation")?;
-            result = Op::ALL[next].run(dec, &result, quantity.value)?;
-            previous = next;
+        if p.quantities.len() == 2 {
+            routes.retain(|r| {
+                consider(
+                    r.unit
+                        .answers(target)
+                        .then_some(())
+                        .ok_or("final positional unit contradicts the question"),
+                    &format!("{:?}", r.steps),
+                    trace,
+                )
+                .is_some()
+            });
         }
-        Ok(result)
+        trim_beam(&mut routes, trace);
+        for (i, q) in p.quantities.iter().enumerate().skip(2) {
+            let mut next = Vec::new();
+            for prev in routes {
+                for (label, cost) in ranked(self.next_scores(&prev, q, &p.question), 0.02) {
+                    let op = Op::ALL[label];
+                    let step = format!("{} {op:?} {}", prev.value, q.value);
+                    let Some(unit) =
+                        consider(prev.unit.advance(op, &Unit::at(q.unit)), &step, trace)
+                    else {
+                        continue;
+                    };
+                    if i + 1 == p.quantities.len()
+                        && consider(
+                            unit.answers(target)
+                                .then_some(())
+                                .ok_or("final positional unit contradicts the question"),
+                            &step,
+                            trace,
+                        )
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let Some(value) =
+                        consider(closed_step(dec, op, &prev.value, q.value), &step, trace)
+                    else {
+                        continue;
+                    };
+                    let mut path = prev.clone();
+                    path.value = value;
+                    path.unit = unit;
+                    path.last = op;
+                    path.cost += cost;
+                    path.steps.push(step);
+                    path.points.push([
+                        i as f64,
+                        (-cost).exp(),
+                        f64::from(!matches!(path.unit, Unit::Unknown)),
+                    ]);
+                    next.push(path);
+                }
+            }
+            trim_beam(&mut next, trace);
+            routes = next;
+            if routes.is_empty() {
+                return None;
+            }
+        }
+        routes.into_iter().min_by(|a, b| {
+            let cost = |r: &Route<'_>| r.cost + 0.10 * path_bend(&r.points);
+            cost(a).total_cmp(&cost(b))
+        })
     }
 
     fn check_dimensions(p: &Problem<'_>) -> Result<(), &'static str> {
@@ -527,38 +772,61 @@ impl MathG5 {
             return answer;
         }
         let p = Problem::read(text);
-        let mut scores = self.plan.scores(&p.masked);
-        match p.quantities.len() {
-            0 | 1 => return Err("expected at least two quantities"),
-            2 => scores[Plan::SumProductHalf as usize] = 0.0,
-            3 => {
-                scores[Plan::Product as usize] = 0.0;
-                scores[Plan::HalfProduct as usize] = 0.0;
-            }
-            _ => return self.chain(dec, &p),
+        let n = p.quantities.len();
+        if n < 2 {
+            return Err("expected at least two quantities");
         }
-        let plan = Lexicon::best(scores, 4).unwrap_or(Plan::Chain as usize);
+        let scores = self.plan.scores(&p.masked);
+        // Do not let a generic numeric program erase a known dimensional contradiction.
+        if n <= 3 && Lexicon::best(scores, 4).is_some_and(|p| p != Plan::Chain as usize) {
+            Self::check_dimensions(&p)?;
+        }
+        let mut options = Vec::new();
         let value = |i: usize| p.quantities[i].value;
-        match plan {
-            i if i == Plan::Product as usize || i == Plan::HalfProduct as usize => {
-                Self::check_dimensions(&p)?;
-                let product = dec.mul(value(0), value(1))?;
-                if i == Plan::HalfProduct as usize {
-                    dec.div(&product, "2")
-                } else {
-                    Ok(product)
+        for (plan, cost) in ranked(scores, 0.02) {
+            let is = |kind: Plan| plan == kind as usize;
+            if is(Plan::Chain) {
+                if let Some(r) = self.chain(dec, &p, cost, true) {
+                    options.push((r.cost + 0.10 * path_bend(&r.points), r.value, r.steps));
                 }
+                continue;
             }
-            i if i == Plan::SumProductHalf as usize => {
+            if (n != 2 || is(Plan::SumProductHalf)) && (n != 3 || !is(Plan::SumProductHalf)) {
+                continue;
+            }
+            let area = || {
                 Self::check_dimensions(&p)?;
-                let height = self.height(&p);
-                let mut edges = (0..3).filter(|&i| i != height);
-                let sum = dec.add(value(edges.next().unwrap()), value(edges.next().unwrap()))?;
-                let product = dec.mul(&sum, value(height))?;
-                dec.div(&product, "2")
+                if is(Plan::SumProductHalf) {
+                    let height = self.height(&p);
+                    let mut edges = (0..n).filter(|&i| i != height);
+                    let sum = closed_step(
+                        dec,
+                        Add,
+                        value(edges.next().unwrap()),
+                        value(edges.next().unwrap()),
+                    )?;
+                    let product = closed_step(dec, Mul, &sum, value(height))?;
+                    closed_step(dec, Div, &product, "2")
+                } else {
+                    let product = closed_step(dec, Mul, value(0), value(1))?;
+                    if is(Plan::HalfProduct) {
+                        closed_step(dec, Div, &product, "2")
+                    } else {
+                        Ok(product)
+                    }
+                }
+            };
+            let label = format!("{plan:?} area program");
+            if let Some(answer) = consider(area(), &label, true) {
+                options.push((cost, answer, vec![label]));
             }
-            _ => self.chain(dec, &p),
         }
+        let (_, answer, steps) = options
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .ok_or("no closed calculation path")?;
+        println!("[G5 branch closed] {steps:?} -> {answer}");
+        Ok(answer)
     }
 }
 
@@ -578,6 +846,42 @@ mod tests {
         assert!(!p.first_view().contains("又运来"));
         assert_eq!(Problem::read("3km与2m").dimension(0, 1), 1);
         assert_eq!(Problem::read("3、2").dimension(0, 1), 2);
+    }
+
+    #[test]
+    fn invalid_calculation_paths_are_pruned_before_ranking() {
+        let ring = test_ring();
+        let dec = DecimalExt::new(&ring);
+        let huge = "9".repeat(32);
+        let attempts = [
+            (Div, "1", "3"),
+            (Sub, "1", "2"),
+            (Mul, huge.as_str(), "9"),
+            (Div, "3", "1"),
+        ];
+        let survivors = attempts
+            .iter()
+            .filter_map(|&(op, a, b)| {
+                consider(closed_step(&dec, op, a, b), "synthetic branch", false)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(survivors, ["3"]);
+        assert!(Unit::Single("匣")
+            .advance(Add, &Unit::Single("枚"))
+            .is_err());
+    }
+
+    #[test]
+    fn recursive_chain_consumes_more_than_four_quantities() {
+        let ring = test_ring();
+        let dec = DecimalExt::new(&ring);
+        let room = MathG5::teach();
+        let p = Problem::read(
+            "原有8.4升清水，又添入4.8升，取出1.2升，再加上6升，平均分成3份，每份多少升？",
+        );
+        let route = room.chain(&dec, &p, 0., false).unwrap();
+        assert_eq!(route.steps.len(), 4);
+        assert_eq!(route.value, "6", "{:?}", route.steps);
     }
 
     #[test]
