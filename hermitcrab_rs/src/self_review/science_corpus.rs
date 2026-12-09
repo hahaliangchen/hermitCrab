@@ -203,6 +203,16 @@ impl ScienceCorpus {
             .count()
     }
 
+    pub fn attitude_book(&self, room: usize, original_group: usize) -> usize {
+        if room < self.original {
+            return original_group;
+        }
+        if room < self.science_end {
+            return 4 + self.books.partition_point(|(i, _)| *i <= room);
+        }
+        4 + self.books.len() + self.sources.partition_point(|(i, _)| *i <= room)
+    }
+
     pub fn label(&self, room: usize) -> &str {
         self.books
             .iter()

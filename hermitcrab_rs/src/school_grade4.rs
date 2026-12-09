@@ -2,13 +2,13 @@
 mod audit;
 mod causal_exam;
 pub(crate) mod causal_rooms;
-mod curriculum;
+pub(crate) mod curriculum;
 mod exam;
 mod geometry;
 mod language;
 mod patient_state;
 pub(crate) mod room_rotation;
-mod sensory_commonsense;
+pub(crate) mod sensory_commonsense;
 mod sensory_textbooks;
 pub(crate) mod textbook_windows;
 
@@ -135,7 +135,7 @@ fn number_literals(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn number_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn number_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -395,6 +395,191 @@ pub(crate) struct Grade4Frozen {
 }
 
 impl Grade4Frozen {
+    pub(crate) fn review_affect(&self) -> &PureSensoryOrgan3 {
+        &self.affect
+    }
+
+    pub(crate) fn review_book_group(&self, room: usize) -> usize {
+        self.boundaries.partition_point(|&end| end <= room)
+    }
+
+    pub(crate) fn review_unchanged_courses(&self) {
+        let brain = self.graduate.brain();
+        let books = [G1_RECITE, G2_RECITE, G3_RECITE, exam::RECITE];
+        let scores = books
+            .iter()
+            .enumerate()
+            .map(|(i, questions)| {
+                let start = if i == 0 { 0 } else { self.boundaries[i - 1] };
+                recitation(
+                    &brain.organ1,
+                    i + 1,
+                    questions,
+                    start..self.boundaries[i],
+                    false,
+                )
+                .1[1]
+            })
+            .zip(books.iter().map(|q| q.len()))
+            .map(|(score, total)| format!("{score}/{total}"))
+            .collect::<Vec<_>>();
+        println!(
+            "[Review C13] G1–G4 R@3 {} → unchanged (same frozen recall)",
+            scores.join(", ")
+        );
+        let all = math_exam(
+            &self.angle,
+            &FixedPointDecimalSO3::new(self.graduate.decimal()),
+        );
+        println!("[Review C15] original complete={all} → unchanged (same frozen geometry)");
+    }
+
+    pub(crate) fn audit_subject_reviews(
+        &self,
+        read: &crate::self_review::review_reading::ReviewReading,
+        math: &crate::self_review::review_math::ReviewMath,
+        verbose: bool,
+    ) -> Result<Vec<u64>, String> {
+        use crate::self_review::review_head::winner;
+        use std::collections::BTreeSet;
+        let brain = self.graduate.brain();
+        let predict = |route: &FrozenRoute, x: TextInput| {
+            brain.predict_layer(route.0, route.1.features(&x)).0
+        };
+        let decimal = FixedPointDecimalSO3::new(self.graduate.decimal());
+        let mut trace = Vec::new();
+        let normalize = |text: &str| {
+            text.chars()
+                .filter(|c| crate::school_grade1::is_cjk(*c) || c.is_ascii_digit())
+                .collect::<String>()
+        };
+        // The holdout is consulted after the models are sealed. No exam material is returned
+        // to the training or corpus-loading path, even when this assertion fails.
+        if verbose {
+            let taught =
+                crate::self_review::review_reading::training_stories(curriculum::READING_STORIES)
+                    .flat_map(|(s, y, n)| [s, y, n])
+                    .map(normalize)
+                    .collect::<BTreeSet<_>>();
+            let taught_math = crate::self_review::review_math::training_problems(
+                curriculum::PROBLEMS,
+                curriculum::DIVISION_ROLES,
+            )
+            .map(|(s, _, _)| normalize(s))
+            .collect::<BTreeSet<_>>();
+            if exam::READING
+                .iter()
+                .flat_map(|&(s, y, n)| [s, y, n])
+                .any(|s| taught.contains(&normalize(s)))
+                || exam::PROBLEMS
+                    .iter()
+                    .any(|&(s, _, _)| taught_math.contains(&normalize(s)))
+            {
+                return Err(
+                    "review curriculum contains a repeated held-out passage, hypothesis or problem"
+                        .into(),
+                );
+            }
+        }
+        let mut reading_counts = [[0; 2]; 2];
+        let mut collisions = 0;
+        for &(s, yes, no) in exam::READING {
+            let keys = [read.keys(s, no), read.keys(s, yes)];
+            collisions += usize::from(
+                keys[0].map(|v| v.map(f64::to_bits)) == keys[1].map(|v| v.map(f64::to_bits)),
+            );
+            for (gold, query) in [no, yes].into_iter().enumerate() {
+                let old = predict(
+                    &self.reading,
+                    reading_input(s, query, &self.affect, Some(&self.frequency)),
+                );
+                let scores = read.scores(&keys[gold]);
+                if !scores.iter().all(|x| x.is_finite()) {
+                    return Err("non-finite review reading score".into());
+                }
+                let new = winner(scores);
+                for (i, label) in [old, new].into_iter().enumerate() {
+                    reading_counts[i][gold] += usize::from(label == gold);
+                }
+                trace.extend(scores.map(f64::to_bits));
+                trace.extend([old as u64, new as u64]);
+                if verbose && new != gold {
+                    println!("[Review-C14 MISS] {s} => {query}: old={old} review={new} gold={gold}; keys={:?} scores={scores:?}",keys[gold]);
+                }
+            }
+        }
+        let n = exam::READING.len();
+        let [old_read, new_read] = reading_counts.map(|[tn, tp]| tn + tp);
+        if verbose {
+            let [[old_tn, old_tp], [tn, tp]] = reading_counts;
+            println!("[Review C14] {old_read}/{} (TP={old_tp}/{n}, TN={old_tn}/{n}) → {new_read}/{} (TP={tp}/{n}, TN={tn}/{n}); collisions={collisions}/{n}; neutral={}/24 strictly +0.0",2*n,2*n,read.neutral()?);
+        }
+        if collisions != 0 {
+            return Err(format!(
+                "review reading matched/opposed representation collided {collisions} times"
+            ));
+        }
+        let mut math_counts = [0; 2];
+        let mut combo = [0; 2];
+        let mut combos = 0;
+        for &(raw, gold, zero_shot) in exam::PROBLEMS {
+            let first = predict(&self.route_a, TextInput::first_operation(raw));
+            let later = (number_literals(raw).len() == 3)
+                .then(|| predict(&self.route_b, TextInput::problem(raw)));
+            let legacy = (first, later);
+            let review = if let Some(scores) = math.route(raw) {
+                if !scores.iter().flatten().all(|x| x.is_finite()) {
+                    return Err("non-finite review math score".into());
+                }
+                trace.extend(scores.into_iter().flatten().map(f64::to_bits));
+                (winner(scores[0]), Some(winner(scores[1])))
+            } else {
+                legacy
+            };
+            let evaluate = |(op, followed): (usize, Option<usize>)| {
+                let dividend = if op == 2 {
+                    RoleInput::from_problem(raw).and_then(|i| self.roles.dividend(&i))
+                } else {
+                    None
+                };
+                solve(&decimal, raw, op, followed, dividend)
+            };
+            let outputs = [evaluate(legacy), evaluate(review)];
+            for (i, out) in outputs.iter().enumerate() {
+                let hit = out.as_deref() == Ok(gold);
+                math_counts[i] += usize::from(hit);
+                combo[i] += usize::from(zero_shot && hit);
+                let (op, next) = [legacy, review][i];
+                trace.extend([op as u64, next.map_or(3, |n| n as u64), hit as u64]);
+                let rendered = match out {
+                    Ok(s) => s.as_str(),
+                    Err(s) => *s,
+                };
+                trace.push(rendered.len() as u64);
+                trace.extend(rendered.bytes().map(u64::from));
+            }
+            combos += usize::from(zero_shot);
+            if verbose {
+                let ops = |(a, b): (usize, Option<usize>)| {
+                    (["+", "×", "÷"][a], b.map(|op| ["+", "×", "−"][op]))
+                };
+                let mark = if outputs[1].as_deref() == Ok(gold) {
+                    "OK"
+                } else {
+                    "MISS"
+                };
+                println!("[Review-C16 {mark}] {raw} | old {:?} {:?} → review {:?} {:?}; gold={gold}, unseen-combo={zero_shot}",ops(legacy),outputs[0],ops(review),outputs[1]);
+            }
+        }
+        if verbose {
+            let [old, new] = math_counts;
+            let [old_combo, new_combo] = combo;
+            let total = exam::PROBLEMS.len();
+            println!("[Review C16] {old}/{total} → {new}/{total}; unseen combination {old_combo}/{combos} → {new_combo}/{combos}");
+        }
+        Ok(trace)
+    }
+
     pub(crate) fn review_patient(&self, a: &str, v: &str, b: &str) -> Option<(f64, bool)> {
         use crate::math3d::norm3;
         let actor = [1., 0., 0.];

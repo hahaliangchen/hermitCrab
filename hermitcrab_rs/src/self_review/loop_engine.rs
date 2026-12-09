@@ -481,6 +481,10 @@ pub fn run(
     domains: &HomeworkGenerator<'_>,
     sandbox: &HomeworkGenerator<'_>,
     teacher: &impl Teacher,
+    (reading, mathematics): (
+        &super::review_reading::ReviewReading,
+        &super::review_math::ReviewMath,
+    ),
 ) -> Result<(), String> {
     let mut rows = scan(frozen, corpus, domains);
     let mut science_rows = stage_mining(frozen, &science.memory);
@@ -772,6 +776,27 @@ pub fn run(
     } else {
         return Err("missing sandbox audit terms".into());
     }
+    println!("\n[G4 Review Graduation Summary]");
+    frozen.review_unchanged_courses();
+    let subject_trace = frozen.audit_subject_reviews(reading, mathematics, true)?;
+    let subject_bits = (reading.bits(), mathematics.bits());
+    let old_wrong = base_bits.len()
+        - base_ok
+        - base_bits
+            .iter()
+            .filter(|&&b| f64::from_bits(b) == 0.)
+            .count();
+    let new_wrong = after_bits.len()
+        - after_ok
+        - after_bits
+            .iter()
+            .filter(|&&b| f64::from_bits(b) == 0.)
+            .count();
+    println!(
+        "[Review C14b] {base_ok}/{} wrong={old_wrong} → {after_ok}/{} wrong={new_wrong}; overlap=0",
+        base_bits.len(),
+        after_bits.len()
+    );
     let frozen_review = state.bits();
     let preds = pool.predictions(&state);
     for k in 1..=2 {
@@ -780,6 +805,9 @@ pub fn run(
             exam_with_judge(frozen, &state, &checked_with_probes, domains, &roles, false)?;
         if !d.saturated()
             || state.bits() != frozen_review
+            || (reading.bits(), mathematics.bits()) != subject_bits
+            || frozen.audit_subject_reviews(reading, mathematics, false)? != subject_trace
+            || reading.neutral()? != 24
             || pool.predictions(&state) != preds
             || right != after_ok
             || exam_bits != after_bits
@@ -791,7 +819,7 @@ pub fn run(
             ));
         }
         frozen.verify_mining(&snapshot)?;
-        println!("[SR Stress +{k}] rooms=0 writes=0 bit flips=0 judge scores/verdict drift=0 ({} probes + {} sealed exam scores)",preds.len(),exam_bits.len());
+        println!("[SR Stress +{k}] rooms=0 writes=0 bit flips=0 judge scores/verdict drift=0 ({} probes + {} sealed causal scores; also C14/C16 scores/routes/results rechecked)",preds.len(),exam_bits.len());
     }
     Ok(())
 }

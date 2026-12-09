@@ -938,8 +938,9 @@ fn main() {
         "test-grade2" => school_grade2::run_grade2_school(),
         "test-grade3" => school_grade3::run_grade3_school(),
         "test-self-review" => match &args[2..] {
-            [] => self_review::run(),
-            _ => Err("usage: hermitcrab_rs test-self-review".into()),
+            [] => self_review::run(false),
+            [flag] if flag == "--curriculum-only" => self_review::run(true),
+            _ => Err("usage: hermitcrab_rs test-self-review [--curriculum-only]".into()),
         },
         "test-domain-mining" => match &args[2..] {
             [] => domain_mining::run(),

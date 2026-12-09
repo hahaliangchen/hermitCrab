@@ -110,7 +110,7 @@ pub(super) fn polarity_bits(organ: &PureSensoryOrgan3) -> BTreeMap<String, u64> 
         .collect()
 }
 
-pub(super) fn audit_neutral(organ: &PureSensoryOrgan3) -> Result<usize, String> {
+pub(crate) fn audit_neutral(organ: &PureSensoryOrgan3) -> Result<usize, String> {
     for &word in NEUTRAL_AUDIT_WORDS {
         let p = organ.get_polarity(word);
         let sentence = sentence_sensory_polarity(organ, word);
@@ -158,15 +158,63 @@ struct Evidence {
     books: BTreeSet<usize>,
 }
 
+fn add_observation(
+    evidence: &mut BTreeMap<String, Evidence>,
+    word: String,
+    book: usize,
+    qualified: bool,
+    vote: u8,
+) {
+    let row = evidence.entry(word).or_default();
+    row.documents += 1;
+    if qualified {
+        row.qualified += 1;
+        match vote {
+            1 => row.positive += 1,
+            2 => row.negative += 1,
+            _ => return,
+        }
+        row.books.insert(book);
+    }
+}
+
 pub(super) fn grow_attitudes(
     organ: &mut PureSensoryOrgan3,
     jieba: &Jieba,
     corpus: &[TextbookSentence],
 ) -> (usize, usize) {
+    propagate(
+        organ,
+        jieba,
+        corpus
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.book, i, s.text.as_str())),
+        false,
+    )
+}
+
+pub(crate) fn grow_review_attitudes<'a>(
+    organ: &mut PureSensoryOrgan3,
+    jieba: &Jieba,
+    corpus: impl IntoIterator<Item = (usize, usize, &'a str)>,
+) -> (usize, usize) {
+    propagate(organ, jieba, corpus, true)
+}
+
+fn propagate<'a>(
+    organ: &mut PureSensoryOrgan3,
+    jieba: &Jieba,
+    corpus: impl IntoIterator<Item = (usize, usize, &'a str)>,
+    grouped: bool,
+) -> (usize, usize) {
     let mut evidence = BTreeMap::<String, Evidence>::new();
-    let mut anchor_documents = [0usize; 2];
-    for sentence in corpus {
-        let context = contextual_signs(jieba, &sentence.text);
+    let mut corpus_documents = BTreeSet::new();
+    let mut anchor_documents = [BTreeSet::new(), BTreeSet::new()];
+    let mut records = BTreeMap::<(String, usize, usize), (bool, bool, u8)>::new();
+    for (book, document, text) in corpus {
+        corpus_documents.insert((book, document));
+        let context = contextual_signs(jieba, text);
         let mut strong = BTreeSet::new();
         let mut weak = BTreeMap::<i32, BTreeSet<&str>>::new();
         for &(word, tag, sign) in &context {
@@ -190,7 +238,7 @@ pub(super) fn grow_attitudes(
             _ => None,
         };
         if let Some(sign) = consensus {
-            anchor_documents[usize::from(sign > 0)] += 1;
+            anchor_documents[usize::from(sign > 0)].insert((book, document));
         }
         let mut candidates = BTreeMap::<&str, (bool, BTreeSet<i32>)>::new();
         for (word, tag, sign) in context {
@@ -207,28 +255,32 @@ pub(super) fn grow_attitudes(
             }
         }
         for (word, (other_pos, signs)) in candidates {
-            let row = evidence.entry(word.into()).or_default();
-            row.documents += 1;
-            if other_pos || signs.is_empty() {
-                continue;
-            }
-            row.qualified += 1;
-            if let Some(anchor) = consensus.filter(|_| signs.len() == 1) {
-                if anchor * signs.first().unwrap() > 0 {
-                    row.positive += 1;
-                } else {
-                    row.negative += 1;
-                }
-                row.books.insert(sentence.book);
+            let qualified = !other_pos && !signs.is_empty();
+            let vote = if qualified && signs.len() == 1 {
+                consensus.map_or(0, |s| if s * signs.first().unwrap() > 0 { 1 } else { 2 })
+            } else {
+                0
+            };
+            if grouped {
+                let row = records.entry((word.into(), book, document)).or_default();
+                row.0 |= !qualified;
+                row.1 |= qualified;
+                row.2 |= vote;
+            } else {
+                add_observation(&mut evidence, word.into(), book, qualified, vote);
             }
         }
     }
+    for ((word, book, _), (other_pos, qualified, vote)) in records {
+        add_observation(&mut evidence, word, book, qualified && !other_pos, vote);
+    }
+    let anchor_documents = anchor_documents.map(|docs| docs.len());
     let mut learned = Vec::new();
     for (word, row) in evidence {
         let votes = row.positive + row.negative;
         let net = row.positive as f64 - row.negative as f64;
-        let dominant_prior =
-            (1 + anchor_documents[usize::from(net > 0.0)]) as f64 / (2 + corpus.len()) as f64;
+        let dominant_prior = (1 + anchor_documents[usize::from(net > 0.0)]) as f64
+            / (2 + corpus_documents.len()) as f64;
         let lift = row.positive.max(row.negative) as f64 / (row.documents as f64 * dominant_prior);
         // Independent books, repeated agreement, low sign variance and minimum evidence coverage.
         if votes >= 2
