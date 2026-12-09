@@ -2,7 +2,7 @@
 pub(crate) mod cohesion;
 pub(crate) mod controller;
 pub(crate) mod cross_domain;
-mod interlock;
+pub(crate) mod interlock;
 pub(crate) mod lexicon;
 pub(crate) mod sandbox;
 

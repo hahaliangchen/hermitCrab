@@ -85,7 +85,7 @@ fn cosine(a: &[Feature], b: &[Feature]) -> f64 {
         .clamp(0.0, 1.0)
 }
 
-pub(super) fn fit(left: f64, right: f64) -> f64 {
+pub(crate) fn fit(left: f64, right: f64) -> f64 {
     (left.max(0.0) * right.max(0.0)).sqrt()
 }
 

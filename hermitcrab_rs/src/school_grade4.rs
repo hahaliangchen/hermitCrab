@@ -449,6 +449,10 @@ impl Grade4Frozen {
         Ok((right, bits))
     }
 
+    pub(crate) fn original_review_bridge(&self, a: &str, v: &str, b: &str) -> bool {
+        self.causal_room.bridge_used(a, v, b)
+    }
+
     pub(crate) fn original_review_score(&self, a: &str, v: &str, b: &str) -> f64 {
         self.causal_room.score(a, v, b)
     }

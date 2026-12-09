@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     homework::{reverse, voice, CrossTask, Frame, HomeworkGenerator, Replacement, Triple},
     judge::{EpistemicJudge, ErrorReason, Verdict},
+    role_projection::Roles,
     split::VConflictSplitRoom,
+    svo_miner::{self, Mining},
     teacher::{Feedback, Teacher},
 };
 use crate::domain_mining::cohesion::Graph;
@@ -16,7 +18,8 @@ use crate::school_grade4::{
 #[derive(Debug, Default, Eq, PartialEq)]
 struct Delta {
     splits: usize,
-    causal: usize,
+    svo: usize,
+    teacher: usize,
     bridges: usize,
     resolved: usize,
     accepted: usize,
@@ -26,7 +29,7 @@ struct Delta {
 }
 impl Delta {
     fn writes(&self) -> usize {
-        self.splits + self.causal + self.bridges + self.accepted
+        self.splits + self.svo + self.teacher + self.bridges + self.accepted
     }
     fn saturated(&self) -> bool {
         self.writes() == 0 && self.resolved == 0 && self.new_rooms == 0
@@ -102,6 +105,8 @@ struct Pool<'a> {
     demonstrations: &'a [Vec<Triple>],
     checked: &'a BTreeSet<Triple>,
     probes: &'a [Triple],
+    mining: &'a Mining,
+    roles: &'a Roles<'a>,
 }
 
 impl Pool<'_> {
@@ -109,6 +114,8 @@ impl Pool<'_> {
         let judge = EpistemicJudge {
             frozen: self.frozen,
             physics: &state.physics,
+            domains: self.domains,
+            roles: self.roles,
         };
         self.probes
             .iter()
@@ -133,8 +140,12 @@ impl Pool<'_> {
         teacher: &impl Teacher,
         show: bool,
     ) -> Result<Delta, String> {
-        let rows = HomeworkGenerator::actions(self.domains.lexicon, self.frozen);
+        let rows = scan(self.frozen, self.domains);
+        if rows != *self.mining {
+            return Err("read-only SVO corpus changed between rounds".into());
+        }
         if rows
+            .raw
             .keys()
             .chain(self.demonstrations.iter().flatten())
             .any(|t| !self.checked.contains(t))
@@ -149,18 +160,32 @@ impl Pool<'_> {
             let judge = EpistemicJudge {
                 frozen: self.frozen,
                 physics: &state.physics,
+                domains: self.domains,
+                roles: self.roles,
             };
             for t in self.probes {
                 if judge.causal(t).unknown() {
                     old_unknown.insert(t.clone());
                 }
             }
-            for (t, witnesses) in &rows {
-                if state.physics.taught(t) || !judge.causal(t).unknown() {
+            for (t, witnesses) in rows.eligible() {
+                if state.physics.taught(t)
+                    || state.physics.taught(&reverse(t))
+                    || !judge.causal(t).unknown()
+                {
                     delta.skipped += 1;
-                } else if matches!(teacher.attested(witnesses.len()), Feedback::Approve) {
+                } else if matches!(
+                    teacher.attested(svo_miner::independent(witnesses)),
+                    Feedback::Approve
+                ) {
                     if show {
-                        println!("[SR Homework & Grading] ✔ 双原文见证：{}", label(t));
+                        println!(
+                            "[SR SVO admitted] {t:?}：{:?}",
+                            witnesses
+                                .iter()
+                                .map(|w| (w.room, w.text.as_str()))
+                                .collect::<Vec<_>>()
+                        );
                     }
                     approved.push(t.clone());
                 } else {
@@ -169,7 +194,7 @@ impl Pool<'_> {
             }
         }
         if !approved.is_empty() {
-            delta.causal += state.physics.teach(&approved)?;
+            delta.svo += state.physics.teach(&approved)?;
         }
         for lesson in self.demonstrations {
             if lesson.iter().all(|t| state.physics.taught(t)) {
@@ -181,12 +206,14 @@ impl Pool<'_> {
                     println!("[SR Homework & Grading] 老师独立示范：{}", voice(t));
                 }
             }
-            delta.causal += state.physics.teach(lesson)?;
+            delta.teacher += state.physics.teach(lesson)?;
         }
         // Recheck independently observed directions only against the now sealed state.
         let judge = EpistemicJudge {
             frozen: self.frozen,
             physics: &state.physics,
+            domains: self.domains,
+            roles: self.roles,
         };
         for t in old_unknown {
             if !judge.causal(&t).unknown() && state.resolved.insert(t) {
@@ -336,12 +363,16 @@ fn exam_with_judge(
     frozen: &Grade4Frozen,
     state: &Review<'_>,
     checked: &BTreeSet<Triple>,
+    domains: &HomeworkGenerator<'_>,
+    roles: &Roles<'_>,
     show: bool,
 ) -> Result<((usize, Vec<u64>), Vec<Vec<u64>>), String> {
     let probe_bits = std::cell::RefCell::new(Vec::new());
     let judge = EpistemicJudge {
         frozen,
         physics: &state.physics,
+        domains,
+        roles,
     };
     let exam = frozen.review_exam(checked, |a, v, b| {
         let triple = (a.to_owned(), v.to_owned(), b.to_owned());
@@ -350,14 +381,18 @@ fn exam_with_judge(
             answer.print(&voice(&triple));
         }
         probe_bits.borrow_mut().push(answer.bits);
-        let original = frozen.original_review_score(a, v, b);
-        if original != 0.0 {
-            original
-        } else {
-            state.physics.evidence(a, v, b).0
-        }
+        answer.score
     })?;
     Ok((exam, probe_bits.into_inner()))
+}
+
+fn scan(frozen: &Grade4Frozen, domains: &HomeworkGenerator<'_>) -> Mining {
+    Mining::scan(
+        frozen.memory(),
+        domains.lexicon,
+        domains.graph,
+        |tagger, text| frozen.review_action(tagger, text),
+    )
 }
 
 pub fn run(
@@ -366,7 +401,7 @@ pub fn run(
     sandbox: &HomeworkGenerator<'_>,
     teacher: &impl Teacher,
 ) -> Result<(), String> {
-    let rows = HomeworkGenerator::actions(domains.lexicon, frozen);
+    let rows = scan(frozen, domains);
     let replacements = domains.substitutions(frozen.memory());
     let source_examples = domains.controller.examples(domains.graph);
     let real = domains
@@ -384,6 +419,7 @@ pub fn run(
         return Err("missing independent lesson".into());
     };
     let checked = rows
+        .raw
         .keys()
         .chain(demos.iter().flatten())
         .cloned()
@@ -417,9 +453,11 @@ pub fn run(
         "[SR overlap] overlap=0, checked={} triples against both held-out directions",
         checked_with_probes.len()
     );
+    rows.audit();
+    let roles = Roles::build(&rows, frozen.memory().rooms.len());
     println!(
         "[SR pool] {} corpus candidates, {} replacement proposals, {} lesson triples",
-        rows.len(),
+        rows.raw.len(),
         replacements.len(),
         demos.iter().map(Vec::len).sum::<usize>()
     );
@@ -439,15 +477,20 @@ pub fn run(
         demonstrations: &demos,
         checked: &checked,
         probes: &probes,
+        mining: &rows,
+        roles: &roles,
     };
     let initial_domains = domain_bits(domains.graph, domains);
     let snapshot = frozen.memory().clone();
     for t in rows
+        .raw
         .keys()
         .filter(|t| {
             EpistemicJudge {
                 frozen,
                 physics: &state.physics,
+                domains,
+                roles: &roles,
             }
             .causal(t)
             .unknown()
@@ -459,6 +502,8 @@ pub fn run(
             EpistemicJudge {
                 frozen,
                 physics: &state.physics,
+                domains,
+                roles: &roles,
             }
             .causal(&t)
             .print(&voice(&t));
@@ -467,7 +512,7 @@ pub fn run(
     let mut saturated = false;
     for round in 1..=16 {
         let d = pool.round(&mut state, teacher, true)?;
-        println!("[SR Round {round}] ΔV={} ΔC={} ΔB={} ΔU={} approved={} skipped={} unresolved={} sealed_rooms={}",d.splits,d.causal,d.bridges,d.resolved,d.accepted,d.skipped,d.pending,d.new_rooms);
+        println!("[SR Round {round}] ΔV={} ΔC_svo={} ΔC_teacher={} ΔB={} ΔU={} approved={} skipped={} unresolved={} sealed_rooms={}",d.splits,d.svo,d.teacher,d.bridges,d.resolved,d.accepted,d.skipped,d.pending,d.new_rooms);
         if d.saturated() {
             println!("[Self-Review SATURATED] 已嚼烂饱和停机于 Round {round}；未证实项仍保留未知");
             saturated = true;
@@ -478,7 +523,7 @@ pub fn run(
         return Err("review did not reach a fixed point".into());
     }
     let ((after_ok, after_bits), after_judge) =
-        exam_with_judge(frozen, &state, &checked_with_probes, true)?;
+        exam_with_judge(frozen, &state, &checked_with_probes, domains, &roles, true)?;
     let abstain = |bits: &[u64]| bits.iter().filter(|&&b| f64::from_bits(b) == 0.0).count();
     println!(
         "[SR C14b before/after] {base_ok}/{} abstain={} → {after_ok}/{} abstain={} overlap=0",
@@ -500,10 +545,24 @@ pub fn run(
     let judge = EpistemicJudge {
         frozen,
         physics: &state.physics,
+        domains,
+        roles: &roles,
     };
+    let unsupported = candidates[candidates.len() - 1];
+    let unsupported = (
+        unsupported.0.into(),
+        unsupported.1.into(),
+        unsupported.2.into(),
+    );
     for t in &public_probes {
         for t in [t.clone(), reverse(t)] {
-            judge.causal(&t).print(&voice(&t));
+            let result = judge.causal(&t);
+            if (t == unsupported || t == reverse(&unsupported))
+                && (!result.unknown() || result.score.to_bits() != 0)
+            {
+                return Err("unsupported causal probe was not rejected".into());
+            }
+            result.print(&voice(&t));
         }
     }
     for t in demos.iter().filter_map(|l| l.first()).take(2) {
@@ -550,7 +609,7 @@ pub fn run(
     for k in 1..=2 {
         let d = pool.round(&mut state, teacher, false)?;
         let ((right, exam_bits), exam_judge) =
-            exam_with_judge(frozen, &state, &checked_with_probes, false)?;
+            exam_with_judge(frozen, &state, &checked_with_probes, domains, &roles, false)?;
         if !d.saturated()
             || state.bits() != frozen_review
             || pool.predictions(&state) != preds

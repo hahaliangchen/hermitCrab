@@ -157,6 +157,23 @@ impl Controller {
         empty(Outcome::Unreachable)
     }
 
+    /// Corroborate a role substitution in the macro graph, excluding bridge anchors.
+    pub(crate) fn role_distance(&self, g: &Graph<'_>, u: usize, v: usize) -> Option<f64> {
+        let d = self.probe(g, u, v);
+        if let Some(distance) = d.distance {
+            return Some(distance.delta);
+        }
+        // Same-room membership still requires a nonempty independent neighborhood.
+        self.membership[u]
+            .iter()
+            .filter(|&r| self.membership[v].contains(r))
+            .filter_map(|&r| {
+                let room = &self.rooms[r];
+                cross_domain::distance(g, (room, u), (room, v), &[], None).map(|d| d.delta)
+            })
+            .min_by(f64::total_cmp)
+    }
+
     pub fn probe(&self, g: &Graph<'_>, u: usize, v: usize) -> Evidence {
         for &a in &self.membership[u] {
             if let Some(y) = self.rooms[a].position(g, v) {

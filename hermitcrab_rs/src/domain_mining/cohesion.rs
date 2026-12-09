@@ -316,6 +316,21 @@ pub(super) fn check_gradient() -> f64 {
 }
 
 impl DomainRoom {
+    #[cfg(test)]
+    pub(crate) fn projection_fixture(g: &Graph<'_>, ids: [usize; 4]) -> Self {
+        Self {
+            coords: ids
+                .into_iter()
+                .map(|i| (g.name(i).into(), [1., 0., 0.]))
+                .collect(),
+            members: ids.into_iter().collect(),
+            mapping: IDENTITY,
+            frozen: true,
+            landmarks: [ids[0], ids[1], ids[2]],
+            residual: 0.,
+        }
+    }
+
     fn seed(g: &Graph<'_>, group: &[usize]) -> Option<Self> {
         let landmarks = [group[0], group[1], *group.get(2).unwrap_or(&group[1])];
         let empty = Self {

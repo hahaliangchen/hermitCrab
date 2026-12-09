@@ -146,7 +146,7 @@ struct Link {
 type ScoreFallback<'a> = dyn Fn(&str, &str, &str) -> f64 + 'a;
 
 #[derive(Default)]
-pub(super) struct MultiCausal3DRooms<'a> {
+pub(crate) struct MultiCausal3DRooms<'a> {
     overlay: Option<(&'a MultiCausal3DRooms<'a>, &'a ScoreFallback<'a>)>,
     review_inputs: Option<&'a BTreeSet<Triple>>,
     cells: Vec<ActionCell>,
@@ -481,6 +481,27 @@ impl<'a> MultiCausal3DRooms<'a> {
     }
 }
 
+pub(crate) struct RoleFrame<'a> {
+    pub id: usize,
+    cell: &'a ActionCell,
+}
+
+impl<'a> RoleFrame<'a> {
+    pub(crate) fn roles(&self, slot: usize) -> BTreeMap<&'a str, (Vec3, &'a Triple)> {
+        let map = if slot == 1 {
+            &self.cell.verbs
+        } else {
+            &self.cell.entities
+        };
+        let mut result = BTreeMap::new();
+        for t in &self.cell.facts {
+            let word = [&t.0, &t.1, &t.2][slot];
+            result.entry(word.as_str()).or_insert((map[word], t));
+        }
+        result
+    }
+}
+
 /// Append-only review overlay. It does not participate in the original school's routing.
 pub(crate) struct ReviewPhysics<'a> {
     base: &'a MultiCausal3DRooms<'static>,
@@ -488,7 +509,7 @@ pub(crate) struct ReviewPhysics<'a> {
 }
 
 impl<'a> ReviewPhysics<'a> {
-    pub(super) fn new(base: &'a MultiCausal3DRooms<'static>) -> Self {
+    pub(crate) fn new(base: &'a MultiCausal3DRooms<'static>) -> Self {
         Self {
             base,
             rooms: MultiCausal3DRooms::new(),
@@ -700,6 +721,27 @@ impl<'a> ReviewPhysics<'a> {
             }
         }
         accepted.unwrap_or((0., None))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn projection_fixture(&mut self, rows: &[(&str, &str, &str, Vec3)]) {
+        let mut cell = ActionCell::default();
+        for &(a, v, b, x) in rows {
+            cell.entities.insert(a.into(), x);
+            cell.entities.insert(b.into(), [0., 1., 0.]);
+            cell.verbs.insert(v.into(), [0., 0., 1.]);
+            cell.facts.insert((a.into(), v.into(), b.into()));
+        }
+        self.rooms.seal(cell);
+    }
+
+    pub(crate) fn role_frames(&self) -> impl Iterator<Item = RoleFrame<'_>> {
+        self.base
+            .cells
+            .iter()
+            .chain(&self.rooms.cells)
+            .enumerate()
+            .map(|(id, cell)| RoleFrame { id, cell })
     }
 
     pub(crate) fn counts(&self) -> (usize, usize) {

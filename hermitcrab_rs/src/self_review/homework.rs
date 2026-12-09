@@ -7,7 +7,6 @@ use crate::domain_mining::{
     lexicon::SelfMinedLexicon,
 };
 use crate::school_grade1::TextbookMemoryOrgan1;
-use crate::school_grade4::Grade4Frozen;
 
 pub type Triple = (String, String, String);
 
@@ -54,51 +53,6 @@ pub struct HomeworkGenerator<'a> {
 }
 
 impl HomeworkGenerator<'_> {
-    pub fn actions(
-        lex: &SelfMinedLexicon,
-        frozen: &Grade4Frozen,
-    ) -> BTreeMap<Triple, BTreeSet<String>> {
-        let tagger = jieba_rs::Jieba::new();
-        let mut found = BTreeMap::<Triple, BTreeSet<String>>::new();
-        for room in &frozen.memory().rooms {
-            for piece in room
-                .text
-                .split_inclusive(['。', '？', '?', '！', '!', '；', ';'])
-            {
-                if piece.ends_with(['？', '?']) {
-                    continue;
-                }
-                for clause in
-                    piece.split(['，', ',', '：', ':', '；', '、', '“', '”', '。', '！', '!'])
-                {
-                    let clause = clause.trim();
-                    if !clause.contains(['把', '被']) {
-                        continue;
-                    }
-                    let Some(triple) = frozen.review_action(&tagger, clause) else {
-                        continue;
-                    };
-                    // Require whole mined words, or a continuous sequence of them, at all three
-                    // argument/predicate boundaries. A legacy fragment inside a word is not evidence.
-                    let tokens = lex.segment(clause);
-                    let aligned = |w: &str| {
-                        clause.match_indices(w).any(|(i,s)| {
-                        let start = clause[i..].as_ptr();
-                        let end = s.as_ptr().wrapping_add(s.len());
-                        let first = tokens.iter().position(|t| t.as_ptr() == start);
-                        let last = tokens.iter().position(|t| t.as_ptr().wrapping_add(t.len()) == end);
-                        matches!((first,last), (Some(a),Some(b)) if a <= b && tokens[a..=b].iter().map(|s| s.len()).sum::<usize>() == w.len())
-                    })
-                    };
-                    if [&triple.0, &triple.1, &triple.2].iter().all(|w| aligned(w)) {
-                        found.entry(triple).or_default().insert(clause.to_owned());
-                    }
-                }
-            }
-        }
-        found
-    }
-
     pub fn substitutions(&self, memory: &TextbookMemoryOrgan1) -> Vec<Replacement> {
         let original_texts = memory
             .rooms

@@ -2,7 +2,9 @@
 mod homework;
 mod judge;
 mod loop_engine;
+mod role_projection;
 mod split;
+mod svo_miner;
 mod teacher;
 
 use crate::domain_mining::{
@@ -19,10 +21,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         split::gradient_error(),
         Grade4Frozen::review_gradient(),
         room_rotation::check_bridge_gradient(),
+        role_projection::gradient_error(),
     ];
     println!(
-        "[SR gradients] V-split={:.3e} causal={:.3e} Cayley={:.3e}",
-        gradient[0], gradient[1], gradient[2]
+        "[SR gradients] V-split={:.3e} causal={:.3e} Cayley={:.3e} role projection={:.3e}",
+        gradient[0], gradient[1], gradient[2], gradient[3]
     );
     if !gradient.into_iter().all(|x| x.is_finite() && x < 1e-7) {
         return Err("self-review finite-difference gate failed".into());

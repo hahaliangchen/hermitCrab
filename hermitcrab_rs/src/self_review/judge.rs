@@ -1,5 +1,6 @@
 use super::{
     homework::{reverse, voice, CrossTask, HomeworkGenerator, Replacement, Triple},
+    role_projection::Roles,
     split::VConflictSplitRoom,
 };
 use crate::domain_mining::{
@@ -46,6 +47,7 @@ pub struct Judgment {
     pub explanation: String,
     pub bits: Vec<u64>,
     pub rotation: Option<Mat3>,
+    pub score: f64,
 }
 
 impl Judgment {
@@ -66,6 +68,7 @@ impl Judgment {
                 .chain(values.iter().map(|v| v.to_bits()))
                 .collect(),
             rotation: None,
+            score: 0.0,
         }
     }
     pub fn unknown(&self) -> bool {
@@ -106,12 +109,43 @@ impl Judgment {
 pub struct EpistemicJudge<'a, 'b> {
     pub frozen: &'a Grade4Frozen,
     pub physics: &'a ReviewPhysics<'b>,
+    pub domains: &'a HomeworkGenerator<'a>,
+    pub roles: &'a Roles<'a>,
 }
 impl EpistemicJudge<'_, '_> {
     pub fn causal(&self, t: &Triple) -> Judgment {
         let (a, v, b) = t;
-        let (s, bridge) = self.physics.evidence(a, v, b);
-        let (rev, rev_bridge) = self.physics.evidence(b, v, a);
+        let (mut s, bridge) = self.physics.evidence(a, v, b);
+        let (mut rev, rev_bridge) = self.physics.evidence(b, v, a);
+        // Preserve the original grader's decision even for a nonzero score below the
+        // explanation margin. Tier 2 never replaces an existing original answer.
+        let original = self.frozen.original_review_score(a, v, b);
+        if original != 0.0 {
+            s = original;
+            rev = self.frozen.original_review_score(b, v, a);
+        }
+        let mut trace = if bridge.is_some() || self.frozen.original_review_bridge(a, v, b) {
+            "Tier 1 SO(3)桥".to_owned()
+        } else {
+            "Tier 1 原房/复习房字面匹配".to_owned()
+        };
+        if s == 0.0 && rev == 0.0 {
+            match self.roles.infer(
+                self.domains.graph,
+                self.domains.controller,
+                self.physics,
+                a,
+                v,
+                b,
+            ) {
+                Ok(proof) => {
+                    s = proof.score;
+                    rev = -s;
+                    trace = format!("Tier 2 积木角色投影：{}", proof.trace);
+                }
+                Err(rejected) => trace = format!("Tier 1 拒答；Tier 2 未通过：{rejected}"),
+            }
+        }
         let (verdict, note, patient) = if s >= 0.1 && rev <= -0.1 {
             (Verdict::True,format!("施事「{a}」对受事「{b}」执行「{v}」；s={s:+.6}、反向={rev:+.6}；SO(3)={bridge:?}"),None)
         } else if s <= -0.1 && rev >= 0.1 {
@@ -125,7 +159,11 @@ impl EpistemicJudge<'_, '_> {
                 None,
             )
         };
-        let mut answer = Judgment::new(verdict, note, &[s, rev]);
+        let mut answer = Judgment::new(verdict, format!("{trace}；{note}"), &[s, rev]);
+        answer.score = s;
+        answer
+            .bits
+            .extend(answer.explanation.bytes().map(u64::from));
         for item in [
             bridge,
             rev_bridge,
