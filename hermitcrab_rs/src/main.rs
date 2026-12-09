@@ -18,6 +18,7 @@ mod human_onion;
 mod logic_bezier;
 mod math3d;
 mod onion_3x9;
+mod school_grade1;
 mod sensory;
 mod sqlite_rag;
 
@@ -928,6 +929,7 @@ fn main() {
         "test-dialogue" => dialogue_teacher::run_dialogue_teacher_verification(),
         "test-dialogue-v2" => dialogue_memory_v2::run_dialogue_v2_verification(),
         "test-unified" => hermitcrab_v3_unified::run_unified_v3_verification(),
+        "test-grade1" => school_grade1::run_grade1_school(),
         "eval-bezier-layers" => {
             let mut dir = PathBuf::from("outputs/rust_rag_brain_1m");
             let mut train = PathBuf::from("data/logic_open/train_zh.txt");

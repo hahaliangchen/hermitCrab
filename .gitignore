@@ -12,6 +12,7 @@ data/history_washed/
 data/multidomain_washed/
 data/logic_open/
 data/toolcall_open/
+data/china_textbook/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
