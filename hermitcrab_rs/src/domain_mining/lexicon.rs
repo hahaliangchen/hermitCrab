@@ -3,7 +3,19 @@ use std::collections::HashMap;
 
 use crate::school_grade1::{is_cjk, TextbookMemoryOrgan1};
 
+use super::interlock::{self, Peer};
+
 const MAX_MINED: usize = 5;
+
+struct Candidate<'a> {
+    word: &'a str,
+    len: usize,
+    count: usize,
+    cohesion: f64,
+    local: f64,
+    pmi: f64,
+    scale: f64,
+}
 
 #[derive(Default)]
 struct Counts {
@@ -17,6 +29,7 @@ struct Word {
     count: usize,
     cohesion: f64,
     gain: f64,
+    lego: bool,
 }
 
 #[derive(Default)]
@@ -24,6 +37,9 @@ pub(super) struct SelfMinedLexicon {
     words: HashMap<String, Word>,
     max_len: usize,
     min_support: usize,
+    nominations: usize,
+    rescued: Vec<(String, Vec<(String, Peer)>)>,
+    paradigms: Vec<(String, String, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +99,25 @@ fn boundary_evidence(counts: &HashMap<Option<char>, usize>, n: usize) -> f64 {
 
 impl SelfMinedLexicon {
     pub fn mine<'a>(texts: impl IntoIterator<Item = &'a str>) -> Self {
+        let texts = texts.into_iter().collect::<Vec<_>>();
+        Self::mine_channels(&texts)
+    }
+
+    pub fn cohesion_only(&self) -> Self {
+        Self {
+            words: self
+                .words
+                .iter()
+                .filter(|(_, word)| !word.lego)
+                .map(|(name, word)| (name.clone(), *word))
+                .collect(),
+            max_len: MAX_MINED,
+            min_support: self.min_support,
+            ..Self::default()
+        }
+    }
+
+    fn mine_channels(texts: &[&str]) -> Self {
         let mut counts = HashMap::<&str, Counts>::new();
         let mut chars_seen = 0;
         for text in texts {
@@ -105,9 +140,20 @@ impl SelfMinedLexicon {
             }
         }
         let min_support = 2 + chars_seen.max(1).ilog10().saturating_sub(3) as usize;
-        let mut words = HashMap::new();
+        let mut lex = Self {
+            max_len: MAX_MINED,
+            min_support,
+            ..Self::default()
+        };
+        let mut candidates = Vec::new();
+        let join = |a: &str, b: &str, n: usize| {
+            let denom = counts[a].n as f64 * counts[b].n as f64;
+            (
+                n as f64 / denom.sqrt(),
+                (n as f64 * chars_seen as f64 / denom).ln(),
+            )
+        };
         for (&word, c) in &counts {
-            let n = c.n as f64;
             if c.n < min_support || c.left.is_empty() {
                 continue;
             }
@@ -115,45 +161,162 @@ impl SelfMinedLexicon {
             if exterior < 0.30 {
                 continue;
             }
-            let mut cohesion: f64 = 1.0;
-            let mut pmi = f64::INFINITY;
-            let mut splits = 0;
-            for (i, _) in word.char_indices().skip(1) {
-                let l = counts[&word[..i]].n as f64;
-                let r = counts[&word[i..]].n as f64;
-                cohesion = cohesion.min(n / (l * r).sqrt());
-                pmi = pmi.min((n * chars_seen as f64 / (l * r)).ln());
-                splits += 1;
+            let ix = offsets(word);
+            let len = ix.len() - 1;
+            let (cohesion, pmi) =
+                ix[1..len]
+                    .iter()
+                    .fold((1.0_f64, f64::INFINITY), |(cmin, pmin), &i| {
+                        let (c, p) = join(&word[..i], &word[i..], c.n);
+                        (cmin.min(c), pmin.min(p))
+                    });
+            if pmi < 0.9 {
+                continue;
             }
             // A recurring whole phrase must not hide a weak adjacent character join.
-            let ix = offsets(word);
-            let local = ix
-                .windows(3)
-                .map(|at| {
-                    let [a, b, c] = [at[0], at[1], at[2]];
-                    counts[&word[a..c]].n as f64
-                        / ((counts[&word[a..b]].n as f64) * (counts[&word[b..c]].n as f64)).sqrt()
-                })
-                .fold(1.0, f64::min);
-            let gain = (splits as f64).sqrt()
-                * (0.30 * cohesion + 0.70 * local - 0.20)
-                * (1.0 + exterior.min(1.0) * 0.20);
-            if cohesion >= 0.22 && pmi >= 0.9 && gain > 0.0 {
-                words.insert(
-                    word.to_owned(),
+            let (local, local_pmi) =
+                ix.windows(3)
+                    .fold((1.0_f64, f64::INFINITY), |(cmin, pmin), at| {
+                        let [a, b, c] = [at[0], at[1], at[2]];
+                        let (c, p) = join(&word[a..b], &word[b..c], counts[&word[a..c]].n);
+                        (cmin.min(c), pmin.min(p))
+                    });
+            let scale = ((len - 1) as f64).sqrt() * (1.0 + exterior.min(1.0) * 0.20);
+            let glue = 0.30 * cohesion + 0.70 * local - 0.20;
+            let strong = cohesion >= 0.22 && glue > 0.0;
+            if strong {
+                lex.words.insert(
+                    word.into(),
                     Word {
                         count: c.n,
                         cohesion,
-                        gain,
+                        gain: ((len - 1) as f64).sqrt() * glue * (1.0 + exterior.min(1.0) * 0.20),
+                        lego: false,
                     },
                 );
             }
+            if strong || (cohesion < 0.22 && local_pmi > 0.0) {
+                candidates.push(Candidate {
+                    word,
+                    len,
+                    count: c.n,
+                    cohesion,
+                    local,
+                    pmi,
+                    scale,
+                });
+            }
         }
-        Self {
-            words,
-            max_len: MAX_MINED,
-            min_support,
+        candidates.sort_unstable_by_key(|c| c.word);
+        let words = candidates.iter().map(|c| c.word).collect::<Vec<_>>();
+        let ids = words
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| (w, i))
+            .collect::<HashMap<_, _>>();
+        let mut slots = vec![interlock::Counts::default(); words.len()];
+        for text in texts {
+            for (_, run) in runs(text).filter(|&(k, _)| k == Kind::Han) {
+                let ix = offsets(run);
+                let chars = run.chars().collect::<Vec<_>>();
+                for i in 0..chars.len() {
+                    for j in i + 2..=(i + MAX_MINED).min(chars.len()) {
+                        if let Some(&id) = ids.get(&run[ix[i]..ix[j]]) {
+                            interlock::observe(&mut slots[id], &chars, i, j);
+                        }
+                    }
+                }
+            }
         }
+        let fits = interlock::build(&words, &slots);
+        let witnesses = fits
+            .peers
+            .iter()
+            .map(|row| interlock::witnesses(row, &words))
+            .collect::<Vec<_>>();
+        let strength = |id: usize| witnesses[id].map_or(0.0, |(a, b)| b.fit.min(a.fit));
+        // Evaluate shorter pieces first; the same segmenter measures all legal competing splits.
+        let mut order = (0..words.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&i| candidates[i].len);
+        for id in order {
+            let c = &candidates[id];
+            if lex.words.contains_key(c.word) {
+                continue;
+            }
+            let Some((a, b)) = witnesses[id] else {
+                continue;
+            };
+            let s = strength(id);
+            let ix = offsets(c.word);
+            let swallowed =
+                [(ix[1], true), (ix[c.len - 1], false)]
+                    .into_iter()
+                    .any(|(cut, left)| {
+                        let (prefix, suffix) = c.word.split_at(cut);
+                        let (edge, inner) = if left {
+                            (prefix, suffix)
+                        } else {
+                            (suffix, prefix)
+                        };
+                        let Some(&inner_id) = ids.get(inner) else {
+                            return false;
+                        };
+                        let boundary_pmi = join(prefix, suffix, c.count).1;
+                        let high_df = counts[edge].n as f64 > 0.008 * chars_seen as f64;
+                        strength(inner_id) + 0.04 >= s
+                            && (high_df || boundary_pmi + 0.5 < candidates[inner_id].pmi)
+                    });
+            if swallowed {
+                continue;
+            }
+            let gain = c.scale * (0.60 * s + 0.25 * c.local + 0.15 * c.cohesion);
+            let split_gain: f64 = lex
+                .segment(c.word)
+                .iter()
+                .filter_map(|&w| lex.words.get(w))
+                .map(|w| w.gain)
+                .sum();
+            if gain <= split_gain + 0.015 {
+                continue;
+            }
+            lex.words.insert(
+                c.word.into(),
+                Word {
+                    count: c.count,
+                    cohesion: c.cohesion,
+                    gain,
+                    lego: true,
+                },
+            );
+            let mut peers = vec![a, b];
+            peers.extend(
+                fits.peers[id]
+                    .iter()
+                    .copied()
+                    .find(|p| p.id != a.id && p.id != b.id),
+            );
+            lex.rescued.push((
+                c.word.to_owned(),
+                peers
+                    .into_iter()
+                    .map(|p| (words[p.id].to_owned(), p))
+                    .collect(),
+            ));
+        }
+        for (a, row) in fits.peers.iter().enumerate() {
+            if !lex.words.contains_key(words[a]) {
+                continue;
+            }
+            for p in row
+                .iter()
+                .filter(|p| p.id > a && lex.words.contains_key(words[p.id]))
+            {
+                lex.paradigms
+                    .push((words[a].to_owned(), words[p.id].to_owned(), p.fit));
+            }
+        }
+        lex.nominations = fits.nominations;
+        lex
     }
 
     /// Explicit online observation; old entries and all source rooms are untouched.
@@ -168,6 +331,7 @@ impl SelfMinedLexicon {
                 count: 0,
                 cohesion: 0.0,
                 gain: 2.0 * len as f64,
+                lego: false,
             },
         );
         self.max_len = self.max_len.max(len);
@@ -208,6 +372,55 @@ impl SelfMinedLexicon {
             }
         }
         result
+    }
+
+    pub fn audit_paths(&self, used: &TokenView) {
+        let mut admitted = [[0; 3]; 2];
+        let mut emitted = [[0; 3]; 2];
+        for (word, info) in self.words.iter().filter(|(_, info)| info.count > 0) {
+            let bucket = (word.chars().count() - 2).min(2);
+            let channel = usize::from(info.lego);
+            admitted[channel][bucket] += 1;
+            emitted[channel][bucket] += usize::from(used.ids.contains_key(word.as_str()));
+        }
+        println!("[DM lexicon paths] min_support={} sparse comparisons={} A accepted/emitted={:?}/{:?} B accepted/emitted={:?}/{:?} (2/3/4+)",
+            self.min_support, self.nominations, admitted[0], emitted[0], admitted[1], emitted[1]);
+        let mut ranked = self
+            .rescued
+            .iter()
+            .filter(|(word, _)| used.ids.contains_key(word.as_str()))
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|(word, _)| (std::cmp::Reverse(self.words[word].count), word));
+        for (word, peers) in ranked.into_iter().take(25) {
+            let info = &self.words[word];
+            let peers = peers
+                .iter()
+                .map(|(other, p)| {
+                    let slots = p
+                        .slots
+                        .into_iter()
+                        .flatten()
+                        .map(|(side, slot)| format!("{}:{slot}", ["L", "R"][side]))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    format!("{other}({:.3}; {slots})", p.fit)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "[DM lego rescued] {word} count={} cohesion={:.3} peers=[{peers}]",
+                info.count, info.cohesion
+            );
+        }
+    }
+
+    pub fn paradigms(&self, view: &TokenView) -> Vec<(usize, usize, f64)> {
+        self.paradigms
+            .iter()
+            .filter_map(|(a, b, fit)| {
+                Some((*view.ids.get(a)? as usize, *view.ids.get(b)? as usize, *fit))
+            })
+            .collect()
     }
 
     pub fn audit(&self, used: &TokenView) {
@@ -338,6 +551,44 @@ mod tests {
         ]);
         assert_eq!(lex.segment("白鹭晚霞"), ["白鹭", "晚霞"]);
         assert!(!lex.words.contains_key("鹭晚"));
+    }
+
+    #[test]
+    fn interlocking_recovers_a_weak_join_and_feeds_the_macro_graph() {
+        let words = ["甲乙", "丙丁", "戊己"];
+        let mut texts = Vec::new();
+        for word in words {
+            for left in ["描绘", "换用"] {
+                for right in ["容器", "记号"] {
+                    texts.push(format!("{left}{word}{right}"));
+                    texts.push(format!("{left}{word}{right}"));
+                }
+            }
+        }
+        // High independent character frequencies make only the first whole a weak join.
+        texts.extend(std::iter::repeat_n("甲，乙".to_string(), 43));
+        // Independent surface forms also let IDF distinguish a context from a corpus-wide slot.
+        for i in 0..180 {
+            let a = char::from_u32(0x5100 + i * 2).unwrap();
+            let b = char::from_u32(0x5101 + i * 2).unwrap();
+            texts.push(format!("{a}{b}。{a}{b}。"));
+        }
+        let lex = SelfMinedLexicon::mine(texts.iter().map(String::as_str));
+        assert_eq!(lex.cohesion_only().segment(words[0]), ["甲", "乙"]);
+        assert_eq!(lex.segment(words[0]), [words[0]]);
+        assert!(lex.words[words[0]].lego);
+        let mut memory = TextbookMemoryOrgan1::new(9);
+        for text in &texts {
+            memory.store_lesson_line(text);
+        }
+        let view = TokenView::build(&memory, &lex);
+        let syn = super::super::Graph::macro_graph(&memory, &view, &[]);
+        let both = super::super::Graph::macro_graph(&memory, &view, &lex.paradigms(&view));
+        let a = both.id(words[0]).unwrap();
+        let b = both.id(words[1]).unwrap();
+        assert_eq!(syn.affinity(a, b).to_bits(), 0);
+        assert!(both.affinity(a, b) >= 0.27);
+        assert!(both.edge_sources[1] > 0);
     }
 
     #[test]

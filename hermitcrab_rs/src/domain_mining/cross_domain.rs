@@ -76,7 +76,7 @@ pub(super) fn distance(
             let b = second.position(g, q).unwrap();
             let projected = rotation.map_or(a, |r| mat3x3_mul_vec3(r, a));
             // A learned rotation can make unrelated axes coincide. Require independent,
-            // bridge-excluded co-occurrence to give alignment semantic weight.
+            // bridge-excluded corpus affinity to give alignment semantic weight.
             affinity(p, q) * dot3(projected, b).max(0.0)
         })
         .fold(0.0, f64::max);

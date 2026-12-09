@@ -7,6 +7,7 @@ use crate::school_grade4::room_rotation::{Mat3, Vec3};
 use super::lexicon::TokenView;
 
 pub(super) const MAX_ROOM: usize = 18;
+const MAX_MACRO_ROOM: usize = 28;
 const EDGE: f64 = 0.27;
 const MAX_RESIDUAL: f64 = 0.24;
 const IDENTITY: Mat3 = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
@@ -20,6 +21,9 @@ pub(super) struct Graph<'a> {
     pub hubs: Vec<usize>,
     pub eligible: usize,
     pub edges: usize,
+    /// Strong edges: syntagmatic only, paradigmatic only, or both.
+    pub edge_sources: [usize; 3],
+    max_room: usize,
     mass: HashMap<(usize, usize), f64>,
 }
 
@@ -39,11 +43,33 @@ impl<'a> Graph<'a> {
             .iter()
             .map(|p| p.iter().map(|&(doc, _)| doc).collect())
             .collect::<Vec<_>>();
-        Self::from_index(memory, &memory.id_to_word, &memory.word_to_id, &rows, true)
+        Self::from_index(
+            memory,
+            &memory.id_to_word,
+            &memory.word_to_id,
+            &rows,
+            true,
+            None,
+        )
     }
 
     pub fn segmented(memory: &TextbookMemoryOrgan1, view: &'a TokenView) -> Self {
-        Self::from_index(memory, &view.names, &view.ids, &view.postings, false)
+        Self::from_index(memory, &view.names, &view.ids, &view.postings, false, None)
+    }
+
+    pub fn macro_graph(
+        memory: &TextbookMemoryOrgan1,
+        view: &'a TokenView,
+        paradigms: &[(usize, usize, f64)],
+    ) -> Self {
+        Self::from_index(
+            memory,
+            &view.names,
+            &view.ids,
+            &view.postings,
+            false,
+            Some(paradigms),
+        )
     }
 
     fn from_index(
@@ -52,6 +78,7 @@ impl<'a> Graph<'a> {
         word_to_id: &'a HashMap<String, u32>,
         rows: &[Vec<u32>],
         legacy: bool,
+        paradigms: Option<&[(usize, usize, f64)]>,
     ) -> Self {
         let df: Vec<_> = rows.iter().map(|p| p.len() as u32).collect();
         let n = memory.rooms.len() as f64;
@@ -123,6 +150,28 @@ impl<'a> Graph<'a> {
                 mass.insert((a, b), affinity);
             }
         }
+        let mut sources = HashMap::new();
+        if let Some(pairs) = paradigms {
+            let allowed = |id: usize| (df[id] >= 2) && (f64::from(df[id]) <= ceiling * n);
+            for &(a, b, fit) in pairs {
+                // Same DF filter as co-occurrence; never connect nested surfaces.
+                let w = 0.90 * fit;
+                if a == b
+                    || !allowed(a)
+                    || !allowed(b)
+                    || w < EDGE
+                    || names[a].contains(&names[b])
+                    || names[b].contains(&names[a])
+                {
+                    continue;
+                }
+                let pair = key(a, b);
+                let syn = mass.entry(pair).or_default();
+                sources.entry(pair).or_insert(1 + usize::from(*syn >= EDGE));
+                *syn = syn.max(w);
+            }
+        }
+        let mut edge_sources = [0; 3];
         let mut neighbors = vec![Vec::new(); names.len()];
         let mut edges = 0;
         for (&(a, b), &w) in &mass {
@@ -130,6 +179,7 @@ impl<'a> Graph<'a> {
                 neighbors[a].push((b, w));
                 neighbors[b].push((a, w));
                 edges += 1;
+                edge_sources[sources.get(&(a, b)).copied().unwrap_or(0)] += 1;
             }
         }
         for row in &mut neighbors {
@@ -144,6 +194,12 @@ impl<'a> Graph<'a> {
             hubs,
             eligible,
             edges,
+            edge_sources,
+            max_room: if paradigms.is_some() {
+                MAX_MACRO_ROOM
+            } else {
+                MAX_ROOM
+            },
             mass,
         }
     }
@@ -279,7 +335,7 @@ impl DomainRoom {
         }
         let mut next = self.clone();
         next.members.extend(group);
-        if next.members.len() > MAX_ROOM {
+        if next.members.len() > g.max_room {
             return None;
         }
         let ids: Vec<_> = next.members.iter().copied().collect();

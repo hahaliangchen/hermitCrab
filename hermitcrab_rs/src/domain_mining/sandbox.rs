@@ -62,21 +62,25 @@ pub(super) fn run() -> Result<(), String> {
         .filter(|&w| view.ids.contains_key(w))
         .collect::<Vec<_>>();
     println!(
-        "[Sandbox L2 lexicon] core={}/{} missed={missed:?} surviving fragments={fragments:?}",
+        "[Sandbox Macro lexicon] core={}/{} missed={missed:?} surviving fragments={fragments:?}",
         core.len() - missed.len(),
         core.len()
     );
-    let graph = Graph::segmented(&memory, &view);
+    let graph = Graph::macro_graph(&memory, &view, &lexicon.paradigms(&view));
+    println!(
+        "[Sandbox Macro edges] syn/par/both={:?}",
+        graph.edge_sources
+    );
     if !["的手", "为的", "脑样"]
         .iter()
         .all(|word| old.id(word).is_some())
     {
         return Err("sandbox legacy index did not reproduce its original fragments".into());
     }
-    if !fragments.is_empty() || missed.len() * 2 >= core.len() {
-        return Err("sandbox did not clean its held-out fragments or learn most core words".into());
+    if !fragments.is_empty() || !missed.is_empty() {
+        return Err("sandbox did not clean its held-out fragments or learn all core words".into());
     }
-    evaluate(&graph, "L2", Some(&mut lexicon))
+    evaluate(&graph, "L2-Macro", Some(&mut lexicon))
 }
 
 fn evaluate(

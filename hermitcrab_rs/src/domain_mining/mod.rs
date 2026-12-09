@@ -2,6 +2,7 @@
 mod cohesion;
 mod controller;
 mod cross_domain;
+mod interlock;
 mod lexicon;
 mod sandbox;
 
@@ -12,6 +13,7 @@ use controller::{loop_quality, report, Controller, Outcome};
 use lexicon::{SelfMinedLexicon, TokenView};
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let started = std::time::Instant::now();
     let mapping_error = cohesion::check_gradient();
     let rotation_error = room_rotation::check_bridge_gradient();
     println!("[DM gradients] mapping={mapping_error:.3e} rotation={rotation_error:.3e}");
@@ -31,25 +33,53 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         frozen
             .compare_causality(|missing, known| controller.context_fit(&before, missing, known))?;
     }
-    let lex = SelfMinedLexicon::mine(memory.rooms.iter().map(|room| room.text.as_str()));
-    let view = TokenView::build(memory, &lex);
-    lex.audit(&view);
-    view.discarded(memory, &lex);
-    for i in 1..=6 {
-        let room = i * memory.rooms.len() / 7;
-        lexicon::example(
-            &format!("DM textbook #{room}"),
-            &lex,
-            &memory.rooms[room].text,
-        );
+    let texts = || memory.rooms.iter().map(|room| room.text.as_str());
+    let lex = SelfMinedLexicon::mine(texts());
+    let glue = lex.cohesion_only();
+    {
+        let view = TokenView::build(memory, &glue);
+        glue.audit(&view);
+        let graph = Graph::segmented(memory, &view);
+        let controller = inspect(&graph, "L2")?;
+        println!("[DM L2 C14b] read-only comparison");
+        frozen
+            .compare_causality(|missing, known| controller.context_fit(&graph, missing, known))?;
     }
-    let after = Graph::segmented(memory, &view);
-    let controller = inspect(&after, "L2")?;
-    println!("[DM L2 C14b] read-only comparison");
-    frozen.compare_causality(|missing, known| controller.context_fit(&after, missing, known))?;
+    let view = TokenView::build(memory, &lex);
+    lex.audit_paths(&view);
+    view.discarded(memory, &lex);
+    // Choose one corpus witness per contiguous stratum; prefer observable new boundaries.
+    for i in 0..8 {
+        let n = memory.rooms.len();
+        let span = i * n / 8..(i + 1) * n / 8;
+        if let Some(id) = span
+            .clone()
+            .find(|&id| {
+                let text = &memory.rooms[id].text;
+                let after = lex.segment(text);
+                (12..=56).contains(&text.chars().count()) && after != glue.segment(text)
+            })
+            .or_else(|| {
+                span.clone()
+                    .find(|&id| memory.rooms[id].text.chars().count() >= 12)
+            })
+        {
+            let text = &memory.rooms[id].text;
+            println!("[DM resegment check] room #{id} {text}\n  original 2-gram={:?}\n  DM-02={:?}\n  DM-03={:?}",
+                crate::school_grade1::tokenize_school_text(text), glue.segment(text), lex.segment(text));
+        }
+    }
+    // This extra control has the same token view and room capacity as the dual graph.
+    inspect(&Graph::macro_graph(memory, &view, &[]), "L2-syn")?;
+    let paradigms = lex.paradigms(&view);
+    let graph = Graph::macro_graph(memory, &view, &paradigms);
+    let controller = inspect(&graph, "L2-Macro")?;
+    println!("[DM L2-Macro C14b] read-only comparison");
+    frozen.compare_causality(|missing, known| controller.context_fit(&graph, missing, known))?;
     let sandbox_result = sandbox::run();
     frozen.verify_mining(&snapshot)?;
     sandbox_result?;
+    println!("[DM total] {:.3}s", started.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -99,6 +129,10 @@ fn inspect(graph: &Graph<'_>, level: &str) -> Result<Controller, String> {
         pairs.0 as f64 / pairs.1.max(1) as f64,
         members as f64 / controller.rooms.len() as f64
     );
+    let [syn, par, both] = graph.edge_sources;
+    println!("[DM Macro domains] level={level} tokens={} rooms={} mean={:.3} purity={:.6} edges syn/par/both={syn}/{par}/{both} paradigmatic={:.3}% V-splits={splits}",
+        graph.names.len(), controller.rooms.len(), members as f64 / controller.rooms.len() as f64,
+        pairs.0 as f64 / pairs.1.max(1) as f64, 100.0 * (par + both) as f64 / graph.edges.max(1) as f64);
     ranked.sort_by(|a, b| {
         b.1.members
             .len()
@@ -116,7 +150,7 @@ fn inspect(graph: &Graph<'_>, level: &str) -> Result<Controller, String> {
         top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
         let top = top
             .iter()
-            .take(12)
+            .take(16)
             .map(|&(word, _)| word)
             .collect::<Vec<_>>()
             .join("/");
@@ -129,6 +163,7 @@ fn inspect(graph: &Graph<'_>, level: &str) -> Result<Controller, String> {
     let mut stats = [0; 5];
     let mut blocked = 0;
     let mut injected = 0;
+    let mut roundtrip_max = 0.0_f64;
     let mut top_cross = Vec::new();
     let mut top_same = Vec::new();
     for (u, v) in controller.examples(graph) {
@@ -145,6 +180,7 @@ fn inspect(graph: &Graph<'_>, level: &str) -> Result<Controller, String> {
             }
             Outcome::Closed => {
                 stats[outcome.rooms.len() - 1] += 1;
+                roundtrip_max = roundtrip_max.max(outcome.return_error);
                 if let Some(d) = &outcome.distance {
                     if cross_domain::classify(d) == cross_domain::Classification::CrossDomainBridge
                     {
@@ -163,6 +199,10 @@ fn inspect(graph: &Graph<'_>, level: &str) -> Result<Controller, String> {
         }
     }
     println!("[DM {level} paths] local={} closed-2={} closed-3={} rejected-open={} unreachable={} injected open blocked={blocked}/{injected}",stats[0],stats[1],stats[2],stats[3],stats[4]);
+    println!("[DM {level} roundtrip] max={roundtrip_max:.3e}");
+    if !(roundtrip_max < 1e-12 && controller.rotation_error() < 1e-12) {
+        return Err("rotation or round-trip audit failed".into());
+    }
     if blocked != injected {
         return Err("open semantic path escaped the loop gate".into());
     }
