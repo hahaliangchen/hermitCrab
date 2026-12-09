@@ -1,22 +1,26 @@
 //! Continuous grade-four schooling and a read-only, joint grade 1–4 exam.
 mod audit;
+mod causal_exam;
 mod curriculum;
 mod exam;
 mod geometry;
 mod language;
 mod sensory_commonsense;
+mod sensory_textbooks;
 mod textbook_windows;
 
 use std::time::Instant;
 
 use crate::math3d::dot3;
 use crate::school_grade1::{add3, scale3, tokenize_school_text, TextbookMemoryOrgan1};
+use crate::school_grade1::{Grade1StudentBrain, PureSensoryOrgan3};
 use crate::school_grade3::{
     audit_grade123, graduate_grade1_and_2_and_3, G1_RECITE, G2_RECITE, G3_RECITE,
 };
 use audit::{inherited_rooms, FreezeAudit, MemoryPrefix};
 use geometry::{Abacus, AngleSO3, FixedPointDecimalSO3};
 use language::{relu_square, Encoder, QuantityRoles, RoleInput, TextInput, GRAD_LIMIT};
+use sensory_textbooks::DocumentFrequency;
 
 const BOOKS: &[&str] = &[
     "data/china_textbook/yw_g4_1.txt",
@@ -295,6 +299,36 @@ fn solve(
 
 type FrozenRoute = (usize, Encoder);
 
+fn reading_input(
+    story: &str,
+    query: &str,
+    affect: &PureSensoryOrgan3,
+    frequency: Option<&DocumentFrequency>,
+) -> TextInput {
+    let input = TextInput::reading_with_sensory(story, query, affect);
+    match frequency {
+        Some(frequency) => input.with_document_frequency(frequency),
+        None => input,
+    }
+}
+
+fn reading_dev(
+    brain: &Grade1StudentBrain,
+    route: &FrozenRoute,
+    affect: &PureSensoryOrgan3,
+    frequency: Option<&DocumentFrequency>,
+) -> [usize; 2] {
+    let mut correct = [0; 2];
+    for &(story, positive, negative) in curriculum::READING_DEV {
+        for (gold, query) in [negative, positive].into_iter().enumerate() {
+            let input = reading_input(story, query, affect, frequency);
+            correct[gold] +=
+                usize::from(brain.predict_layer(route.0, route.1.features(&input)).0 == gold);
+        }
+    }
+    correct
+}
+
 pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut graduate = graduate_grade1_and_2_and_3()?;
@@ -306,13 +340,23 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
     }
     freeze.record_rooms(&inherited_rooms(&graduate));
 
+    let sentences = sensory_textbooks::sentences()?;
+    let mut frequency = DocumentFrequency::default();
+    for sentence in &sentences {
+        frequency.observe(&sentence.text);
+    }
+    println!(
+        "[G4 sensory corpus] {} distinct sentence windows",
+        sentences.len()
+    );
     let angle_err = AngleSO3::check_gradient();
     let reading_err = language::check_gradient(
         graduate.brain_mut(),
         &TextInput::reading(
             "小丁守着树苗。雨来了，小吴推开门。小丁把树苗抱进门内。",
             "小丁护住树苗",
-        ),
+        )
+        .with_document_frequency(&frequency),
     );
     let math_err = language::check_gradient(
         graduate.brain_mut(),
@@ -361,21 +405,50 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         graduate.brain().organ1.id_to_word.len()
     );
 
-    // Course 14-Pre: Expand decoupled Organ 3 (`PureSensoryOrgan3`) with general elementary attitude/moral polarity
-    // (strictly 0.000 on neutral objects & alien entities) + train 3D Antisymmetric Physical Causality Room!
-    let (att_pairs, neutral_ok, neutral_tot) =
-        sensory_commonsense::teach_elementary_attitude_organ3(&mut graduate.brain_mut().organ3);
-    println!(
-        "[C14-Organ3] Taught {att_pairs} general elementary attitude bipolar pairs | Neutral/Alien Purity={neutral_ok}/{neutral_tot} (strictly 0.000!)"
-    );
+    let inherited_affect = sensory_commonsense::polarity_bits(&graduate.brain().organ3);
+    let mut affect = graduate.brain().organ3.clone();
+    let seeds = sensory_commonsense::teach_elementary_attitude_organ3(&mut affect);
+    let jieba = jieba_rs::Jieba::new();
+    let (learned_pos, learned_neg) =
+        sensory_commonsense::grow_attitudes(&mut affect, &jieba, &sentences);
+    let neutral = sensory_commonsense::audit_neutral(&affect)?;
+    println!("[C14-Organ3] {seeds} seed pairs; textbook +{learned_pos}/-{learned_neg}; neutral/alien={neutral}/{neutral} exact IEEE +0.0");
+    let affect_bits = sensory_commonsense::polarity_bits(&affect);
+    let extracted = sensory_textbooks::actions(&jieba, &sentences, |premise, hypothesis| {
+        graduate.course6_equivalent(premise, hypothesis)
+    });
+    if extracted.is_empty() {
+        return Err("no textbook action directions passed the extraction gate".into());
+    }
     let mut causal_room = sensory_commonsense::CausalActionRoom::new();
-    causal_room.train_elementary_physics();
+    causal_room.train(&extracted);
     freeze.record_rooms(&[("Causal3D", causal_room.bits())]);
 
     let mut angle = AngleSO3::new();
     angle.learn();
     freeze.record_rooms(&[("Angle", angle.bits())]);
-    let reading_lessons = curriculum::reading(&graduate.brain().organ3);
+    let unweighted = curriculum::reading(&affect);
+    if curriculum_only {
+        let mut baseline = graduate.brain().clone();
+        let baseline = {
+            let mut baseline_audit = FreezeAudit::default();
+            let route = language::teach(
+                &mut baseline,
+                "L8:开发对照（无频率抑制）",
+                &unweighted,
+                &mut baseline_audit,
+            )?;
+            reading_dev(&baseline, &route, &affect, None)
+        };
+        println!(
+            "[Curriculum only] Independent reading dev unweighted TP={}/6 TN={}/6",
+            baseline[1], baseline[0]
+        );
+    }
+    let reading_lessons: Vec<_> = unweighted
+        .into_iter()
+        .map(|(input, label)| (input.with_document_frequency(&frequency), label))
+        .collect();
     let reading = language::teach(
         graduate.brain_mut(),
         "L8:跨句阅读",
@@ -401,7 +474,12 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
                     == *label
             })
             .count();
-        if mastered + 1 < reading_lessons.len() {
+        let dev = reading_dev(graduate.brain(), &reading, &affect, Some(&frequency));
+        println!(
+            "[Curriculum only] Independent reading dev weighted TP={}/6 TN={}/6",
+            dev[1], dev[0]
+        );
+        if mastered != reading_lessons.len() {
             return Err(format!(
                 "reading curriculum mastery {mastered}/{} below development gate",
                 reading_lessons.len()
@@ -434,23 +512,34 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         let (_, local) = recitation(&brain.organ1, i + 1, questions, low..boundaries[i], true);
         all_recall &= local[1] as f64 / questions.len() as f64 >= 0.90;
     }
-    let mut correct = 0;
+    let mut correct_by_label = [0; 2];
     let mut collisions = 0;
     for (story, positive, negative) in exam::READING {
-        let features = [positive, negative]
-            .map(|query| reading.1.features(&TextInput::reading_with_sensory(story, query, &brain.organ3)));
+        let features = [positive, negative].map(|query| {
+            reading
+                .1
+                .features(&reading_input(story, query, &affect, Some(&frequency)))
+        });
         collisions += usize::from(features[0].map(f64::to_bits) == features[1].map(f64::to_bits));
         for ((query, gold), x) in [(*positive, 1), (*negative, 0)].into_iter().zip(features) {
             let got = brain.predict_layer(reading.0, x).0;
             if got != gold {
                 println!("  [C14 MISS] {story} => {query}: {got}, expected {gold}");
             }
-            correct += usize::from(got == gold);
+            correct_by_label[gold] += usize::from(got == gold);
         }
     }
     let reading_total = 2 * exam::READING.len();
+    let correct = correct_by_label.iter().sum::<usize>();
+    println!(
+        "[C14 labels] TP={}/{} TN={}/{}",
+        correct_by_label[1],
+        exam::READING.len(),
+        correct_by_label[0],
+        exam::READING.len()
+    );
     println!("[C14] raw Chinese discourse (Organ 3 + QK→L8)={correct}/{reading_total}; bit-identical opposite-label pairs={collisions}/{}", exam::READING.len());
-    let (causal_ok, causal_tot) = sensory_commonsense::eval_physical_causality_exam(&causal_room);
+    let (causal_ok, causal_tot) = causal_exam::evaluate(&causal_room)?;
     println!("[C14b] Zero-Shot 3D Physical Causality (太阳晒干露珠 vs 露珠晒干太阳)={causal_ok}/{causal_tot}");
     let geometry_ok = math_exam(&angle, &decimal);
     let mut score = 0;
@@ -490,6 +579,8 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
         || route_a.1.bits() != route_a_bits
         || route_b.1.bits() != route_b_bits
         || roles.bits() != role_bits
+        || sensory_commonsense::polarity_bits(&affect) != affect_bits
+        || sensory_commonsense::polarity_bits(&brain.organ3) != inherited_affect
     {
         return Err("frozen grade-four encoder drift".into());
     }
@@ -502,8 +593,11 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
     if old_scores != current_scores {
         return Err("inherited non-retrieval exam scores changed".into());
     }
-    let graduated =
-        all_recall && correct == reading_total && geometry_ok && score == exam::PROBLEMS.len();
+    let graduated = all_recall
+        && correct == reading_total
+        && causal_ok == causal_tot
+        && geometry_ok
+        && score == exam::PROBLEMS.len();
     println!(
         "[Grade 4] {} in {:.2}s; frozen-parameter audit passed",
         if graduated {

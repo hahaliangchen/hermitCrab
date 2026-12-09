@@ -7,6 +7,8 @@ use crate::school_grade1::{
     PureSensoryOrgan3,
 };
 
+use super::sensory_textbooks::DocumentFrequency;
+
 pub(super) const GRAD_LIMIT: f64 = 1e-7;
 const MIN_DOCUMENTS: usize = 3;
 
@@ -22,6 +24,7 @@ pub(super) struct TextInput {
     sensory: [f64; 3],
     query_sensory: f64,
     reading: bool,
+    rarity: BTreeMap<String, f64>,
 }
 
 fn tokens(text: &str) -> BTreeSet<String> {
@@ -54,6 +57,7 @@ impl TextInput {
             sensory: [0.0; 3],
             query_sensory: 0.0,
             reading: false,
+            rarity: BTreeMap::new(),
         }
     }
 
@@ -64,23 +68,37 @@ impl TextInput {
         let rest = sentences.get(2..).unwrap_or_default().join("。");
         let mut input = Self::new([first.into(), second.into(), rest], hypothesis);
         input.reading = true;
-        input.shared = std::array::from_fn(|i| {
-            let hits = input
+        input.update_reading_overlap();
+        input
+    }
+
+    fn update_reading_overlap(&mut self) {
+        self.shared = std::array::from_fn(|i| {
+            let hits = self
                 .query
-                .intersection(&input.views[i])
+                .intersection(&self.views[i])
                 .map(|token| {
                     // Shared background among the local sentences carries less binding evidence.
-                    let frequency = input
+                    let frequency = self
                         .views
                         .iter()
                         .filter(|v| v.contains(token.as_str()))
                         .count();
-                    token.chars().count() as f64 / frequency as f64
+                    let rarity = self.rarity.get(token).copied().unwrap_or(1.0);
+                    rarity * token.chars().count() as f64 / frequency as f64
                 })
                 .sum::<f64>();
-            hits / input.query.len().max(1) as f64
+            hits / self.query.len().max(1) as f64
         });
-        input
+    }
+
+    pub(super) fn with_document_frequency(mut self, frequency: &DocumentFrequency) -> Self {
+        self.rarity = self
+            .terms()
+            .map(|term| (term.to_owned(), frequency.weight(term)))
+            .collect();
+        self.update_reading_overlap();
+        self
     }
 
     pub(super) fn reading_with_sensory(
@@ -160,7 +178,7 @@ fn seed(term: &str) -> [f64; 3] {
 }
 
 struct Pool<'a> {
-    terms: Vec<&'a str>,
+    terms: Vec<(&'a str, f64)>,
     vector: [f64; 3],
     denominator: f64,
 }
@@ -171,9 +189,9 @@ impl<'a> Pool<'a> {
             sub3(upstream, scale3(self.vector, dot3(upstream, self.vector))),
             1.0 / self.denominator,
         );
-        for &term in &self.terms {
+        for &(term, rarity) in &self.terms {
             let gradient = out.entry(term).or_default();
-            *gradient = add3(*gradient, delta);
+            *gradient = add3(*gradient, scale3(delta, rarity));
         }
     }
 }
@@ -198,13 +216,21 @@ impl Encoder {
         }
     }
 
-    fn pool<'a>(&self, words: &'a BTreeSet<String>) -> Pool<'a> {
+    fn pool<'a>(
+        &self,
+        words: &'a BTreeSet<String>,
+        rarity: Option<&BTreeMap<String, f64>>,
+    ) -> Pool<'a> {
         let mut terms = Vec::new();
         let mut sum = [0.0; 3];
         for word in words {
             if let Some(t) = self.bank.get(word).filter(|t| t.documents >= MIN_DOCUMENTS) {
-                sum = add3(sum, t.weight);
-                terms.push(word.as_str());
+                let w = rarity
+                    .and_then(|weights| weights.get(word))
+                    .copied()
+                    .unwrap_or(1.0);
+                sum = add3(sum, scale3(t.weight, w));
+                terms.push((word.as_str(), w));
             }
         }
         let denominator = (0.1 + dot3(sum, sum)).sqrt();
@@ -216,8 +242,9 @@ impl Encoder {
     }
 
     fn forward<'a>(&self, input: &'a TextInput) -> Encoded<'a> {
-        let query = self.pool(&input.query);
-        let keys = input.views.each_ref().map(|v| self.pool(v));
+        let rarity = input.reading.then_some(&input.rarity);
+        let query = self.pool(&input.query, rarity);
+        let keys = input.views.each_ref().map(|v| self.pool(v, rarity));
         if input.reading {
             // Sparse QK acts before the dense semantic pools. Squared positive mass puts the
             // hypothesis-linked side in slot L and its contrast in slot M regardless of order.
@@ -243,10 +270,7 @@ impl Encoder {
                     + 0.85 * (pol_outcome * input.query_sensory)
                     + 0.45 * (pol_matched * input.query_sensory),
             ];
-            let x = [matched, contrast, residual]
-                .concat()
-                .try_into()
-                .unwrap();
+            let x = [matched, contrast, residual].concat().try_into().unwrap();
             return Encoded {
                 x,
                 keys,
@@ -389,7 +413,7 @@ impl QuantityRoles {
     }
 
     fn difference<'a>(&self, input: &'a RoleInput) -> ([Pool<'a>; 2], [f64; 3]) {
-        let pools = input.0.each_ref().map(|v| self.encoder.pool(v));
+        let pools = input.0.each_ref().map(|v| self.encoder.pool(v, None));
         let d = sub3(pools[0].vector, pools[1].vector);
         (pools, d)
     }

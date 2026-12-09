@@ -86,6 +86,40 @@ pub(super) fn reading(organ3: &PureSensoryOrgan3) -> Vec<(TextInput, usize)> {
         .collect()
 }
 
+/// Unseen development passages: no gradient update, and never part of the final exam.
+pub(super) const READING_DEV: &[(&str, &str, &str)] = &[
+    (
+        "松庭说愿意帮同桌，便收拾了散在地上的图纸。澄远说不想帮忙。后来有人把图纸送到了教室。",
+        "松庭说愿意帮同桌收拾图纸",
+        "澄远说愿意帮同桌收拾图纸",
+    ),
+    (
+        "云乔说坏掉的篮子留着没用。景禾修好篮子，说还可以接着用。第二天她拿篮子去装菜。",
+        "景禾说愿意修坏掉的篮子",
+        "云乔说愿意修坏掉的篮子",
+    ),
+    (
+        "榕安珍惜邻居的书，认真补了破页。霁兰说弄坏了也不用管。书放在窗边晒干了。",
+        "榕安珍惜邻居的书",
+        "霁兰珍惜邻居的书",
+    ),
+    (
+        "岑夏嫌旧衣服碍事，准备扔掉。任冬说应该把衣服洗好送给别人。后来有人把晾衣绳牵起来。",
+        "任冬说愿意留下洗好的旧衣服",
+        "岑夏说愿意留下洗好的旧衣服",
+    ),
+    (
+        "穆青捡到同学的尺子，说要归还。黎川把同学的尺子藏到柜子里。放学前有人收起了柜旁的纸。",
+        "穆青愿意把同学的尺子归还",
+        "黎川愿意把同学的尺子归还",
+    ),
+    (
+        "溪宁嫌照顾幼苗麻烦，转身去玩。暮海说愿意照料幼苗，还去接水。细细的水流进了泥土。",
+        "暮海说愿意照料幼苗",
+        "溪宁说愿意照料幼苗",
+    ),
+];
+
 // First floor: 0 sum, 1 product, 2 quotient. Second floor: 0 sum, 1 product, 2 difference.
 // No quotient was paired with a follow-up in this curriculum.
 const PROBLEMS: &[(&str, usize, Option<usize>)] = &[
