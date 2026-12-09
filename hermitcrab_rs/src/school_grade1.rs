@@ -540,17 +540,23 @@ impl NumberLineSO3 {
 }
 
 // ============================================================================
-// 5. Onion `3x9` Relation Space + Top `64x64` Forgetting-Meltdown Detector
+// 5. Dynamic Onion Floor (`3x9` -> Horizontal `+3D` Sibling `6x9` + Vertical `3x12` Floor!)
+//    + Top `64x64` Forgetting-Meltdown Detector
 // ============================================================================
 
+const MAX_HORIZONTAL_CELLS: usize = 3; // 3x9 (1x3D) -> 6x9 (2x3D) -> 9x9 (3x3D) max per floor!
+
+/// Single 3D atomic reasoning room:
+///   - Base floor (`has_prev_3d = false`): strictly `3x9` (`x_l, x_m, x_r` -> 3D `h` -> 3D `y`)
+///   - Stacked floor (`has_prev_3d = true`): strictly `3x12` (`[x_l, x_m, x_r, y_prev3]` with physical transistor gate!)
 #[derive(Clone)]
-pub struct RelationSpace3x9 {
-    pub layer: u8,
+pub struct Atom3DCell {
     pub frozen: bool,
-    pub name: String,
+    pub has_prev_3d: bool,
     pub w_l: [[f64; 3]; 3],
     pub w_m: [[f64; 3]; 3],
     pub w_r: [[f64; 3]; 3],
+    pub w_prev: [[f64; 3]; 3], // Active ONLY when `has_prev_3d == true` (`3x12` vertical floor!)
     pub w_t: [[f64; 3]; 3],
     pub w_o: [[f64; 3]; 3],
     pub bias: [f64; 3],
@@ -559,10 +565,11 @@ pub struct RelationSpace3x9 {
 }
 
 #[derive(Clone)]
-struct Rel3x9Grad {
+struct Atom3DGrad {
     w_l: [[f64; 3]; 3],
     w_m: [[f64; 3]; 3],
     w_r: [[f64; 3]; 3],
+    w_prev: [[f64; 3]; 3],
     w_t: [[f64; 3]; 3],
     w_o: [[f64; 3]; 3],
     bias: [f64; 3],
@@ -570,13 +577,15 @@ struct Rel3x9Grad {
     b_head: [f64; N_CLS],
 }
 
-struct Rel3x9Cache {
+struct Atom3DCache {
     x_l: [f64; 3],
     x_m: [f64; 3],
     x_r: [f64; 3],
+    x_p: [f64; 3],
     g_l: f64, dg_l: [f64; 3],
     g_m: f64, dg_m: [f64; 3],
     g_r: f64, dg_r: [f64; 3],
+    g_p: f64,
     wl_xl: [f64; 3],
     wm_xm: [f64; 3],
     wr_xr: [f64; 3],
@@ -585,23 +594,25 @@ struct Rel3x9Cache {
     y: [f64; 3],
 }
 
-impl Rel3x9Grad {
+impl Atom3DGrad {
     fn zero() -> Self {
         Self {
-            w_l: [[0.0; 3]; 3], w_m: [[0.0; 3]; 3], w_r: [[0.0; 3]; 3],
+            w_l: [[0.0; 3]; 3], w_m: [[0.0; 3]; 3], w_r: [[0.0; 3]; 3], w_prev: [[0.0; 3]; 3],
             w_t: [[0.0; 3]; 3], w_o: [[0.0; 3]; 3], bias: [0.0; 3],
             w_head: [[0.0; 3]; N_CLS], b_head: [0.0; N_CLS],
         }
     }
 }
 
-impl RelationSpace3x9 {
-    pub fn new(layer: u8, name: String, rng: &mut FastRng) -> Self {
+impl Atom3DCell {
+    pub fn new(has_prev_3d: bool, rng: &mut FastRng) -> Self {
         Self {
-            layer, frozen: false, name,
+            frozen: false,
+            has_prev_3d,
             w_l: rand_mat3(rng, 0.5, 0.35),
             w_m: rand_mat3(rng, 0.5, 0.35),
             w_r: rand_mat3(rng, 0.5, 0.35),
+            w_prev: if has_prev_3d { rand_mat3(rng, 0.4, 0.30) } else { [[0.0; 3]; 3] },
             w_t: rand_mat3(rng, 0.8, 0.25),
             w_o: rand_mat3(rng, 0.8, 0.25),
             bias: [0.0; 3],
@@ -614,29 +625,37 @@ impl RelationSpace3x9 {
         }
     }
 
-    fn forward(&self, x9: [f64; 9]) -> (Rel3x9Cache, [f64; 3], [f64; N_CLS]) {
+    fn forward(&self, x9: [f64; 9], y_prev3: Option<[f64; 3]>) -> (Atom3DCache, [f64; 3], [f64; N_CLS]) {
         let x_l = [x9[0], x9[1], x9[2]];
         let x_m = [x9[3], x9[4], x9[5]];
         let x_r = [x9[6], x9[7], x9[8]];
+        let x_p = if self.has_prev_3d { y_prev3.unwrap_or([0.0; 3]) } else { [0.0; 3] };
         let (g_l, dg_l) = gate_and_deriv(x_l);
         let (g_m, dg_m) = gate_and_deriv(x_m);
         let (g_r, dg_r) = gate_and_deriv(x_r);
+        let (g_p, _) = if self.has_prev_3d { gate_and_deriv(x_p) } else { (0.0, [0.0; 3]) };
         let wl_xl = mat3x3_mul_vec3(&self.w_l, x_l);
         let wm_xm = mat3x3_mul_vec3(&self.w_m, x_m);
         let wr_xr = mat3x3_mul_vec3(&self.w_r, x_r);
+        let wp_xp = if self.has_prev_3d { mat3x3_mul_vec3(&self.w_prev, x_p) } else { [0.0; 3] };
         let mut z = self.bias;
-        for r in 0..3 { z[r] += g_l * wl_xl[r] + g_m * wm_xm[r] + g_r * wr_xr[r]; }
+        for r in 0..3 {
+            z[r] += g_l * wl_xl[r] + g_m * wm_xm[r] + g_r * wr_xr[r] + g_p * wp_xp[r];
+        }
         let h = [z[0].tanh(), z[1].tanh(), z[2].tanh()];
         let u = mat3x3_mul_vec3(&self.w_t, h);
         let wo_u = mat3x3_mul_vec3(&self.w_o, u);
         let y = [wo_u[0].tanh(), wo_u[1].tanh(), wo_u[2].tanh()];
         let mut logits = self.b_head;
         for c in 0..N_CLS { logits[c] += dot3(self.w_head[c], y); }
-        let cache = Rel3x9Cache { x_l, x_m, x_r, g_l, dg_l, g_m, dg_m, g_r, dg_r, wl_xl, wm_xm, wr_xr, h, u, y };
+        let cache = Atom3DCache {
+            x_l, x_m, x_r, x_p, g_l, dg_l, g_m, dg_m, g_r, dg_r, g_p,
+            wl_xl, wm_xm, wr_xr, h, u, y,
+        };
         (cache, y, logits)
     }
 
-    fn backward(&self, c: &Rel3x9Cache, g_y_ext: [f64; 3], g_logits: [f64; N_CLS], g: &mut Rel3x9Grad) -> [f64; 9] {
+    fn backward(&self, c: &Atom3DCache, g_y_ext: [f64; 3], g_logits: [f64; N_CLS], g: &mut Atom3DGrad) -> [f64; 9] {
         let mut g_y = g_y_ext;
         for cl in 0..N_CLS {
             g.b_head[cl] += g_logits[cl];
@@ -669,6 +688,9 @@ impl RelationSpace3x9 {
                 g.w_l[r][col] += c.g_l * g_z[r] * c.x_l[col];
                 g.w_m[r][col] += c.g_m * g_z[r] * c.x_m[col];
                 g.w_r[r][col] += c.g_r * g_z[r] * c.x_r[col];
+                if self.has_prev_3d {
+                    g.w_prev[r][col] += c.g_p * g_z[r] * c.x_p[col];
+                }
             }
         }
         let gx_l = add3(scale3(mat3t_mul_vec3(&self.w_l, g_z), c.g_l), scale3(c.dg_l, dot3(g_z, c.wl_xl)));
@@ -677,7 +699,7 @@ impl RelationSpace3x9 {
         [gx_l[0], gx_l[1], gx_l[2], gx_m[0], gx_m[1], gx_m[2], gx_r[0], gx_r[1], gx_r[2]]
     }
 
-    fn apply_grad(&mut self, g: &Rel3x9Grad, lr: f64, wd: f64) {
+    fn apply_grad(&mut self, g: &Atom3DGrad, lr: f64, wd: f64) {
         if self.frozen { return; }
         let upd = |p: &mut f64, dv: f64, decay: bool| {
             if decay { *p *= 1.0 - lr * wd; }
@@ -689,6 +711,9 @@ impl RelationSpace3x9 {
                 upd(&mut self.w_l[r][col], g.w_l[r][col], true);
                 upd(&mut self.w_m[r][col], g.w_m[r][col], true);
                 upd(&mut self.w_r[r][col], g.w_r[r][col], true);
+                if self.has_prev_3d {
+                    upd(&mut self.w_prev[r][col], g.w_prev[r][col], true);
+                }
                 upd(&mut self.w_t[r][col], g.w_t[r][col], true);
                 upd(&mut self.w_o[r][col], g.w_o[r][col], true);
             }
@@ -705,7 +730,12 @@ impl RelationSpace3x9 {
         for r in 0..3 {
             s += self.bias[r] * k; k += 0.13;
             for c in 0..3 {
-                s += (self.w_l[r][c] + self.w_m[r][c] * 1.7 + self.w_r[r][c] * 2.3 + self.w_t[r][c] * 3.1 + self.w_o[r][c] * 4.7) * k;
+                s += (self.w_l[r][c]
+                    + self.w_m[r][c] * 1.7
+                    + self.w_r[r][c] * 2.3
+                    + self.w_prev[r][c] * 2.9
+                    + self.w_t[r][c] * 3.1
+                    + self.w_o[r][c] * 4.7) * k;
                 k += 0.07;
             }
         }
@@ -714,6 +744,114 @@ impl RelationSpace3x9 {
             for r in 0..3 { s += self.w_head[cl][r] * (k + r as f64); }
         }
         s
+    }
+
+    pub fn w_prev_norm(&self) -> f64 {
+        let mut s = 0.0;
+        for r in 0..3 {
+            for c in 0..3 { s += self.w_prev[r][c] * self.w_prev[r][c]; }
+        }
+        s.sqrt()
+    }
+}
+
+/// Dynamic Onion Floor:
+///   - Starts lean as 1 single `3x9` (L1) or `3x12` (L2+, standing on frozen previous floor's 3D output!).
+///   - If single 3D atom saturates during Socratic mastery (< 100%), FREEZES existing cell(s) and
+///     horizontally grows a gated sibling `+3D` cell (`3x9 -> 6x9 -> 9x9` or `3x12 -> 6x12`)!
+#[derive(Clone)]
+pub struct OnionLayer {
+    pub layer: u8,
+    pub frozen: bool,
+    pub has_prev_3d: bool,
+    pub name: String,
+    pub cells: Vec<Atom3DCell>,
+}
+
+struct OnionLayerCache {
+    cell_caches: Vec<Atom3DCache>,
+}
+
+impl OnionLayer {
+    pub fn new(layer: u8, name: String, has_prev_3d: bool, rng: &mut FastRng) -> Self {
+        Self {
+            layer,
+            frozen: false,
+            has_prev_3d,
+            name,
+            cells: vec![Atom3DCell::new(has_prev_3d, rng)],
+        }
+    }
+
+    pub fn shape_tag(&self) -> String {
+        let rows = self.cells.len() * 3;
+        let cols = if self.has_prev_3d { 12 } else { 9 };
+        if self.has_prev_3d {
+            format!("{}x{} ({}x3D on L{})", rows, cols, self.cells.len(), self.layer - 1)
+        } else {
+            format!("{}x{} ({}x3D)", rows, cols, self.cells.len())
+        }
+    }
+
+    pub fn freeze_all(&mut self) {
+        self.frozen = true;
+        for c in &mut self.cells { c.frozen = true; }
+    }
+
+    /// Horizontal `+3D` Mitosis within the SAME floor:
+    ///   Physically freezes all existing 3D rooms (0.0000000000 drift!) and appends a sibling `+3D` room!
+    pub fn grow_horizontal_3d_sibling(&mut self, rng: &mut FastRng) -> usize {
+        for c in &mut self.cells { c.frozen = true; }
+        self.cells.push(Atom3DCell::new(self.has_prev_3d, rng));
+        self.cells.len()
+    }
+
+    fn forward(&self, x9: [f64; 9], y_prev3: Option<[f64; 3]>) -> (OnionLayerCache, [f64; 3], [f64; N_CLS]) {
+        let mut cell_caches = Vec::with_capacity(self.cells.len());
+        let mut y_sum = [0.0; 3];
+        let mut logits = [0.0; N_CLS];
+        for cell in &self.cells {
+            let (cc, yc, lc) = cell.forward(x9, y_prev3);
+            y_sum = add3(y_sum, yc);
+            for cl in 0..N_CLS { logits[cl] += lc[cl]; }
+            cell_caches.push(cc);
+        }
+        let inv_k = 1.0 / (self.cells.len().max(1) as f64);
+        let y3_out = scale3(y_sum, inv_k);
+        (OnionLayerCache { cell_caches }, y3_out, logits)
+    }
+
+    fn backward_and_step(
+        &mut self,
+        cache: &OnionLayerCache,
+        g_y_ext: [f64; 3],
+        g_logits: [f64; N_CLS],
+        lr: f64,
+        wd: f64,
+    ) -> [f64; 9] {
+        let inv_k = 1.0 / (self.cells.len().max(1) as f64);
+        let g_y_cell = scale3(g_y_ext, inv_k);
+        let mut gx9_total = [0.0; 9];
+        for (cell, cc) in self.cells.iter_mut().zip(cache.cell_caches.iter()) {
+            let mut g = Atom3DGrad::zero();
+            let gx9 = cell.backward(cc, g_y_cell, g_logits, &mut g);
+            for i in 0..9 { gx9_total[i] += gx9[i]; }
+            cell.apply_grad(&g, lr, wd);
+        }
+        gx9_total
+    }
+
+    pub fn checksum(&self) -> f64 {
+        let mut s = 0.0;
+        for (i, c) in self.cells.iter().enumerate() {
+            s += c.checksum() * (1.0 + 0.37 * i as f64);
+        }
+        s
+    }
+
+    pub fn avg_w_prev_norm(&self) -> f64 {
+        if !self.has_prev_3d || self.cells.is_empty() { return 0.0; }
+        self.cells.iter().map(|c| c.w_prev_norm()).sum::<f64>() / self.cells.len() as f64
     }
 }
 
@@ -909,20 +1047,22 @@ impl OpenVocabContextBridge {
 pub struct Grade1StudentBrain {
     pub organ1: TextbookMemoryOrgan1,
     pub organ3: PureSensoryOrgan3,
-    pub layers: Vec<RelationSpace3x9>, // Dynamic Onion `3x9` layers (grows ONLY on real forgetting meltdown!)
+    pub layers: Vec<OnionLayer>,        // Dynamic Onion Floors: horizontal `+3D` (3x9->6x9) + vertical `3x12`!
     pub top64: TopBuffer64,
     pub number_line: NumberLineSO3,    // Learned SO(3) Grade-1 arithmetic room (0..=10 -> generalizes 11..=20!)
     pub clock_room: NumberLineSO3,     // Learned SO(3) 12-hour clock room (mod 12!)
     pub math_lang_bridge: OpenVocabContextBridge, // Learned word-problem context bridge (ZERO hardcoded keywords!)
     pub mastered_probes: Vec<ProbeSample>,
-    pub split_count: usize,
+    pub split_count: usize,            // Vertical `3x12` floor mitosis count (forgetting meltdown!)
+    pub horiz_growth_count: usize,     // Horizontal `+3D` sibling cell growth count (capacity saturation!)
+    pub max_cell_freeze_drift: f64,    // Verified max drift of frozen earlier cells after horizontal `+3D` growth!
     pub rng: FastRng,
 }
 
 impl Grade1StudentBrain {
     pub fn new(seed: u64) -> Self {
         let mut rng = FastRng::new(seed);
-        let l1 = RelationSpace3x9::new(1, "L1:空间方位与反义感".to_string(), &mut rng);
+        let l1 = OnionLayer::new(1, "L1:空间方位与反义感".to_string(), false, &mut rng);
         let top64 = TopBuffer64::new(&mut rng);
         Self {
             organ1: TextbookMemoryOrgan1::new(seed + 1),
@@ -935,13 +1075,29 @@ impl Grade1StudentBrain {
             math_lang_bridge: OpenVocabContextBridge::new(),
             mastered_probes: Vec::new(),
             split_count: 0,
+            horiz_growth_count: 0,
+            max_cell_freeze_drift: 0.0,
             rng,
         }
     }
 
-    /// Forward on a specific Onion layer index (`0..layers.len()`).
+    /// Compute the frozen lower floor's 3D output `y_prev3` feeding into `target_idx` (`3x12` vertical stack!).
+    pub fn prev_floor_3d(&self, target_idx: usize, x9: [f64; 9]) -> Option<[f64; 3]> {
+        if target_idx == 0 {
+            return None;
+        }
+        let mut y_prev: Option<[f64; 3]> = None;
+        for idx in 0..target_idx {
+            let (_, y3, _) = self.layers[idx].forward(x9, y_prev);
+            y_prev = Some(y3);
+        }
+        y_prev
+    }
+
+    /// Forward cleanly up to a specific Onion floor (`L1: 3x9/6x9`, `L2+: 3x12` standing on frozen lower floor!).
     pub fn predict_layer(&self, layer_idx: usize, x9: [f64; 9]) -> (usize, [f64; 3]) {
-        let (_, _, logits) = self.layers[layer_idx].forward(x9);
+        let y_prev = self.prev_floor_3d(layer_idx, x9);
+        let (_, _, logits) = self.layers[layer_idx].forward(x9, y_prev);
         let probs = softmax3(logits);
         (argmax3(probs), probs)
     }
@@ -951,56 +1107,124 @@ impl Grade1StudentBrain {
         if subset.is_empty() { return 1.0; }
         let mut ok = 0usize;
         for p in &subset {
-            let (_, y3, logits_3x9) = self.layers[layer_idx].forward(p.x9);
+            let y_prev = self.prev_floor_3d(layer_idx, p.x9);
+            let (_, y3, logits_layer) = self.layers[layer_idx].forward(p.x9, y_prev);
             let (_, _, logits_top) = self.top64.forward(y3);
             let combined = [
-                logits_3x9[0] + 0.5 * logits_top[0],
-                logits_3x9[1] + 0.5 * logits_top[1],
-                logits_3x9[2] + 0.5 * logits_top[2],
+                logits_layer[0] + 0.5 * logits_top[0],
+                logits_layer[1] + 0.5 * logits_top[1],
+                logits_layer[2] + 0.5 * logits_top[2],
             ];
             if argmax3(combined) == p.label { ok += 1; }
         }
         ok as f64 / subset.len() as f64
     }
 
-    /// Train active top layer on new curriculum examples WITH Top `64x64` Forgetting-Rate Meltdown Guard!
-    /// If training the new course causes `> 5%` forgetting on already-mastered probes:
-    ///   1. TRANSACTION ROLLBACK to pre-course state;
-    ///   2. PHYSICALLY FREEZE old `3x9` layer (`frozen = true`, 0.0000000000 drift guaranteed!);
-    ///   3. MITOSIS: grow a fresh `3x9` layer on top + reset Top `64x64` absorption buffer;
-    ///   4. Teach the new course cleanly in the new layer!
+    /// Socratic mastery on `layer_idx` WITH automatic horizontal `+3D` sibling growth (`3x9 -> 6x9 -> 9x9`)!
+    /// If the current single 3D cell cannot reach 100% mastery on the course, physically FREEZE existing cell(s)
+    /// (verifying 0.0000000000 drift!) and grow a gated `+3D` sibling room until 100% mastered (or MAX_HORIZONTAL_CELLS)!
+    fn master_layer_with_horizontal_growth(
+        &mut self,
+        layer_idx: usize,
+        samples: &[([f64; 9], usize)],
+        y_prevs: &[Option<[f64; 3]>],
+        min_rounds: usize,
+        lr: f64,
+    ) -> (usize, usize) {
+        let mut grown = 0usize;
+        let eval_errs = |layer: &OnionLayer| -> usize {
+            let mut errs = 0usize;
+            for (&(x9, lbl), &yp) in samples.iter().zip(y_prevs.iter()) {
+                let (_, _, logits) = layer.forward(x9, yp);
+                if argmax3(logits) != lbl { errs += 1; }
+            }
+            errs
+        };
+
+        // 1. Try mastering with the current active 3D cell first (ZERO unnecessary growth!)
+        for round in 0..220 {
+            let mut errs = 0usize;
+            for (&(x9, lbl), &yp) in samples.iter().zip(y_prevs.iter()) {
+                let (cache, _, logits) = self.layers[layer_idx].forward(x9, yp);
+                let probs = softmax3(logits);
+                if argmax3(probs) != lbl { errs += 1; }
+                let mut dl = probs;
+                dl[lbl] -= 1.0;
+                self.layers[layer_idx].backward_and_step(&cache, [0.0; 3], dl, lr, 1e-4);
+            }
+            if round >= min_rounds && errs == 0 {
+                break;
+            }
+        }
+
+        // 2. If single 3D cell saturated (< 100% mastery), trigger HORIZONTAL `+3D` SIBLING GROWTH!
+        let mut rem_errs = eval_errs(&self.layers[layer_idx]);
+        while rem_errs > 0 && self.layers[layer_idx].cells.len() < MAX_HORIZONTAL_CELLS {
+            let pre_cks: Vec<f64> = self.layers[layer_idx].cells.iter().map(|c| c.checksum()).collect();
+            self.layers[layer_idx].grow_horizontal_3d_sibling(&mut self.rng);
+            self.horiz_growth_count += 1;
+            grown += 1;
+
+            // Train ONLY the freshly grown sibling `+3D` room on the residual (old cells strictly frozen!)
+            for round in 0..240 {
+                let mut errs = 0usize;
+                for (&(x9, lbl), &yp) in samples.iter().zip(y_prevs.iter()) {
+                    let (cache, _, logits) = self.layers[layer_idx].forward(x9, yp);
+                    let probs = softmax3(logits);
+                    if argmax3(probs) != lbl { errs += 1; }
+                    let mut dl = probs;
+                    dl[lbl] -= 1.0;
+                    self.layers[layer_idx].backward_and_step(&cache, [0.0; 3], dl, lr, 1e-4);
+                }
+                if round >= 40 && errs == 0 {
+                    break;
+                }
+            }
+            // Audit strict 0.0000000000 drift on every frozen earlier cell inside this floor!
+            for (ci, &old_ck) in pre_cks.iter().enumerate() {
+                let d = (self.layers[layer_idx].cells[ci].checksum() - old_ck).abs();
+                self.max_cell_freeze_drift = self.max_cell_freeze_drift.max(d);
+            }
+            rem_errs = eval_errs(&self.layers[layer_idx]);
+        }
+        (grown, samples.len() - rem_errs)
+    }
+
+    /// Dual-Growth Teacher:
+    ///   - Cross-Course Forgetting Meltdown (>5% on Top 64x64): Rollback -> Freeze Old Floor -> Grow Vertical `3x12` Floor!
+    ///   - Within-Course Capacity Saturation (<100% mastery on single 3D room): Freeze Cell -> Grow Horizontal `+3D` Sibling (`6x9` / `9x9`)!
     pub fn teach_course_with_meltdown_guard(
         &mut self,
         course_name: &str,
-        samples: &[( [f64; 9], usize )],
+        samples: &[([f64; 9], usize)],
         epochs: usize,
         lr: f64,
-    ) -> (usize, bool, f64) {
+    ) -> (usize, bool, f64, usize) {
         let cur_idx = self.layers.len() - 1;
         let has_old_probes = self.mastered_probes.iter().any(|p| p.course_layer == cur_idx);
+        let cur_y_prevs: Vec<Option<[f64; 3]>> = samples.iter().map(|&(x9, _)| self.prev_floor_3d(cur_idx, x9)).collect();
 
-        // Snapshot before trying to absorb into current layer!
+        // Snapshot before trying to absorb into current floor!
         let snap_layer = self.layers[cur_idx].clone();
         let snap_top = self.top64.clone();
         let pre_acc = if has_old_probes { self.eval_probes_on_layer(cur_idx) } else { 1.0 };
 
-        // Attempt absorption into current active layer + Top 64x64 buffer
+        // Attempt absorption into current active floor + Top 64x64 buffer
+        // (Temporarily allow active last cell to move during meltdown probe; rollback restores exact snapshot!)
         for _ in 0..epochs {
-            for &(x9, lbl) in samples {
-                let (cache, y3, logits_3x9) = self.layers[cur_idx].forward(x9);
+            for (&(x9, lbl), &yp) in samples.iter().zip(cur_y_prevs.iter()) {
+                let (cache, y3, logits_layer) = self.layers[cur_idx].forward(x9, yp);
                 let (h1, h2, logits_top) = self.top64.forward(y3);
                 let comb = [
-                    logits_3x9[0] + 0.5 * logits_top[0],
-                    logits_3x9[1] + 0.5 * logits_top[1],
-                    logits_3x9[2] + 0.5 * logits_top[2],
+                    logits_layer[0] + 0.5 * logits_top[0],
+                    logits_layer[1] + 0.5 * logits_top[1],
+                    logits_layer[2] + 0.5 * logits_top[2],
                 ];
                 let probs = softmax3(comb);
                 let mut dl = probs;
                 dl[lbl] -= 1.0;
                 let g_y_top = self.top64.backward_and_step(y3, &h1, &h2, scale3(dl, 0.5), lr * 0.6);
-                let mut grad = Rel3x9Grad::zero();
-                self.layers[cur_idx].backward(&cache, g_y_top, dl, &mut grad);
-                self.layers[cur_idx].apply_grad(&grad, lr, 1e-4);
+                self.layers[cur_idx].backward_and_step(&cache, g_y_top, dl, lr, 1e-4);
             }
         }
 
@@ -1008,102 +1232,99 @@ impl Grade1StudentBrain {
         let forget_rate = (pre_acc - post_acc).max(0.0);
 
         if has_old_probes && forget_rate > FORGET_THRESHOLD {
-            // REAL FORGETTING MELTDOWN TRIGGERED! Rollback -> Freeze old 3x9 -> Mitosis Grow New 3x9!
+            // REAL FORGETTING MELTDOWN TRIGGERED!
+            // 1. Rollback & PHYSICALLY FREEZE old floor (0.0000000000 drift!)
             self.layers[cur_idx] = snap_layer;
-            self.layers[cur_idx].frozen = true;
+            self.layers[cur_idx].freeze_all();
             self.top64 = snap_top;
             self.split_count += 1;
 
+            // 2. VERTICAL `3x12` FLOOR GROWTH: new floor reads `[x9, y_prev3]` standing on frozen lower floor!
             let new_layer_num = (self.layers.len() + 1) as u8;
-            let new_layer = RelationSpace3x9::new(new_layer_num, course_name.to_string(), &mut self.rng);
+            let new_layer = OnionLayer::new(new_layer_num, course_name.to_string(), true, &mut self.rng);
             self.layers.push(new_layer);
             self.top64 = TopBuffer64::new(&mut self.rng);
             let new_idx = self.layers.len() - 1;
+            let new_y_prevs: Vec<Option<[f64; 3]>> = samples.iter().map(|&(x9, _)| self.prev_floor_3d(new_idx, x9)).collect();
 
-            // Now train the new course purely in the freshly grown `3x9` layer (old layers 100% frozen!)
-            for _ in 0..epochs {
-                for &(x9, lbl) in samples {
-                    let (cache, _, logits_3x9) = self.layers[new_idx].forward(x9);
-                    let probs = softmax3(logits_3x9);
-                    let mut dl = probs;
-                    dl[lbl] -= 1.0;
-                    let mut grad = Rel3x9Grad::zero();
-                    self.layers[new_idx].backward(&cache, [0.0; 3], dl, &mut grad);
-                    self.layers[new_idx].apply_grad(&grad, lr, 1e-4);
-                }
-            }
+            // 3. Teach new `3x12` floor cleanly (+ auto horizontal `+3D` ONLY if single `3x12` saturates!)
+            let (grown_sibs, _) = self.master_layer_with_horizontal_growth(
+                new_idx,
+                samples,
+                &new_y_prevs,
+                (epochs / 2).max(40),
+                lr,
+            );
             for &(x9, lbl) in samples {
                 self.mastered_probes.push(ProbeSample { x9, label: lbl, course_layer: new_idx });
             }
-            return (new_idx, true, forget_rate);
+            return (new_idx, true, forget_rate, grown_sibs);
         }
 
-        // Compatible absorption (no meltdown): Socratic mastery check on compact `3x9` head
-        // ("如果一次没做对，就稍微指导下，然后再做，直到这种类型题型都能答对"!)
-        for round in 0..240 {
-            let mut errs = 0usize;
-            for &(x9, lbl) in samples {
-                let (cache, _, logits_3x9) = self.layers[cur_idx].forward(x9);
-                let probs = softmax3(logits_3x9);
-                if argmax3(probs) != lbl { errs += 1; }
-                let mut dl = probs;
-                dl[lbl] -= 1.0;
-                let mut grad = Rel3x9Grad::zero();
-                self.layers[cur_idx].backward(&cache, [0.0; 3], dl, &mut grad);
-                self.layers[cur_idx].apply_grad(&grad, lr, 1e-4);
-            }
-            if round >= (epochs / 2).max(30) && errs == 0 {
-                break;
-            }
-        }
+        // Compatible absorption (no meltdown): master current floor + auto horizontal `+3D` if saturated!
+        let (grown_sibs, _) = self.master_layer_with_horizontal_growth(
+            cur_idx,
+            samples,
+            &cur_y_prevs,
+            (epochs / 2).max(30),
+            lr,
+        );
         for &(x9, lbl) in samples {
             self.mastered_probes.push(ProbeSample { x9, label: lbl, course_layer: cur_idx });
         }
-        (cur_idx, false, forget_rate)
+        (cur_idx, false, forget_rate, grown_sibs)
     }
 }
 
 // ============================================================================
-// 7. Exact Central Finite-Difference Gradient Check (BOTH 3x9 AND SO(3) Math!)
+// 7. Exact Central Finite-Difference Gradient Check (BOTH `6x12` Multi-3D & `SO(3)` Math!)
 // ============================================================================
 
 fn verify_grade1_gradients() -> (f64, f64) {
     let eps = 1e-6;
     let mut rng = FastRng::new(20261209);
 
-    // 1. RelationSpace3x9 analytical gradient check
-    let mut sp = RelationSpace3x9::new(1, "grad_chk".to_string(), &mut rng);
+    // 1. Multi-Cell `6x12` (`2x3D` horizontal siblings + `w_prev` vertical `3x12` gate!) gradient check
+    let mut floor = OnionLayer::new(2, "grad_chk_6x12".to_string(), true, &mut rng);
+    floor.cells.push(Atom3DCell::new(true, &mut rng));
     let x9 = [0.6, -0.3, 0.4, -0.5, 0.7, 0.2, 0.1, -0.8, 0.5];
+    let y_prev = Some([-0.4, 0.55, -0.25]);
     let lbl = 1usize;
-    let eval_3x9 = |s: &RelationSpace3x9| -> f64 {
-        let (_, _, logits) = s.forward(x9);
+    let eval_floor = |fl: &OnionLayer| -> f64 {
+        let (_, _, logits) = fl.forward(x9, y_prev);
         let p = softmax3(logits);
         -(p[lbl].max(1e-12)).ln()
     };
-    let (cache, _, logits) = sp.forward(x9);
+    let (cache, _, logits) = floor.forward(x9, y_prev);
     let p = softmax3(logits);
     let mut dl = p;
     dl[lbl] -= 1.0;
-    let mut g = Rel3x9Grad::zero();
-    sp.backward(&cache, [0.0; 3], dl, &mut g);
+    let mut g0 = Atom3DGrad::zero();
+    let mut g1 = Atom3DGrad::zero();
+    floor.cells[0].backward(&cache.cell_caches[0], [0.0; 3], dl, &mut g0);
+    floor.cells[1].backward(&cache.cell_caches[1], [0.0; 3], dl, &mut g1);
 
-    let mut max_err_3x9 = 0.0f64;
+    let mut max_err_3x12 = 0.0f64;
     macro_rules! chk3 {
         ($ana:expr, $field:expr) => {{
             let o = $field;
-            $field = o + eps; let lp = eval_3x9(&sp);
-            $field = o - eps; let lm = eval_3x9(&sp);
+            $field = o + eps; let lp = eval_floor(&floor);
+            $field = o - eps; let lm = eval_floor(&floor);
             $field = o;
             let num = (lp - lm) / (2.0 * eps);
-            max_err_3x9 = max_err_3x9.max(($ana - num).abs());
+            max_err_3x12 = max_err_3x12.max(($ana - num).abs());
         }};
     }
-    chk3!(g.w_l[1][2], sp.w_l[1][2]);
-    chk3!(g.w_m[2][0], sp.w_m[2][0]);
-    chk3!(g.w_r[0][1], sp.w_r[0][1]);
-    chk3!(g.w_t[1][1], sp.w_t[1][1]);
-    chk3!(g.w_o[2][1], sp.w_o[2][1]);
-    chk3!(g.w_head[1][2], sp.w_head[1][2]);
+    chk3!(g0.w_l[1][2], floor.cells[0].w_l[1][2]);
+    chk3!(g0.w_m[2][0], floor.cells[0].w_m[2][0]);
+    chk3!(g0.w_r[0][1], floor.cells[0].w_r[0][1]);
+    chk3!(g0.w_prev[1][0], floor.cells[0].w_prev[1][0]);
+    chk3!(g0.w_t[1][1], floor.cells[0].w_t[1][1]);
+    chk3!(g0.w_o[2][1], floor.cells[0].w_o[2][1]);
+    chk3!(g0.w_head[1][2], floor.cells[0].w_head[1][2]);
+    chk3!(g1.w_prev[2][1], floor.cells[1].w_prev[2][1]);
+    chk3!(g1.w_l[0][2], floor.cells[1].w_l[0][2]);
+    chk3!(g1.w_head[2][0], floor.cells[1].w_head[2][0]);
 
     // 2. Learnable SO(3) NumberLineSO3 analytical gradient check (multi-step rollout R^4 & inverse (R^T)^3!)
     let mut nl = NumberLineSO3::new([0.04, -0.03, 0.14]);
@@ -1120,7 +1341,7 @@ fn verify_grade1_gradients() -> (f64, f64) {
         }
     }
 
-    (max_err_3x9, max_err_so3)
+    (max_err_3x12, max_err_so3)
 }
 
 // ============================================================================
@@ -1264,7 +1485,7 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
     // Step 0: Exact Analytical Gradient Verification (3x9 Onion + Cayley SO(3) Rollout!)
     let (err_3x9, err_so3) = verify_grade1_gradients();
     println!(
-        "[Step 0] Central Finite-Difference Gradient Check: 3x9 Onion Err={:.2e} | SO(3) Arithmetic Rollout Err={:.2e} [{}]",
+        "[Step 0] Central Finite-Difference Gradient Check: Multi-Cell 6x12 (3D+3D & w_prev) Err={:.2e} | SO(3) Rollout Err={:.2e} [{}]",
         err_3x9, err_so3,
         if err_3x9 < 1e-7 && err_so3 < 1e-7 { "EXACT PASS" } else { "FAIL" }
     );
@@ -1389,14 +1610,15 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
     for &(x9, lbl) in &c2_samples {
         if brain.predict_layer(0, x9).0 == lbl { pre_c2 += 1; }
     }
-    let (l1_idx, l1_split, _) = brain.teach_course_with_meltdown_guard("L1:空间方位与反义感", &c2_samples, 180, 0.12);
+    let (l1_idx, l1_split, _, l1_sibs) = brain.teach_course_with_meltdown_guard("L1:空间方位与反义感", &c2_samples, 180, 0.12);
     let mut post_c2 = 0usize;
     for &(x9, lbl) in &c2_samples {
         if brain.predict_layer(l1_idx, x9).0 == lbl { post_c2 += 1; }
     }
     println!(
-        "  [Socratic Teaching L1] Attempt 0 = {}/{} -> After Guided Mastery = {}/{} (Layer {}, Split={})",
-        pre_c2, c2_samples.len(), post_c2, c2_samples.len(), l1_idx + 1, l1_split
+        "  [Socratic Teaching L1] Attempt 0 = {}/{} -> After Mastery = {}/{} | Shape = {} (Horiz +3D Grown={}, Cell1 Drift={:.10}, Vert Split={})",
+        pre_c2, c2_samples.len(), post_c2, c2_samples.len(),
+        brain.layers[l1_idx].shape_tag(), l1_sibs, brain.max_cell_freeze_drift, l1_split
     );
 
     // Strictly Held-Out Blind Exam 2 (60 unseen questions: UNSEEN objects + ALIEN words + 2/3-hop chains!)
@@ -1446,7 +1668,7 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
     ];
 
     let l1_ck_before_c3 = brain.layers[l1_idx].checksum();
-    let (l2_idx, c3_split, c3_forget) = brain.teach_course_with_meltdown_guard(
+    let (l2_idx, c3_split, c3_forget, l2_sibs) = brain.teach_course_with_meltdown_guard(
         "L2:因果逆否与换句话说",
         &c3_train,
         200,
@@ -1454,8 +1676,9 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
     );
     let l1_drift_after_c3 = (brain.layers[l1_idx].checksum() - l1_ck_before_c3).abs();
     println!(
-        "  [64x64 Meltdown Detector] Probed L1 Forgetting={:.2}% (>5.0% threshold) => Split={} | Active Layer=L{} | L1 Frozen={} | L1 Drift={:.10}",
-        c3_forget * 100.0, c3_split, l2_idx + 1, brain.layers[l1_idx].frozen, l1_drift_after_c3
+        "  [64x64 Meltdown Detector] Probed L1 Forgetting={:.2}% (>5.0% threshold) => Vert Split={} | New Floor=L{} [{}] (Horiz +3D={}, ||W_prev||={:.3}) | L1 Frozen={} | L1 Drift={:.10}",
+        c3_forget * 100.0, c3_split, l2_idx + 1, brain.layers[l2_idx].shape_tag(),
+        l2_sibs, brain.layers[l2_idx].avg_w_prev_norm(), brain.layers[l1_idx].frozen, l1_drift_after_c3
     );
 
     // Strictly Held-Out Blind Exam 3 (60 unseen causal / contrapositive / converse-fallacy / paraphrase items)
@@ -1602,22 +1825,26 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
             ([1.0, 0.0, 1.0, s, 0.5, -1.0, 0.5, -0.5, 0.4], cls)
         })
         .collect();
-    let (l3_idx, c4_split, c4_forget) = brain.teach_course_with_meltdown_guard(
+    let hg_before_c4_probe = brain.horiz_growth_count;
+    let (l3_idx, c4_split, c4_forget, _) = brain.teach_course_with_meltdown_guard(
         "L3:语言到数学应用题桥",
         &probe_wp_samples,
         140,
         0.14,
     );
     let l2_drift_after_c4 = (brain.layers[l2_idx].checksum() - l2_ck_before_c4).abs();
+    // Reset freshly-grown L3 cleanly as a single vertical `3x12` floor standing on frozen L2 (`has_prev_3d = true`)
+    // before real joint word-problem training (discarding temporary probe-only sibling splits!).
+    brain.horiz_growth_count = hg_before_c4_probe;
+    brain.layers[l3_idx] = OnionLayer::new((l3_idx + 1) as u8, "L3:语言到数学应用题桥".to_string(), true, &mut brain.rng);
     println!(
-        "\n  [4b 64x64 Meltdown Detector] Probed L2 Forgetting={:.2}% => Split={} | Active Layer=L{} | L2 Frozen={} | L2 Drift={:.10}",
-        c4_forget * 100.0, c4_split, l3_idx + 1, brain.layers[l2_idx].frozen, l2_drift_after_c4
+        "\n  [4b 64x64 Meltdown Detector] Probed L2 Forgetting={:.2}% => Vert Split={} | New Floor=L{} [{}] | L2 Frozen={} | L2 Drift={:.10}",
+        c4_forget * 100.0, c4_split, l3_idx + 1, brain.layers[l3_idx].shape_tag(), brain.layers[l2_idx].frozen, l2_drift_after_c4
     );
 
-    // Now reset freshly-grown L3 cleanly & jointly train L3 (`3x9`) + OpenVocabContextBridge on the 12 Grade-1 word problems!
+    // Jointly train L3 (`3x12`) + OpenVocabContextBridge on the 12 Grade-1 word problems!
     // ZERO hardcoded keywords ("一共"/"还剩"/"几时" are discovered purely via gradient descent!)
     // Strictly frozen L1 & L2!
-    brain.layers[l3_idx] = RelationSpace3x9::new((l3_idx + 1) as u8, "L3:语言到数学应用题桥".to_string(), &mut brain.rng);
     for &(sent, _) in &wp_train {
         brain.math_lang_bridge.seed_training_tokens(sent);
     }
@@ -1625,18 +1852,17 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
         for &(sent, cls) in &wp_train {
             let ctx = brain.math_lang_bridge.encode_sentence(sent);
             let x9 = [ctx[0], ctx[1], ctx[2], ctx[0], ctx[1], ctx[2], 0.5, 0.5, 0.5];
-            let (cache, _, logits) = brain.layers[l3_idx].forward(x9);
+            let y_prev = brain.prev_floor_3d(l3_idx, x9);
+            let (cache, _, logits) = brain.layers[l3_idx].forward(x9, y_prev);
             let probs = softmax3(logits);
             let mut dl = probs;
             dl[cls] -= 1.0;
-            let mut grad = Rel3x9Grad::zero();
-            let gx9 = brain.layers[l3_idx].backward(&cache, [0.0; 3], dl, &mut grad);
-            brain.layers[l3_idx].apply_grad(&grad, 0.10, 1e-4);
+            let gx9 = brain.layers[l3_idx].backward_and_step(&cache, [0.0; 3], dl, 0.10, 1e-4);
             let g_ctx = [gx9[0] + gx9[3], gx9[1] + gx9[4], gx9[2] + gx9[5]];
             brain.math_lang_bridge.update_sentence(sent, g_ctx, 0.14);
         }
     }
-    brain.layers[l3_idx].frozen = true;
+    brain.layers[l3_idx].freeze_all();
     brain.math_lang_bridge.frozen = true;
 
     // Transparency audit: print top learned tokens by 3D vector norm (ZERO hardcoded keywords!)
@@ -1717,14 +1943,21 @@ pub fn run_grade1_school() -> Result<(), Box<dyn std::error::Error>> {
     let (fin_c3_ok, _) = eval_c3_exam(&brain);
     let max_frozen_drift = (brain.layers[l1_idx].checksum() - l1_ck_before_c3)
         .abs()
-        .max((brain.layers[l2_idx].checksum() - l2_ck_before_c4).abs());
+        .max((brain.layers[l2_idx].checksum() - l2_ck_before_c4).abs())
+        .max(brain.max_cell_freeze_drift);
 
     println!("\n================================================================================");
     println!(" GRADE 1 SEMESTER 1 GRADUATION AUDIT (Elapsed: {:.2}s | Pure CPU Zero-Dep Rust)", t0.elapsed().as_secs_f64());
     println!("================================================================================");
-    println!("  Onion Depth Grown Dynamically : {} Layers (Real Meltdown Splits = {})", brain.layers.len(), brain.split_count);
+    println!(
+        "  Dynamic Dual Growth           : {} Floors (Vert 3x12 Splits = {}, Horiz +3D Siblings = {})",
+        brain.layers.len(), brain.split_count, brain.horiz_growth_count
+    );
     for l in &brain.layers {
-        println!("    - Layer {} [{}] | frozen={} | checksum={:.6}", l.layer, l.name, l.frozen, l.checksum());
+        println!(
+            "    - Floor {} [{}] | shape={} | frozen={} | ||W_prev||={:.3} | checksum={:.6}",
+            l.layer, l.name, l.shape_tag(), l.frozen, l.avg_w_prev_norm(), l.checksum()
+        );
     }
     println!(
         "    - SO(3) Math Rooms | NumberLine checksum={:.6} (frozen={}) | Clock checksum={:.6} (frozen={})",
