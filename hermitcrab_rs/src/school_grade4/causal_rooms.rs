@@ -102,15 +102,18 @@ struct Link {
     rms: f64,
 }
 
+type ScoreFallback<'a> = dyn Fn(&str, &str, &str) -> f64 + 'a;
+
 #[derive(Default)]
-pub(super) struct MultiCausal3DRooms {
+pub(super) struct MultiCausal3DRooms<'a> {
+    overlay: Option<(&'a MultiCausal3DRooms<'a>, &'a ScoreFallback<'a>)>,
     cells: Vec<ActionCell>,
     snapshots: Vec<Vec<u64>>,
     links: Vec<Link>,
     seen: BTreeSet<Triple>,
 }
 
-impl MultiCausal3DRooms {
+impl<'a> MultiCausal3DRooms<'a> {
     pub(super) fn new() -> Self {
         Self::default()
     }
@@ -223,7 +226,78 @@ impl MultiCausal3DRooms {
             .collect()
     }
 
+    pub(super) fn with_fallback<'b>(
+        &'b self,
+        fallback: &'b ScoreFallback<'b>,
+    ) -> MultiCausal3DRooms<'b> {
+        MultiCausal3DRooms {
+            overlay: Some((self, fallback)),
+            ..MultiCausal3DRooms::default()
+        }
+    }
+
+    pub(super) fn room_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// A disposable inference overlay, never an insertion into a sealed action cell.
+    pub(super) fn context_score(
+        &self,
+        a: &str,
+        v: &str,
+        b: &str,
+        locate: &impl Fn(&str, &[(String, Vec3)]) -> Option<(Vec3, String)>,
+    ) -> Option<(f64, String)> {
+        if a == b {
+            return None;
+        }
+        let (a, b, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
+        let mut accepted: Option<(f64, String)> = None;
+        for (i, cell) in self
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.related(a, v, b) == 2)
+        {
+            let lookup = |word: &str, map: &BTreeMap<String, Vec3>| {
+                map.get(word).map(|&x| (x, None)).or_else(|| {
+                    let observed = map.iter().map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>();
+                    locate(word, &observed).map(|(x, trace)| (x, Some(trace)))
+                })
+            };
+            let (Some((x, xt)), Some((y, yt)), Some((z, zt))) = (
+                lookup(a, &cell.entities),
+                lookup(v, &cell.verbs),
+                lookup(b, &cell.entities),
+            ) else {
+                continue;
+            };
+            let s = dot3(cross3(x, z), y) * sign;
+            if s.abs() <= 0.1 || !s.is_finite() {
+                continue;
+            }
+            let trace = format!("physical room #{i}; {}", xt.or(yt).or(zt)?);
+            if accepted
+                .as_ref()
+                .is_some_and(|(previous, _)| previous.signum() != s.signum())
+            {
+                return None;
+            }
+            if accepted
+                .as_ref()
+                .is_none_or(|(previous, _)| previous.abs() < s.abs())
+            {
+                accepted = Some((s, trace));
+            }
+        }
+        accepted
+    }
+
     pub(super) fn score(&self, a: &str, v: &str, b: &str) -> f64 {
+        if let Some((original, fallback)) = self.overlay {
+            let s = original.score(a, v, b);
+            return if s == 0.0 { fallback(a, v, b) } else { s };
+        }
         self.resolve(a, v, b).map_or(0.0, |(s, _)| s)
     }
 
@@ -291,6 +365,9 @@ impl MultiCausal3DRooms {
     }
 
     pub(super) fn saw(&self, a: &str, v: &str, b: &str) -> bool {
+        if let Some((original, _)) = self.overlay {
+            return original.saw(a, v, b);
+        }
         self.seen.contains(&(a.into(), v.into(), b.into()))
     }
 

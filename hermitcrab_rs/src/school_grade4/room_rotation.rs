@@ -4,9 +4,9 @@ use crate::math3d::{
 };
 use crate::school_grade1::{cayley_so3, cayley_so3_derivs, scale3, sub3};
 
-pub(super) type Vec3 = [f64; 3];
-pub(super) type Mat3 = [[f64; 3]; 3];
-pub(super) type Pair = (Vec3, Vec3);
+pub(crate) type Vec3 = [f64; 3];
+pub(crate) type Mat3 = [[f64; 3]; 3];
+pub(crate) type Pair = (Vec3, Vec3);
 const IDENTITY: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 fn frame(a: Vec3, b: Vec3) -> Mat3 {
@@ -33,7 +33,7 @@ fn loss_gradient(base: &Mat3, omega: Vec3, pairs: &[Pair]) -> (f64, Vec3) {
     (gain * loss, scale3(grad, gain))
 }
 
-pub(super) struct RotationFit {
+pub(crate) struct RotationFit {
     pub matrix: Mat3,
     pub rms: f64,
     pub worst: f64,
@@ -92,7 +92,7 @@ impl RotationFit {
     }
 }
 
-pub(super) fn orthogonality(matrix: &Mat3) -> f64 {
+pub(crate) fn orthogonality(matrix: &Mat3) -> f64 {
     let gram = mat3x3_mul_mat3x3(&mat3x3_transpose(matrix), matrix);
     gram.into_iter()
         .flatten()
@@ -124,7 +124,7 @@ fn check(base: Mat3, pairs: &[Pair], omega: Vec3) -> f64 {
         .fold(0.0, f64::max)
 }
 
-pub(super) fn check_bridge_gradient() -> f64 {
+pub(crate) fn check_bridge_gradient() -> f64 {
     check(
         cayley_so3([0.2, 0.1, -0.4]),
         &[

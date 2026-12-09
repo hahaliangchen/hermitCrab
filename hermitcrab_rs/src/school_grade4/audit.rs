@@ -181,7 +181,13 @@ impl MemoryPrefix {
     }
 
     pub(super) fn verify(&self, after: &TextbookMemoryOrgan1) -> Result<(), &'static str> {
-        let before = &self.0;
+        Self::verify_unchanged(&self.0, after)
+    }
+
+    pub(super) fn verify_unchanged(
+        before: &TextbookMemoryOrgan1,
+        after: &TextbookMemoryOrgan1,
+    ) -> Result<(), &'static str> {
         let same =
             after.id_to_word.starts_with(&before.id_to_word)
                 && before
@@ -211,5 +217,21 @@ impl MemoryPrefix {
             before.rooms.len()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mining_tests {
+    use super::*;
+
+    #[test]
+    fn inherited_memory_audit_distinguishes_signed_zero() {
+        let mut memory = TextbookMemoryOrgan1::new(6);
+        memory.store_lesson_line("甲乙丙丁戊");
+        memory.rooms[0].e1[0] = 0.0;
+        let mut changed = memory.clone();
+        assert!(MemoryPrefix::verify_unchanged(&memory, &changed).is_ok());
+        changed.rooms[0].e1[0] = -0.0;
+        assert!(MemoryPrefix::verify_unchanged(&memory, &changed).is_err());
     }
 }

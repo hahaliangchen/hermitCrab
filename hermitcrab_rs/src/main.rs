@@ -12,6 +12,7 @@ mod breathing_v10;
 mod breathing_v11;
 mod dialogue_memory_v2;
 mod dialogue_teacher;
+mod domain_mining;
 mod engine;
 mod hermitcrab_v3_unified;
 mod human_onion;
@@ -935,6 +936,10 @@ fn main() {
         "test-grade1" => school_grade1::run_grade1_school(),
         "test-grade2" => school_grade2::run_grade2_school(),
         "test-grade3" => school_grade3::run_grade3_school(),
+        "test-domain-mining" => match &args[2..] {
+            [] => domain_mining::run(),
+            _ => Err("usage: hermitcrab_rs test-domain-mining".into()),
+        },
         "test-grade4" => match &args[2..] {
             [] => school_grade4::run_grade4_school(false),
             [flag] if flag == "--curriculum-only" => school_grade4::run_grade4_school(true),

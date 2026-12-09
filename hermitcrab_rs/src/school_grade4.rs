@@ -7,7 +7,7 @@ mod exam;
 mod geometry;
 mod language;
 mod patient_state;
-mod room_rotation;
+pub(crate) mod room_rotation;
 mod sensory_commonsense;
 mod sensory_textbooks;
 mod textbook_windows;
@@ -18,7 +18,7 @@ use crate::math3d::dot3;
 use crate::school_grade1::{add3, scale3, tokenize_school_text, TextbookMemoryOrgan1};
 use crate::school_grade1::{Grade1StudentBrain, PureSensoryOrgan3};
 use crate::school_grade3::{
-    audit_grade123, graduate_grade1_and_2_and_3, G1_RECITE, G2_RECITE, G3_RECITE,
+    audit_grade123, graduate_grade1_and_2_and_3, Grade123Bundle, G1_RECITE, G2_RECITE, G3_RECITE,
 };
 use audit::{inherited_rooms, FreezeAudit, MemoryPrefix};
 use geometry::{Abacus, AngleSO3, FixedPointDecimalSO3};
@@ -371,8 +371,112 @@ fn verify_subject_isolation(
     Ok(())
 }
 
-pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let start = Instant::now();
+pub(crate) struct Grade4Frozen {
+    graduate: Grade123Bundle,
+    boundaries: Vec<usize>,
+    freeze: FreezeAudit,
+    memory_prefix: MemoryPrefix,
+    old_scores: [(&'static str, usize, usize); 11],
+    frequency: DocumentFrequency,
+    affect: PureSensoryOrgan3,
+    causal_room: causal_rooms::MultiCausal3DRooms<'static>,
+    state_rooms: patient_state::PatientRooms,
+    angle: AngleSO3,
+    reading: FrozenRoute,
+    route_a: FrozenRoute,
+    route_b: FrozenRoute,
+    roles: QuantityRoles,
+    reading_bits: Vec<u64>,
+    route_a_bits: Vec<u64>,
+    route_b_bits: Vec<u64>,
+    role_bits: Vec<u64>,
+    affect_bits: std::collections::BTreeMap<String, u64>,
+    inherited_affect: std::collections::BTreeMap<String, u64>,
+}
+
+impl Grade4Frozen {
+    pub(crate) fn memory(&self) -> &TextbookMemoryOrgan1 {
+        &self.graduate.brain().organ1
+    }
+
+    pub(crate) fn compare_causality(
+        &self,
+        locate: impl Fn(&str, &[(String, [f64; 3])]) -> Option<([f64; 3], String)>,
+    ) -> Result<(), String> {
+        use std::cell::Cell;
+        let (before, total) = causal_exam::evaluate(&self.causal_room)?;
+        let base_abstentions = Cell::new(0);
+        let still_abstains = Cell::new(0);
+        let fallback = |a: &str, v: &str, b: &str| {
+            base_abstentions.set(base_abstentions.get() + 1);
+            match self.causal_room.context_score(a, v, b, &locate) {
+                Some((s, trace)) => {
+                    println!("[DM C14b closed] {a}/{v}/{b}: {trace}; score={s:+.3}");
+                    s
+                }
+                None => {
+                    still_abstains.set(still_abstains.get() + 1);
+                    println!("[DM C14b unresolved] {a}/{v}/{b}: no uniquely supported physical-context alignment");
+                    0.0
+                }
+            }
+        };
+        let probe = self.causal_room.with_fallback(&fallback);
+        let (after, after_total) = causal_exam::evaluate(&probe)?;
+        if total != after_total {
+            return Err("C14b comparison changed exam size".into());
+        }
+        println!(
+            "[DM C14b] before={before}/{total} abstain={} | after={after}/{total} abstain={}",
+            base_abstentions.get(),
+            still_abstains.get()
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_mining(
+        &self,
+        snapshot: &TextbookMemoryOrgan1,
+    ) -> Result<(), &'static str> {
+        let brain = self.graduate.brain();
+        if self.reading.1.bits() != self.reading_bits
+            || self.route_a.1.bits() != self.route_a_bits
+            || self.route_b.1.bits() != self.route_b_bits
+            || self.roles.bits() != self.role_bits
+            || sensory_commonsense::polarity_bits(&self.affect) != self.affect_bits
+            || sensory_commonsense::polarity_bits(&brain.organ3) != self.inherited_affect
+        {
+            return Err("domain mining changed a frozen encoder or sensory room");
+        }
+        if snapshot.rooms.len() != brain.organ1.rooms.len()
+            || snapshot.id_to_word.len() != brain.organ1.id_to_word.len()
+            || snapshot.word_to_id.len() != brain.organ1.word_to_id.len()
+            || snapshot.df != brain.organ1.df
+            || snapshot.postings.len() != brain.organ1.postings.len()
+            || snapshot
+                .postings
+                .iter()
+                .zip(&brain.organ1.postings)
+                .any(|(a, b)| a.len() != b.len())
+        {
+            return Err("domain mining changed the frozen memory shape");
+        }
+        MemoryPrefix::verify_unchanged(snapshot, &brain.organ1)?;
+        self.causal_room.verify()?;
+        let mut rooms = inherited_rooms(&self.graduate);
+        rooms.push(("Causal3D", self.causal_room.bits()));
+        rooms.push(("PatientState", self.state_rooms.bits()));
+        rooms.push(("Angle", self.angle.bits()));
+        self.freeze.verify(brain, &rooms)?;
+        let cells = brain.layers.iter().map(|l| l.cells.len()).sum::<usize>();
+        println!("[DM freeze] {} floors / {cells} cells / {} SO(3) entries / {} physical rooms / {} Organ 1 rooms: 0.0000000000",brain.layers.len(),rooms.len(),self.causal_room.room_count(),brain.organ1.rooms.len());
+        Ok(())
+    }
+}
+
+pub(crate) fn graduate_grade1_to_4(
+    curriculum_only: bool,
+) -> Result<Grade4Frozen, Box<dyn std::error::Error>> {
     let mut graduate = graduate_grade1_and_2_and_3()?;
     let (grammar, conjunction, math_parent) = graduate.subject_floors();
     let memory_prefix = MemoryPrefix::capture(&graduate.brain().organ1);
@@ -574,8 +678,59 @@ pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error
             "[Curriculum only] Reading gate {mastered}/{}; grade-four holdout not run",
             reading_lessons.len()
         );
+    }
+    Ok(Grade4Frozen {
+        graduate,
+        boundaries,
+        freeze,
+        memory_prefix,
+        old_scores,
+        frequency,
+        affect,
+        causal_room,
+        state_rooms,
+        angle,
+        reading,
+        route_a,
+        route_b,
+        roles,
+        reading_bits,
+        route_a_bits,
+        route_b_bits,
+        role_bits,
+        affect_bits,
+        inherited_affect,
+    })
+}
+
+pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    let enrolled = graduate_grade1_to_4(curriculum_only)?;
+    if curriculum_only {
         return Ok(());
     }
+    let Grade4Frozen {
+        graduate,
+        boundaries,
+        freeze,
+        memory_prefix,
+        old_scores,
+        frequency,
+        affect,
+        causal_room,
+        state_rooms,
+        angle,
+        reading,
+        route_a,
+        route_b,
+        roles,
+        reading_bits,
+        route_a_bits,
+        route_b_bits,
+        role_bits,
+        affect_bits,
+        inherited_affect,
+    } = enrolled;
     let brain = graduate.brain();
     let predict = |(i, encoder): &FrozenRoute, input: TextInput| {
         brain.predict_layer(*i, encoder.features(&input)).0
