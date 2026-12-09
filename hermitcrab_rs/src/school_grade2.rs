@@ -49,9 +49,11 @@ pub struct DecimalSO3 {
     pub frozen: bool,
 }
 
-/// 3-digit decimal number represented purely as 3 unit vectors on S^2: (hundreds, tens, ones).
+/// 4-digit decimal number represented purely as 4 unit vectors on S^2: (thousands, hundreds, tens, ones).
+/// Handles 0..=9999 cleanly via pure geometric SO(3) carry/borrow (ZERO hardcoded `+ - * / %`!).
 #[derive(Clone, Copy)]
 pub struct PlaceValue3D {
+    pub th: [f64; 3],
     pub h: [f64; 3],
     pub t: [f64; 3],
     pub o: [f64; 3],
@@ -181,31 +183,36 @@ impl DecimalSO3 {
     }
 
     pub fn zero_pv(&self) -> PlaceValue3D {
-        PlaceValue3D { h: self.v0, t: self.v0, o: self.v0 }
+        PlaceValue3D { th: self.v0, h: self.v0, t: self.v0, o: self.v0 }
     }
 
-    /// Pure geometric +1 carry step on coupled `(h, t, o)` SO(3) rings — ZERO hardcoded `+` or `% 10`!
+    /// Pure geometric +1 carry step on coupled `(th, h, t, o)` SO(3) rings — ZERO hardcoded `+` or `% 10`!
     pub fn inc_one(&self, mut pv: PlaceValue3D) -> PlaceValue3D {
         let r = self.step_matrix();
         pv.o = mat3x3_mul_vec3(&r, pv.o);
-        // Geometric carry trigger: did `ones` rotate back onto anchor `v0` (digit 0)?
         if dot3(pv.o, self.v0) > 0.99 {
-            pv.o = self.v0; // snap to exact anchor to prevent long-horizon float drift
+            pv.o = self.v0;
             pv.t = mat3x3_mul_vec3(&r, pv.t);
             if dot3(pv.t, self.v0) > 0.99 {
                 pv.t = self.v0;
                 pv.h = mat3x3_mul_vec3(&r, pv.h);
+                if dot3(pv.h, self.v0) > 0.99 {
+                    pv.h = self.v0;
+                    pv.th = mat3x3_mul_vec3(&r, pv.th);
+                }
             }
         }
         pv
     }
 
-    /// Pure geometric -1 borrow step on coupled `(h, t, o)` SO(3) rings — ZERO hardcoded `-` or `% 10`!
+    /// Pure geometric -1 borrow step on coupled `(th, h, t, o)` SO(3) rings — ZERO hardcoded `-` or `% 10`!
     pub fn dec_one(&self, mut pv: PlaceValue3D) -> PlaceValue3D {
         let r = self.step_matrix();
-        // Geometric borrow trigger: is `ones` currently at anchor `v0` (digit 0)?
         if dot3(pv.o, self.v0) > 0.99 {
             if dot3(pv.t, self.v0) > 0.99 {
+                if dot3(pv.h, self.v0) > 0.99 {
+                    pv.th = mat3t_mul_vec3(&r, pv.th);
+                }
                 pv.h = mat3t_mul_vec3(&r, pv.h);
             }
             pv.t = mat3t_mul_vec3(&r, pv.t);
@@ -213,6 +220,7 @@ impl DecimalSO3 {
         pv.o = mat3t_mul_vec3(&r, pv.o);
         if dot3(pv.o, self.v0) > 0.99 { pv.o = self.v0; }
         if dot3(pv.t, self.v0) > 0.99 { pv.t = self.v0; }
+        if dot3(pv.h, self.v0) > 0.99 { pv.h = self.v0; }
         pv
     }
 
@@ -225,19 +233,20 @@ impl DecimalSO3 {
         pv
     }
 
-    /// Decode `(h, t, o)` back to integer strictly by reading each ring's nearest sphere digit!
+    /// Decode `(th, h, t, o)` back to integer strictly by reading each ring's nearest sphere digit!
     pub fn decode_num(&self, pv: PlaceValue3D) -> usize {
+        let dth = self.decode_digit(pv.th);
         let dh = self.decode_digit(pv.h);
         let dt = self.decode_digit(pv.t);
         let do_ = self.decode_digit(pv.o);
-        dh * 100 + dt * 10 + do_
+        dth * 1000 + dh * 100 + dt * 10 + do_
     }
 
-    /// Pure geometric comparison `a >= b` by comparing decoded rings high-to-low (or `a < b`).
+    /// Pure geometric comparison `a >= b` by comparing decoded rings high-to-low.
     pub fn ge_pv(&self, a: PlaceValue3D, b: PlaceValue3D) -> bool {
-        let (ah, at, ao) = (self.decode_digit(a.h), self.decode_digit(a.t), self.decode_digit(a.o));
-        let (bh, bt, bo) = (self.decode_digit(b.h), self.decode_digit(b.t), self.decode_digit(b.o));
-        (ah, at, ao) >= (bh, bt, bo)
+        let (ath, ah, at, ao) = (self.decode_digit(a.th), self.decode_digit(a.h), self.decode_digit(a.t), self.decode_digit(a.o));
+        let (bth, bh, bt, bo) = (self.decode_digit(b.th), self.decode_digit(b.h), self.decode_digit(b.t), self.decode_digit(b.o));
+        (ath, ah, at, ao) >= (bth, bh, bt, bo)
     }
 
     /// Add `b` units to `pv` purely via `SO(3)` carry rotations!
@@ -475,8 +484,8 @@ impl OpenVocabSentencePairEncoder {
     }
 }
 
-/// Extract ALL non-negative integers in order from a raw Chinese Grade-2 word problem.
-fn extract_all_numbers(text: &str) -> Vec<usize> {
+/// Extract ALL non-negative integers in order from a raw Chinese Grade-2/3 word problem.
+pub(crate) fn extract_all_numbers(text: &str) -> Vec<usize> {
     let mut nums = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -497,7 +506,7 @@ fn extract_all_numbers(text: &str) -> Vec<usize> {
 
 /// Split a multi-clause Grade-2 Chinese word problem into (Step-1 setup text, Step-2 follow-up text).
 /// Purely punctuation-based (`，`/`；`/`。`), ZERO hardcoded operator keywords!
-fn split_two_step_clauses(sent: &str) -> (String, String) {
+pub(crate) fn split_two_step_clauses(sent: &str) -> (String, String) {
     let parts: Vec<&str> = sent
         .split(|c| matches!(c, '，' | ',' | '；' | ';' | '。'))
         .map(|s| s.trim())
@@ -591,20 +600,20 @@ fn verify_grade2_gradients() -> (f64, f64) {
 // 4. Inherit REAL Graduated Grade-1 Brain (Continuous Life, NEVER Reset!)
 // ============================================================================
 
-struct Grade1Snapshot {
-    l1_idx: usize,
-    l2_idx: usize,
-    l3_idx: usize,
-    l1_ck: f64,
-    l2_ck: f64,
-    l3_ck: f64,
-    nl_ck: f64,
-    clk_ck: f64,
-    g1_rooms: usize,
-    g1_vocab: usize,
+pub(crate) struct Grade1Snapshot {
+    pub(crate) l1_idx: usize,
+    pub(crate) l2_idx: usize,
+    pub(crate) l3_idx: usize,
+    pub(crate) l1_ck: f64,
+    pub(crate) l2_ck: f64,
+    pub(crate) l3_ck: f64,
+    pub(crate) nl_ck: f64,
+    pub(crate) clk_ck: f64,
+    pub(crate) g1_rooms: usize,
+    pub(crate) g1_vocab: usize,
 }
 
-fn graduate_grade1_brain() -> Result<(Grade1StudentBrain, Grade1Snapshot), Box<dyn std::error::Error>> {
+pub(crate) fn graduate_grade1_brain() -> Result<(Grade1StudentBrain, Grade1Snapshot), Box<dyn std::error::Error>> {
     let yw_path = "data/china_textbook/yw_g1_1.txt";
     let ma_path = "data/china_textbook/math_g1_1.txt";
     if !Path::new(yw_path).exists() || !Path::new(ma_path).exists() {
