@@ -4,6 +4,7 @@ use crate::school_grade1::TextbookMemoryOrgan1;
 use super::cohesion::{mine, Graph};
 use super::controller::{report, Controller, Outcome};
 use super::cross_domain::{classify, distance, share_attribute, Classification};
+use super::lexicon::{example, SelfMinedLexicon, TokenView};
 
 const LINES: &[&str] = &[
     "果园清晨采摘：苹果、橘子、梨、香蕉，样品留作观察。",
@@ -40,9 +41,51 @@ pub(super) fn run() -> Result<(), String> {
     for line in LINES {
         memory.store_lesson_line(line);
     }
-    let graph = Graph::build(&memory);
-    let (rooms, splits) = mine(&graph);
-    let controller = Controller::new(&graph, rooms);
+    let old = Graph::build(&memory);
+    evaluate(&old, "L1", None)?;
+    let mut lexicon = SelfMinedLexicon::mine(memory.rooms.iter().map(|r| r.text.as_str()));
+    let view = TokenView::build(&memory, &lexicon);
+    for i in [7, 8] {
+        example("Sandbox resegmented", &lexicon, LINES[i]);
+    }
+    let core = [
+        "苹果", "橘子", "香蕉", "果园", "剥皮", "酸甜", "华为", "手机", "电脑", "屏幕", "电池",
+        "充电", "样品", "列车", "隧道",
+    ];
+    let missed = core
+        .iter()
+        .filter(|&&w| !view.ids.contains_key(w))
+        .copied()
+        .collect::<Vec<_>>();
+    let fragments = ["的手", "为的", "脑样"]
+        .into_iter()
+        .filter(|&w| view.ids.contains_key(w))
+        .collect::<Vec<_>>();
+    println!(
+        "[Sandbox L2 lexicon] core={}/{} missed={missed:?} surviving fragments={fragments:?}",
+        core.len() - missed.len(),
+        core.len()
+    );
+    let graph = Graph::segmented(&memory, &view);
+    if !["的手", "为的", "脑样"]
+        .iter()
+        .all(|word| old.id(word).is_some())
+    {
+        return Err("sandbox legacy index did not reproduce its original fragments".into());
+    }
+    if !fragments.is_empty() || missed.len() * 2 >= core.len() {
+        return Err("sandbox did not clean its held-out fragments or learn most core words".into());
+    }
+    evaluate(&graph, "L2", Some(&mut lexicon))
+}
+
+fn evaluate(
+    graph: &Graph<'_>,
+    level: &str,
+    online: Option<&mut SelfMinedLexicon>,
+) -> Result<(), String> {
+    let (rooms, splits) = mine(graph);
+    let controller = Controller::new(graph, rooms);
     let token = |word| {
         graph
             .id(word)
@@ -59,24 +102,24 @@ pub(super) fn run() -> Result<(), String> {
     let cross = controller.probe(&graph, u, v);
     let off = controller.probe(&graph, u, drift);
     println!(
-        "[Sandbox] rooms={}, splits={}, links={}",
+        "[Sandbox {level}] rooms={}, splits={}, links={}",
         controller.rooms.len(),
         splits,
         controller.link_count()
     );
-    println!("[Sandbox same] {}", report(&graph, &local));
-    println!("[Sandbox cross] {}", report(&graph, &cross));
-    println!("[Sandbox drift] {}", report(&graph, &off));
+    println!("[Sandbox {level} same] {}", report(&graph, &local));
+    println!("[Sandbox {level} cross] {}", report(&graph, &cross));
+    println!("[Sandbox {level} drift] {}", report(&graph, &off));
     if !matches!(cross.outcome, Outcome::Closed) {
         for (i, r) in controller.rooms.iter().enumerate() {
             println!(
-                "  [Sandbox room {i}] {:?}",
+                "  [Sandbox {level} room {i}] {:?}",
                 r.members.iter().map(|&j| graph.name(j)).collect::<Vec<_>>()
             );
         }
         for id in [u, v, p] {
             println!(
-                "  [Sandbox neighbors {}] {:?}",
+                "  [Sandbox {level} neighbors {}] {:?}",
                 graph.name(id),
                 graph.neighbors[id]
                     .iter()
@@ -108,7 +151,7 @@ pub(super) fn run() -> Result<(), String> {
             .iter()
             .any(|r| r.members.contains(&u) && r.members.contains(&v));
     let attribute = share_attribute(&class, graph.affinity(u, token("剥皮")?));
-    println!("[Sandbox verdict] same Δ={:.6}, cross Δ={:.6}, distinct rooms={separate}, concrete attribute={attribute:.1}",local_distance.delta,cross_distance.delta);
+    println!("[Sandbox {level} verdict] same Δ={:.6}, cross Δ={:.6}, distinct rooms={separate}, concrete attribute={attribute:.1}",local_distance.delta,cross_distance.delta);
     if classify(&local_distance) != Classification::SameDomain
         || class != Classification::CrossDomainBridge
         || !separate
@@ -130,7 +173,26 @@ pub(super) fn run() -> Result<(), String> {
     if super::controller::loop_quality(&r, a, b, 1.0, 0.0).0 != 0.0 {
         return Err("sandbox accepted one-way semantic evidence".into());
     }
-    let novel = controller.probe_with_context(&graph, "琼玛", w, &["橘子", "香蕉"]);
+    if !local_distance.delta.is_finite()
+        || !cross_distance.delta.is_finite()
+        || local_distance.delta > 0.15
+        || cross_distance.delta < 0.85
+    {
+        return Err("sandbox measured deltas are not near their expected endpoints".into());
+    }
+    let mut query = "琼玛";
+    if let Some(lexicon) = online {
+        if lexicon.segment(query).len() != 2 || !lexicon.insert_online(query) {
+            return Err("sandbox novel token did not start from character fallback".into());
+        }
+        let tokens = lexicon.segment(query);
+        if tokens != [query] {
+            return Err("sandbox token did not enter the live segmenter".into());
+        }
+        println!("[Sandbox {level} online] character fallback → {tokens:?}; closed-form location uses independent context");
+        query = tokens[0];
+    }
+    let novel = controller.probe_with_context(graph, query, w, &["橘子", "香蕉"]);
     let weak = controller.probe_with_context(&graph, "琼玛", w, &["香蕉", "香蕉"]);
     if graph.id("琼玛").is_some()
         || !matches!(novel.outcome, Outcome::Local)
@@ -140,7 +202,7 @@ pub(super) fn run() -> Result<(), String> {
             "sandbox novel word could not be located, or reused a single context as two".into(),
         );
     }
-    println!("[Sandbox] five checks passed; off-topic and constructed one-way drift blocked; OOV context located without insertion");
+    println!("[Sandbox {level}] geometry/isolation checks passed; drift blocked; OOV context located without a graph write");
     Ok(())
 }
 

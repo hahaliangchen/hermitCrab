@@ -4,18 +4,28 @@ use crate::math3d::{dot3, mat3x3_mul_vec3, norm3, unit3};
 use crate::school_grade1::{add3, scale3, sub3, TextbookMemoryOrgan1};
 use crate::school_grade4::room_rotation::{Mat3, Vec3};
 
+use super::lexicon::TokenView;
+
 pub(super) const MAX_ROOM: usize = 18;
 const EDGE: f64 = 0.27;
 const MAX_RESIDUAL: f64 = 0.24;
 const IDENTITY: Mat3 = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 
 pub(super) struct Graph<'a> {
-    pub memory: &'a TextbookMemoryOrgan1,
+    pub room_count: usize,
+    pub names: &'a [String],
+    pub df: Vec<u32>,
+    word_to_id: &'a HashMap<String, u32>,
     pub neighbors: Vec<Vec<(usize, f64)>>,
     pub hubs: Vec<usize>,
     pub eligible: usize,
     pub edges: usize,
     mass: HashMap<(usize, usize), f64>,
+}
+
+fn covered_substring(a: &str, b: &str, df: [u32; 2], support: u32) -> bool {
+    (b.len() > a.len() && b.contains(a) && support == df[0])
+        || (a.len() > b.len() && a.contains(b) && support == df[1])
 }
 
 fn key(a: usize, b: usize) -> (usize, usize) {
@@ -24,32 +34,49 @@ fn key(a: usize, b: usize) -> (usize, usize) {
 
 impl<'a> Graph<'a> {
     pub fn build(memory: &'a TextbookMemoryOrgan1) -> Self {
+        let rows = memory
+            .postings
+            .iter()
+            .map(|p| p.iter().map(|&(doc, _)| doc).collect())
+            .collect::<Vec<_>>();
+        Self::from_index(memory, &memory.id_to_word, &memory.word_to_id, &rows, true)
+    }
+
+    pub fn segmented(memory: &TextbookMemoryOrgan1, view: &'a TokenView) -> Self {
+        Self::from_index(memory, &view.names, &view.ids, &view.postings, false)
+    }
+
+    fn from_index(
+        memory: &TextbookMemoryOrgan1,
+        names: &'a [String],
+        word_to_id: &'a HashMap<String, u32>,
+        rows: &[Vec<u32>],
+        legacy: bool,
+    ) -> Self {
+        let df: Vec<_> = rows.iter().map(|p| p.len() as u32).collect();
         let n = memory.rooms.len() as f64;
         let ceiling = (3.0 / n.sqrt().max(1.0)).clamp(0.055, 0.90);
         let mut postings = vec![Vec::new(); memory.rooms.len()];
         let mut hubs = Vec::new();
         let mut eligible = 0;
-        let mut redundant = vec![false; memory.postings.len()];
-        for (long, postings) in memory.postings.iter().enumerate() {
+        let mut redundant = vec![false; rows.len()];
+        for (long, postings) in rows.iter().enumerate().filter(|_| legacy) {
             if postings.len() < 2 {
                 continue;
             }
-            let label = &memory.id_to_word[long];
+            let label = &names[long];
             if label.chars().count() != 2 {
                 continue;
             }
             for c in label.chars() {
-                if let Some(&short) = memory.word_to_id.get(&c.to_string()) {
-                    let shorts = &memory.postings[short as usize];
-                    if shorts.len() == postings.len()
-                        && shorts.iter().zip(postings).all(|(a, b)| a.0 == b.0)
-                    {
+                if let Some(&short) = word_to_id.get(&c.to_string()) {
+                    if &rows[short as usize] == postings {
                         redundant[short as usize] = true;
                     }
                 }
             }
         }
-        for (word, docs) in memory.postings.iter().enumerate() {
+        for (word, docs) in rows.iter().enumerate() {
             if docs.len() < 2 {
                 continue;
             }
@@ -61,18 +88,21 @@ impl<'a> Graph<'a> {
                 continue;
             }
             eligible += 1;
-            for &(i, p) in docs {
+            for (offset, &i) in docs.iter().enumerate() {
+                let p = legacy.then(|| memory.postings[word][offset].1);
                 postings[i as usize].push((word, p));
             }
         }
-        hubs.sort_by_key(|&i| (std::cmp::Reverse(memory.df[i]), i));
+        hubs.sort_by_key(|&i| (std::cmp::Reverse(df[i]), i));
         let mut counts = HashMap::<_, (u32, f64)>::new();
         for doc in postings {
             for (i, &(a, x)) in doc.iter().enumerate() {
                 for &(b, y) in &doc[..i] {
                     let entry = counts.entry((b, a)).or_default();
                     entry.0 += 1;
-                    entry.1 += 0.8 + 0.2 * dot3(x, y).max(0.0).powi(2);
+                    entry.1 += x
+                        .zip(y)
+                        .map_or(1.0, |(x, y)| 0.8 + 0.2 * dot3(x, y).max(0.0).powi(2));
                 }
             }
         }
@@ -81,8 +111,11 @@ impl<'a> Graph<'a> {
             if support < 2 {
                 continue;
             }
-            let da = f64::from(memory.df[a]);
-            let db = f64::from(memory.df[b]);
+            if !legacy && covered_substring(&names[a], &names[b], [df[a], df[b]], support) {
+                continue;
+            }
+            let da = f64::from(df[a]);
+            let db = f64::from(df[b]);
             let expected = da * db / n;
             // Keep recurring observations dominant; shrink by the independence baseline.
             let affinity = (weighted - 0.35 * expected).max(0.0) / (da * db).sqrt();
@@ -90,7 +123,7 @@ impl<'a> Graph<'a> {
                 mass.insert((a, b), affinity);
             }
         }
-        let mut neighbors = vec![Vec::new(); memory.id_to_word.len()];
+        let mut neighbors = vec![Vec::new(); names.len()];
         let mut edges = 0;
         for (&(a, b), &w) in &mass {
             if w >= EDGE {
@@ -103,7 +136,10 @@ impl<'a> Graph<'a> {
             row.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         }
         Self {
-            memory,
+            room_count: memory.rooms.len(),
+            names,
+            word_to_id,
+            df,
             neighbors,
             hubs,
             eligible,
@@ -113,10 +149,10 @@ impl<'a> Graph<'a> {
     }
 
     pub fn name(&self, id: usize) -> &str {
-        &self.memory.id_to_word[id]
+        &self.names[id]
     }
     pub fn id(&self, word: &str) -> Option<usize> {
-        self.memory.word_to_id.get(word).map(|&i| i as usize)
+        self.word_to_id.get(word).map(|&i| i as usize)
     }
     pub fn affinity(&self, a: usize, b: usize) -> f64 {
         if a == b {
@@ -384,6 +420,23 @@ impl DomainRoom {
             / (self.members.len() - 1).max(1) as f64
     }
 
+    pub fn purity_counts(&self, g: &Graph<'_>) -> (usize, usize) {
+        let mut pure = 0;
+        let mut total = 0;
+        for &a in &self.members {
+            for &b in self.members.range(..a) {
+                let common_han = g
+                    .name(a)
+                    .chars()
+                    .filter(|&c| crate::school_grade1::is_cjk(c))
+                    .any(|c| g.name(b).contains(c));
+                pure += usize::from(!common_han);
+                total += 1;
+            }
+        }
+        (pure, total)
+    }
+
     pub fn cohesion(&self, g: &Graph<'_>) -> f64 {
         let mut total = 0.0;
         let mut count = 0;
@@ -457,6 +510,14 @@ pub(super) fn mine(g: &Graph<'_>) -> (Vec<DomainRoom>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substring_requires_an_independent_observation_to_contribute_an_edge() {
+        assert!(covered_substring("白", "白鹭", [2, 3], 2));
+        assert!(covered_substring("白鹭", "白", [3, 2], 2));
+        assert!(!covered_substring("白", "白鹭", [3, 3], 2));
+        assert!(!covered_substring("晚霞", "白鹭", [2, 2], 2));
+    }
 
     #[test]
     fn local_mapping_gradient() {

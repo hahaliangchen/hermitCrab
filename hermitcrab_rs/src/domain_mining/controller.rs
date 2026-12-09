@@ -111,6 +111,14 @@ impl Controller {
         }
     }
 
+    pub fn rotation_error(&self) -> f64 {
+        self.links
+            .iter()
+            .flatten()
+            .map(|link| orthogonality(&link.rotation))
+            .fold(0.0, f64::max)
+    }
+
     pub fn link_count(&self) -> usize {
         self.links.iter().map(Vec::len).sum::<usize>() / 2
     }
