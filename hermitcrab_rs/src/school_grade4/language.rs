@@ -18,6 +18,7 @@ pub(super) struct TextInput {
     views: [BTreeSet<String>; 3],
     query: BTreeSet<String>,
     shared: [f64; 3],
+    reading: bool,
 }
 
 fn tokens(text: &str) -> BTreeSet<String> {
@@ -47,6 +48,7 @@ impl TextInput {
             views,
             query,
             shared,
+            reading: false,
         }
     }
 
@@ -55,7 +57,25 @@ impl TextInput {
         let first = sentences.first().copied().unwrap_or_default();
         let second = sentences.get(1).copied().unwrap_or_default();
         let rest = sentences.get(2..).unwrap_or_default().join("。");
-        Self::new([first.into(), second.into(), rest], hypothesis)
+        let mut input = Self::new([first.into(), second.into(), rest], hypothesis);
+        input.reading = true;
+        input.shared = std::array::from_fn(|i| {
+            let hits = input
+                .query
+                .intersection(&input.views[i])
+                .map(|token| {
+                    // Shared background among the local sentences carries less binding evidence.
+                    let frequency = input
+                        .views
+                        .iter()
+                        .filter(|v| v.contains(token.as_str()))
+                        .count();
+                    token.chars().count() as f64 / frequency as f64
+                })
+                .sum::<f64>();
+            hits / input.query.len().max(1) as f64
+        });
+        input
     }
 
     pub(super) fn problem(problem: &str) -> Self {
@@ -138,6 +158,7 @@ struct Encoded<'a> {
     keys: [Pool<'a>; 3],
     query: Pool<'a>,
     alignment: [f64; 3],
+    focus: Option<[f64; 2]>,
 }
 
 impl Encoder {
@@ -172,6 +193,32 @@ impl Encoder {
     fn forward<'a>(&self, input: &'a TextInput) -> Encoded<'a> {
         let query = self.pool(&input.query);
         let keys = input.views.each_ref().map(|v| self.pool(v));
+        if input.reading {
+            // Sparse QK acts before the dense semantic pools. Squared positive mass puts the
+            // hypothesis-linked side in slot L and its contrast in slot M regardless of order.
+            let mass = [relu_square(input.shared[0]), relu_square(input.shared[1])];
+            let focus = if mass[0] + mass[1] > 0.0 {
+                mass.map(|w| w / (mass[0] + mass[1]))
+            } else {
+                [0.5; 2]
+            };
+            let mix =
+                |w: [f64; 2]| add3(scale3(keys[0].vector, w[0]), scale3(keys[1].vector, w[1]));
+            let matched = mix(focus);
+            let contrast = sub3(mix([focus[1], focus[0]]), keys[2].vector);
+            // This residual bypasses the value vectors, including entirely unknown sentences.
+            let x = [matched, contrast, input.shared]
+                .concat()
+                .try_into()
+                .unwrap();
+            return Encoded {
+                x,
+                keys,
+                query,
+                alignment: [0.0; 3],
+                focus: Some(focus),
+            };
+        }
         let alignment =
             std::array::from_fn(|i| input.shared[i] + dot3(query.vector, keys[i].vector));
         let mut x = [0.0; 9];
@@ -184,6 +231,7 @@ impl Encoder {
             keys,
             query,
             alignment,
+            focus: None,
         }
     }
 
@@ -193,6 +241,15 @@ impl Encoder {
 
     fn gradients<'a>(cache: &Encoded<'a>, dx: [f64; 9]) -> BTreeMap<&'a str, [f64; 3]> {
         let mut out = BTreeMap::new();
+        if let Some([a, b]) = cache.focus {
+            let left = [dx[0], dx[1], dx[2]];
+            let mid = [dx[3], dx[4], dx[5]];
+            // Routing depends only on discrete sparse tokens, not on any learned weights.
+            cache.keys[0].scatter(add3(scale3(left, a), scale3(mid, b)), &mut out);
+            cache.keys[1].scatter(add3(scale3(left, b), scale3(mid, a)), &mut out);
+            cache.keys[2].scatter(scale3(mid, -1.0), &mut out);
+            return out;
+        }
         let mut dq = [0.0; 3];
         for (i, key) in cache.keys.iter().enumerate() {
             let upstream = [dx[3 * i], dx[3 * i + 1], dx[3 * i + 2]];
@@ -234,6 +291,182 @@ impl Encoder {
             .flat_map(|t| t.weight.map(f64::to_bits))
             .chain([self.frozen.into()])
             .collect()
+    }
+}
+
+/// Operand roles use number-free clause text. Comparing two scores from the same
+/// 3D readout makes the model equivariant to swapping the candidate clauses.
+#[derive(Clone)]
+pub(super) struct RoleInput([BTreeSet<String>; 2]);
+
+impl RoleInput {
+    pub(super) fn from_problem(raw: &str) -> Option<Self> {
+        let mut windows = Vec::new();
+        for clause in split(raw, &['，', ',', '；', ';', '。', '？', '?', '！', '!']) {
+            let quantities = super::number_spans(clause);
+            let mut start = 0;
+            for (i, literal) in quantities.iter().enumerate() {
+                let end = quantities.get(i + 1).map_or(clause.len(), |next| {
+                    // When several quantities share a clause, split the intervening context
+                    // at a UTF-8 boundary instead of giving both the same bag of words.
+                    let gap_start = literal.end;
+                    let gap_end = next.start;
+                    let middle = clause[gap_start..gap_end].chars().count().div_ceil(2);
+                    gap_start
+                        + clause[gap_start..gap_end]
+                            .chars()
+                            .take(middle)
+                            .map(char::len_utf8)
+                            .sum::<usize>()
+                });
+                windows.push(tokens(&clause[start..end]));
+                start = end;
+            }
+        }
+        let mut windows = windows.into_iter();
+        Some(Self([windows.next()?, windows.next()?]))
+    }
+}
+
+pub(super) struct QuantityRoles {
+    encoder: Encoder,
+    axis: [f64; 3],
+}
+
+impl QuantityRoles {
+    fn new() -> Self {
+        Self {
+            encoder: Encoder::default(),
+            axis: [0.18, -0.11, 0.24],
+        }
+    }
+
+    fn observe(&mut self, input: &RoleInput) {
+        assert!(!self.encoder.frozen);
+        for term in input.0[0].union(&input.0[1]) {
+            let entry = self.encoder.bank.entry(term.clone()).or_default();
+            entry.documents += 1;
+            if entry.documents == MIN_DOCUMENTS {
+                entry.weight = seed(term);
+            }
+        }
+    }
+
+    fn difference<'a>(&self, input: &'a RoleInput) -> ([Pool<'a>; 2], [f64; 3]) {
+        let pools = input.0.each_ref().map(|v| self.encoder.pool(v));
+        let d = sub3(pools[0].vector, pools[1].vector);
+        (pools, d)
+    }
+
+    fn loss_gradient<'a>(
+        &self,
+        input: &'a RoleInput,
+        dividend: usize,
+    ) -> (f64, [f64; 3], BTreeMap<&'a str, [f64; 3]>) {
+        let (pools, d) = self.difference(input);
+        let sign = if dividend == 0 { 1.0 } else { -1.0 };
+        let margin = sign * dot3(self.axis, d);
+        let loss = (-margin).max(0.0) + (-margin.abs()).exp().ln_1p();
+        let dm = -sign / (1.0 + margin.exp());
+        let mut words = BTreeMap::new();
+        pools[0].scatter(scale3(self.axis, dm), &mut words);
+        pools[1].scatter(scale3(self.axis, -dm), &mut words);
+        (loss, scale3(d, dm), words)
+    }
+
+    pub(super) fn dividend(&self, input: &RoleInput) -> Option<usize> {
+        let margin = dot3(self.axis, self.difference(input).1);
+        (margin.is_finite() && margin.abs() > 1e-12).then_some(usize::from(margin < 0.0))
+    }
+
+    pub(super) fn teach(lessons: &[(&str, usize)]) -> Result<Self, &'static str> {
+        let mut model = Self::new();
+        let lessons = lessons
+            .iter()
+            .map(|&(raw, label)| {
+                Ok((
+                    RoleInput::from_problem(raw).ok_or("missing quantity in role lesson")?,
+                    label,
+                ))
+            })
+            .collect::<Result<Vec<_>, &str>>()?;
+        for (input, _) in &lessons {
+            model.observe(input);
+        }
+        for _ in 0..160 {
+            for (input, label) in &lessons {
+                let (_, axis, words) = model.loss_gradient(input, *label);
+                model.axis = sub3(model.axis, scale3(axis, 0.10));
+                for (term, g) in words {
+                    let w = &mut model.encoder.bank.get_mut(term).unwrap().weight;
+                    *w = sub3(*w, scale3(g, 0.10));
+                }
+            }
+        }
+        let mastered = lessons
+            .iter()
+            .filter(|(i, label)| model.dividend(i) == Some(*label))
+            .count();
+        println!(
+            "[Training C16 quantity roles] {mastered}/{} | cues: {}",
+            lessons.len(),
+            model.encoder.cues()
+        );
+        model.encoder.frozen = true;
+        Ok(model)
+    }
+
+    pub(super) fn bits(&self) -> Vec<u64> {
+        self.axis
+            .into_iter()
+            .map(f64::to_bits)
+            .chain(self.encoder.bits())
+            .collect()
+    }
+
+    pub(super) fn check_gradient() -> f64 {
+        let mut model = Self::new();
+        let input = RoleInput::from_problem("采购18枝蜡笔，合计54元，每枝多少钱？").unwrap();
+        for _ in 0..MIN_DOCUMENTS {
+            model.observe(&input);
+        }
+        let eps = 1e-6;
+        let check = |eval: &mut dyn FnMut(f64) -> f64, derivative: f64| {
+            let err: f64 = ((eval(eps) - eval(-eps)) / (2.0 * eps) - derivative).abs();
+            eval(0.0);
+            if err.is_finite() {
+                err
+            } else {
+                f64::INFINITY
+            }
+        };
+        let mut max: f64 = 0.0;
+        for label in 0..2 {
+            let (_, axis, words) = model.loss_gradient(&input, label);
+            for (i, derivative) in axis.into_iter().enumerate() {
+                let base = model.axis[i];
+                max = max.max(check(
+                    &mut |h| {
+                        model.axis[i] = base + h;
+                        model.loss_gradient(&input, label).0
+                    },
+                    derivative,
+                ));
+            }
+            for (term, axes) in words {
+                for (i, derivative) in axes.into_iter().enumerate() {
+                    let base = model.encoder.bank[term].weight[i];
+                    max = max.max(check(
+                        &mut |h| {
+                            model.encoder.bank.get_mut(term).unwrap().weight[i] = base + h;
+                            model.loss_gradient(&input, label).0
+                        },
+                        derivative,
+                    ));
+                }
+            }
+        }
+        max
     }
 }
 
@@ -372,4 +605,31 @@ pub(super) fn teach(
         encoder.cues()
     );
     Ok((idx, encoder))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unseen_entities_retain_sentence_binding_without_any_learned_values() {
+        let enc = Encoder::default();
+        let story = "辛夭在山脚歇息。冉禾朝洞口张望。随后有人打开窗。";
+        let a = enc.features(&TextInput::reading(story, "辛夭是否停留"));
+        let b = enc.features(&TextInput::reading(story, "冉禾是否停留"));
+        assert_eq!(&a[..6], &[0.0; 6]);
+        assert_eq!(&b[..6], &[0.0; 6]);
+        assert!(a[6] > a[7]);
+        assert!(b[7] > b[6]);
+    }
+
+    #[test]
+    fn dividend_follows_context_when_clauses_or_magnitudes_are_swapped() {
+        assert!(QuantityRoles::check_gradient() < GRAD_LIMIT);
+        let roles = QuantityRoles::teach(super::super::curriculum::DIVISION_ROLES).unwrap();
+        let select = |raw| roles.dividend(&RoleInput::from_problem(raw).unwrap());
+        assert_eq!(select("买了15包糖，共花了255元，每包多少元？"), Some(1));
+        assert_eq!(select("共花了255元，买了15包糖，每包多少元？"), Some(0));
+        assert_eq!(select("买了255包糖，共花了15元，每包多少元？"), Some(1));
+        assert_eq!(select("一处有5株，一处有7株，各有多少株？"), None);
+    }
 }

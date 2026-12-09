@@ -935,7 +935,11 @@ fn main() {
         "test-grade1" => school_grade1::run_grade1_school(),
         "test-grade2" => school_grade2::run_grade2_school(),
         "test-grade3" => school_grade3::run_grade3_school(),
-        "test-grade4" => school_grade4::run_grade4_school(),
+        "test-grade4" => match &args[2..] {
+            [] => school_grade4::run_grade4_school(false),
+            [flag] if flag == "--curriculum-only" => school_grade4::run_grade4_school(true),
+            _ => Err("usage: hermitcrab_rs test-grade4 [--curriculum-only]".into()),
+        },
         "eval-bezier-layers" => {
             let mut dir = PathBuf::from("outputs/rust_rag_brain_1m");
             let mut train = PathBuf::from("data/logic_open/train_zh.txt");

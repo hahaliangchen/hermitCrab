@@ -4,19 +4,18 @@ mod curriculum;
 mod exam;
 mod geometry;
 mod language;
+mod textbook_windows;
 
 use std::time::Instant;
 
 use crate::math3d::dot3;
-use crate::school_grade1::{
-    add3, clean_textbook_file, scale3, tokenize_school_text, TextbookMemoryOrgan1,
-};
+use crate::school_grade1::{add3, scale3, tokenize_school_text, TextbookMemoryOrgan1};
 use crate::school_grade3::{
     audit_grade123, graduate_grade1_and_2_and_3, G1_RECITE, G2_RECITE, G3_RECITE,
 };
 use audit::{inherited_rooms, FreezeAudit, MemoryPrefix};
 use geometry::{Abacus, AngleSO3, FixedPointDecimalSO3};
-use language::{relu_square, Encoder, TextInput, GRAD_LIMIT};
+use language::{relu_square, Encoder, QuantityRoles, RoleInput, TextInput, GRAD_LIMIT};
 
 const BOOKS: &[&str] = &[
     "data/china_textbook/yw_g4_1.txt",
@@ -24,7 +23,7 @@ const BOOKS: &[&str] = &[
     "data/china_textbook/math_g4_1.txt",
     "data/china_textbook/math_g4_2.txt",
 ];
-const CANDIDATES: usize = 16;
+const CANDIDATES: usize = 32;
 
 fn rerank(memory: &TextbookMemoryOrgan1, query: &str, candidates: &[(usize, f64)]) -> Vec<usize> {
     let mut words: Vec<_> = tokenize_school_text(query)
@@ -62,7 +61,19 @@ fn rerank(memory: &TextbookMemoryOrgan1, query: &str, candidates: &[(usize, f64)
         scored.push((room, coarse + resonance));
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scored.into_iter().map(|(room, _)| room).collect()
+    let mut seen = std::collections::HashSet::new();
+    scored
+        .into_iter()
+        .map(|(room, _)| room)
+        .filter(|&room| {
+            seen.insert(
+                memory.rooms[room]
+                    .text
+                    .split_whitespace()
+                    .collect::<String>(),
+            )
+        })
+        .collect()
 }
 
 fn recitation(
@@ -110,6 +121,13 @@ fn recitation(
 /// ASCII literals are syntax, not operator or domain keywords. Keep malformed and signed
 /// literals intact so the abacus rejects them rather than silently changing the inputs.
 fn number_literals(text: &str) -> Vec<&str> {
+    number_spans(text)
+        .into_iter()
+        .map(|span| &text[span])
+        .collect()
+}
+
+fn number_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -124,7 +142,7 @@ fn number_literals(text: &str) -> Vec<&str> {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
-            out.push(&text[start..i]);
+            out.push(start..i);
         } else {
             i += 1;
         }
@@ -244,6 +262,7 @@ fn solve(
     raw: &str,
     first: usize,
     second: Option<usize>,
+    dividend: Option<usize>,
 ) -> Result<String, &'static str> {
     let operands = number_literals(raw)
         .into_iter()
@@ -257,7 +276,11 @@ fn solve(
     let value = match first {
         0 => dec.add(a, b),
         1 => dec.mul(a, b),
-        _ => dec.exact_div(a, b),
+        _ => match dividend {
+            Some(0) => dec.exact_div(a, b),
+            Some(1) => dec.exact_div(b, a),
+            _ => Err("division operands have no distinct learned roles"),
+        },
     }?;
     let value = match (c, second) {
         (Some(c), Some(0)) => dec.add(value, c)?,
@@ -271,7 +294,7 @@ fn solve(
 
 type FrozenRoute = (usize, Encoder);
 
-pub fn run_grade4_school() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_grade4_school(curriculum_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut graduate = graduate_grade1_and_2_and_3()?;
     let memory_prefix = MemoryPrefix::capture(&graduate.brain().organ1);
@@ -294,8 +317,9 @@ pub fn run_grade4_school() -> Result<(), Box<dyn std::error::Error>> {
         graduate.brain_mut(),
         &TextInput::problem("课桌排了5列，每列摆好4张，还需添2张，一共有多少张？"),
     );
-    println!("[G4 gradients] angle={angle_err:.3e} | reading QK→3x12={reading_err:.3e} | math QK→3x12={math_err:.3e}");
-    if ![angle_err, reading_err, math_err]
+    let role_err = QuantityRoles::check_gradient();
+    println!("[G4 gradients] angle={angle_err:.3e} | reading QK→3x12={reading_err:.3e} | math QK→3x12={math_err:.3e} | quantity roles={role_err:.3e}");
+    if ![angle_err, reading_err, math_err, role_err]
         .into_iter()
         .all(|e| e.is_finite() && e < GRAD_LIMIT)
     {
@@ -315,7 +339,7 @@ pub fn run_grade4_school() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     for &path in BOOKS {
-        let lines = clean_textbook_file(path);
+        let lines = textbook_windows::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         if lines.is_empty() {
             return Err(format!("missing or empty grade-four textbook: {path}").into());
         }
@@ -338,10 +362,11 @@ pub fn run_grade4_school() -> Result<(), Box<dyn std::error::Error>> {
     let mut angle = AngleSO3::new();
     angle.learn();
     freeze.record_rooms(&[("Angle", angle.bits())]);
+    let reading_lessons = curriculum::reading();
     let reading = language::teach(
         graduate.brain_mut(),
         "L8:跨句阅读",
-        &curriculum::reading(),
+        &reading_lessons,
         &mut freeze,
     )?;
     let reading_bits = reading.1.bits();
@@ -350,6 +375,32 @@ pub fn run_grade4_school() -> Result<(), Box<dyn std::error::Error>> {
     let route_a_bits = route_a.1.bits();
     let route_b = language::teach(graduate.brain_mut(), "L9b:组合算子", &next, &mut freeze)?;
     let route_b_bits = route_b.1.bits();
+    let roles = QuantityRoles::teach(curriculum::DIVISION_ROLES)?;
+    let role_bits = roles.bits();
+    if curriculum_only {
+        let mastered = reading_lessons
+            .iter()
+            .filter(|(input, label)| {
+                graduate
+                    .brain()
+                    .predict_layer(reading.0, reading.1.features(input))
+                    .0
+                    == *label
+            })
+            .count();
+        if mastered + 1 < reading_lessons.len() {
+            return Err(format!(
+                "reading curriculum mastery {mastered}/{} below development gate",
+                reading_lessons.len()
+            )
+            .into());
+        }
+        println!(
+            "[Curriculum only] Reading gate {mastered}/{}; grade-four holdout not run",
+            reading_lessons.len()
+        );
+        return Ok(());
+    }
     let brain = graduate.brain();
     let predict = |(i, encoder): &FrozenRoute, input: TextInput| {
         brain.predict_layer(*i, encoder.features(&input)).0
@@ -393,12 +444,17 @@ pub fn run_grade4_school() -> Result<(), Box<dyn std::error::Error>> {
         let first = predict(&route_a, TextInput::first_operation(raw));
         let second =
             (number_literals(raw).len() == 3).then(|| predict(&route_b, TextInput::problem(raw)));
-        let got = solve(&decimal, raw, first, second);
+        let dividend = if first == 2 {
+            RoleInput::from_problem(raw).and_then(|input| roles.dividend(&input))
+        } else {
+            None
+        };
+        let got = solve(&decimal, raw, first, second, dividend);
         let hit = got.as_deref() == Ok(gold);
         let operator = ["+", "×", "÷"][first];
         let follow_up = second.map(|i| ["+", "×", "−"][i]);
         println!(
-            "  [C16 {}] {raw} -> {operator} then {follow_up:?}: {got:?}, expected {gold}",
+            "  [C16 {}] {raw} -> {operator} then {follow_up:?} dividend-index={dividend:?}: {got:?}, expected {gold}",
             if hit { "OK" } else { "MISS" }
         );
         score += usize::from(hit);
@@ -418,6 +474,7 @@ pub fn run_grade4_school() -> Result<(), Box<dyn std::error::Error>> {
     if reading.1.bits() != reading_bits
         || route_a.1.bits() != route_a_bits
         || route_b.1.bits() != route_b_bits
+        || roles.bits() != role_bits
     {
         return Err("frozen grade-four encoder drift".into());
     }
@@ -472,7 +529,7 @@ mod tests {
         assert!(d.sub(p("0.01"), p("0.02")).is_err());
         assert!(d.exact_div(p("5"), p("2")).is_err());
         assert!(d.exact_div(p("5"), p("0")).is_err());
-        assert!(solve(&d, "数据是-12.4和2", 0, None).is_err());
-        assert!(solve(&d, "数据是12.4和2和3和4", 0, Some(1)).is_err());
+        assert!(solve(&d, "数据是-12.4和2", 0, None, None).is_err());
+        assert!(solve(&d, "数据是12.4和2和3和4", 0, Some(1), None).is_err());
     }
 }
