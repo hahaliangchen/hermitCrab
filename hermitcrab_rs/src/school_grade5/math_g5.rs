@@ -291,6 +291,94 @@ const CHAIN_LESSONS: &[(&str, &[Op], bool)] = &[
     ),
 ];
 
+// Matched classroom contrasts: same objects and quantities, different requested roles.
+const CONTRAST_LESSONS: &[(&str, &[Op], bool)] = &[
+    (
+        "合买了6本字帖，合计支付28.8元，每本字帖多少钱？",
+        &[Div],
+        true,
+    ),
+    ("字帖每本4.8元，合买了6本，一共支付多少钱？", &[Mul], false),
+    (
+        "文具店开票53.2元，购买了7盒彩铅，每盒平均多少钱？",
+        &[Div],
+        false,
+    ),
+    (
+        "文具店彩铅每盒7.6元，购买了7盒，合计多少元？",
+        &[Mul],
+        false,
+    ),
+    ("班里为9支胶棒付了24.3元，求每支的价格。", &[Div], true),
+    ("班里买9支胶棒，每支2.7元，共付多少元？", &[Mul], false),
+    (
+        "糕点铺收到货款48.6元，售出9包饼干，每包需付多少钱？",
+        &[Div],
+        false,
+    ),
+    ("糕点铺饼干每包5.4元，售出9包，收到多少元？", &[Mul], false),
+    (
+        "水果铺买进8篮梅子，共付69.6元，每篮的价格是多少？",
+        &[Div],
+        true,
+    ),
+    (
+        "水果铺每篮梅子8.7元，买进8篮，合计要付多少元？",
+        &[Mul],
+        false,
+    ),
+    (
+        "每罐装1.8升清水，装了4罐，再添0.8升，现在多少升？",
+        &[Mul, Add],
+        false,
+    ),
+    (
+        "每罐装1.8升清水，装了4罐，用了0.8升，还剩多少升？",
+        &[Mul, Sub],
+        false,
+    ),
+    (
+        "把20千克豌豆平均分到5袋，每袋又添0.5千克，每袋现重多少？",
+        &[Div, Add],
+        false,
+    ),
+    (
+        "把20千克豌豆平均分到5袋，每袋拿走0.5千克，每袋还重多少？",
+        &[Div, Sub],
+        false,
+    ),
+    (
+        "木盒原有7.5千克石粒，又放入2千克，后来补进0.9千克，共有多少？",
+        &[Add, Add],
+        false,
+    ),
+    (
+        "木盒原有7.5千克石粒，又放入2千克，后来消耗0.9千克，还剩多少？",
+        &[Add, Sub],
+        false,
+    ),
+    (
+        "每瓶饮料有1.6升，倒满了4瓶，另外倒入0.7升，共有多少升？",
+        &[Mul, Add],
+        false,
+    ),
+    (
+        "每瓶饮料有1.6升，倒满了4瓶，另外倒出0.7升，还剩多少升？",
+        &[Mul, Sub],
+        false,
+    ),
+];
+
+fn validate_training_arity(count: usize, expected: usize) -> Result<(), &'static str> {
+    if !(2..=3).contains(&count) {
+        return Err("recursive compositions are held out");
+    }
+    if count != expected {
+        return Err("curriculum label/operand arity mismatch");
+    }
+    Ok(())
+}
+
 // A route label denotes an abacus program. Height annotations teach selection of its role
 // independently from operand order. There is no shape-name selector in the parser.
 const SHAPE_LESSONS: &[(&str, Plan, Option<usize>)] = &[
@@ -533,17 +621,17 @@ impl MathG5 {
             ("多付", "少付"),
             ("收入", "支出"),
             ("另收", "用掉"),
+            ("再添", "用了"),
+            ("倒入", "倒出"),
+            ("补进", "消耗"),
         ] {
             room.change.teach(up, Add as usize);
             room.change.teach(down, Sub as usize);
         }
-        for &(text, ops, reverse) in CHAIN_LESSONS {
+        for &(text, ops, reverse) in CHAIN_LESSONS.iter().chain(CONTRAST_LESSONS) {
             let p = Problem::read(text);
-            assert_eq!(p.quantities.len(), ops.len() + 1);
-            assert!(
-                p.quantities.len() <= 3,
-                "recursive compositions are held out"
-            );
+            validate_training_arity(p.quantities.len(), ops.len() + 1)
+                .expect("invalid chain lesson");
             room.plan.teach(&p.masked, Plan::Chain as usize);
             room.first.teach(&p.first_view(), ops[0] as usize);
             room.dimensions[ops[0] as usize][p.dimension(0, 1)] += 1;
@@ -563,6 +651,12 @@ impl MathG5 {
         }
         for &(text, plan, height) in SHAPE_LESSONS {
             let p = Problem::read(text);
+            let expected = if matches!(plan, Plan::SumProductHalf) {
+                3
+            } else {
+                2
+            };
+            validate_training_arity(p.quantities.len(), expected).expect("invalid shape lesson");
             room.plan.teach(&p.masked, plan as usize);
             if let Some(height) = height {
                 room.height_positions[height] += 1;
@@ -834,6 +928,19 @@ impl MathG5 {
 mod tests {
     use super::super::decimal_ext::test_ring;
     use super::*;
+
+    #[test]
+    fn training_rejects_a_four_quantity_row_even_with_matching_labels() {
+        let p = Problem::read("放入2盒，搬来3盒，取出1盒，再借走2盒，还剩多少盒？");
+        assert_eq!(p.quantities.len(), 4);
+        assert!(validate_training_arity(p.quantities.len(), 4).is_err());
+        for &(text, ops, _) in CHAIN_LESSONS.iter().chain(CONTRAST_LESSONS) {
+            assert!(
+                validate_training_arity(Problem::read(text).quantities.len(), ops.len() + 1)
+                    .is_ok()
+            );
+        }
+    }
 
     #[test]
     fn positional_units_and_isolated_views() {

@@ -147,7 +147,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         recall[0], recall[1]
     );
 
-    let trajectory_bits = (narrative.bits(), process.chain.bits());
+    let trajectory_bits = (narrative.bits(), process.bits());
     let mut story_ok = 0;
     let mut story_total = 0;
     for (i, &(story, yes, no)) in exam::READING.iter().enumerate() {
@@ -236,7 +236,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         "[C19c] application/area={math_ok}/{}; novel combinations={combo_ok}/{combo_total}",
         exam::MATH.len()
     );
-    if trajectory_bits != (narrative.bits(), process.chain.bits()) {
+    if trajectory_bits != (narrative.bits(), process.bits()) {
         return Err("read-only scoring wrote a trajectory frame".into());
     }
     frozen.verify_growth(&prefix, true)?;

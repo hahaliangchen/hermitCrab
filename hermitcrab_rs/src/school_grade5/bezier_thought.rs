@@ -83,8 +83,8 @@ impl MovingFrame {
     }
 }
 
-#[derive(Debug)]
-struct BezierLawFrame {
+#[derive(Clone, Debug)]
+pub(super) struct BezierLawFrame {
     class: usize,
     control: Vec<Point>,
     residual: f64,
@@ -159,11 +159,21 @@ impl BezierLawFrame {
             // Give the anomalous vertex credit for both legs of an isolated detour.
             // Endpoint closure has a separate gate; it must not swamp this localization.
             let reverse = (-direction).max(0.) * frame.lengths[i - 1];
+            let ordered = dot3(reference, axis) > 0.;
+            let opposing = if ordered && len > 1e-10 {
+                (-dot3(prev, scale3(reference, len.recip()))).max(0.) * frame.lengths[i - 1]
+            } else {
+                0.
+            };
             let turn = (-turning).max(0.) * local_bend;
             let jump = (frame.lengths[i - 1] - 1.65 * len).max(0.);
             let distance = norm(sub3(p[i], expected[i]));
-            let cost =
-                0.30 * distance + 0.40 * local_bend + 0.35 * reverse + 0.20 * turn + 0.25 * jump;
+            let cost = 0.30 * distance
+                + 0.40 * local_bend
+                + 0.35 * reverse
+                + 0.20 * turn
+                + 0.25 * jump
+                + 0.12 * opposing;
             total += cost * cost;
             if cost > highest {
                 highest = cost;
@@ -325,6 +335,382 @@ impl DynamicBezierChain {
     }
 }
 
+const GRID: usize = 32;
+const OVERLAP: f64 = 0.12;
+const FULL: (usize, usize) = (0, GRID);
+
+#[derive(Debug)]
+pub(super) struct Intersection {
+    pub t: f64,
+    pub s: f64,
+    pub distance: f64,
+    pub point: Point,
+}
+
+/// The closest sampled pair need not occur at the same phase.
+pub(super) fn intersection(a: &BezierLawFrame, b: &BezierLawFrame) -> Intersection {
+    let sample = |f: &BezierLawFrame| {
+        (0..=GRID)
+            .map(|i| f.sample(i as f64 / GRID as f64))
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (sample(a), sample(b));
+    let mut best = Intersection {
+        t: 0.,
+        s: 0.,
+        distance: f64::INFINITY,
+        point: [0.; 3],
+    };
+    for (i, &p) in a.iter().enumerate() {
+        for (j, &q) in b.iter().enumerate() {
+            let d = norm(sub3(p, q));
+            if d < best.distance {
+                best = Intersection {
+                    t: i as f64 / GRID as f64,
+                    s: j as f64 / GRID as f64,
+                    distance: d,
+                    point: scale3(add3(p, q), 0.5),
+                };
+            }
+        }
+    }
+    best
+}
+
+impl BezierLawFrame {
+    fn sample(&self, t: f64) -> Point {
+        at(&self.control, &weights(self.control.len() - 1, t))
+    }
+
+    fn tangent(&self, t: f64) -> Point {
+        let n = self.control.len() - 1;
+        let d = self
+            .control
+            .windows(2)
+            .map(|w| scale3(sub3(w[1], w[0]), n as f64))
+            .collect::<Vec<_>>();
+        at(&d, &weights(n - 1, t))
+    }
+}
+
+pub(super) fn fit_track(points: &[Point]) -> BezierLawFrame {
+    assert!(points.len() >= 3);
+    BezierLawFrame::fit(0, points, 3.min(points.len() - 1))
+}
+
+pub(super) struct Validation {
+    pub class: usize,
+    pub valid: bool,
+    pub points: Vec<Point>,
+}
+
+#[derive(Clone)]
+struct WorkingFrame {
+    law: BezierLawFrame,
+    origins: Vec<usize>,
+    span: (usize, usize),
+    parents: Option<[usize; 2]>,
+    id: usize,
+}
+
+/// Private type: the round evaluator is the only place that issues this witness.
+struct Verified<'a>(&'a WorkingFrame);
+
+type Metric = (usize, f64);
+pub(super) type Gate = fn(Trace) -> bool;
+
+fn distill_overlap(a: Verified<'_>, b: Verified<'_>, id: usize) -> Option<WorkingFrame> {
+    let (a, b) = (a.0, b.0);
+    if a.law.class != b.law.class || a.origins.iter().any(|i| b.origins.contains(i)) {
+        return None;
+    }
+    let phase = |f: &WorkingFrame, i| (i - f.span.0) as f64 / (f.span.1 - f.span.0) as f64;
+    let mut start = None;
+    let mut best = (0, 0);
+    for i in a.span.0.max(b.span.0)..=a.span.1.min(b.span.1) {
+        let (t, s) = (phase(a, i), phase(b, i));
+        let (u, v) = (a.law.tangent(t), b.law.tangent(s));
+        let aligned = dot3(u, v) > 0.85 * norm(u) * norm(v);
+        if aligned && norm(sub3(a.law.sample(t), b.law.sample(s))) <= OVERLAP {
+            let first = *start.get_or_insert(i);
+            if i - first > best.1 - best.0 {
+                best = (first, i);
+            }
+        } else {
+            start = None;
+        }
+    }
+    if best.1 - best.0 < GRID / 2 {
+        return None;
+    }
+    let middle = (best.0..=best.1)
+        .map(|i| {
+            scale3(
+                add3(a.law.sample(phase(a, i)), b.law.sample(phase(b, i))),
+                0.5,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut law = BezierLawFrame::fit(a.law.class, &middle, 2);
+    if !law.crystallized {
+        law = BezierLawFrame::fit(a.law.class, &middle, 3);
+    }
+    law.crystallized.then(|| {
+        let mut origins = a.origins.clone();
+        origins.extend(&b.origins);
+        origins.sort_unstable();
+        WorkingFrame {
+            law,
+            origins,
+            span: best,
+            parents: Some([a.id, b.id]),
+            id,
+        }
+    })
+}
+
+#[derive(Default)]
+pub(super) struct DistilledBeam {
+    active: Vec<WorkingFrame>,
+    axis: Option<Point>,
+}
+
+fn cropped(points: &[Point], span: (usize, usize)) -> Vec<Point> {
+    let n = points.len() - 1;
+    (0..points.len())
+        .map(|i| {
+            let phase =
+                (span.0 as f64 + (span.1 - span.0) as f64 * i as f64 / n as f64) / GRID as f64;
+            let pos = phase * n as f64;
+            let lo = (pos.floor() as usize).min(n);
+            let hi = (lo + 1).min(n);
+            add3(
+                points[lo],
+                scale3(sub3(points[hi], points[lo]), pos - lo as f64),
+            )
+        })
+        .collect()
+}
+
+impl DistilledBeam {
+    fn trace(&self, f: &WorkingFrame, points: &[Point]) -> Trace {
+        if let Some(axis) = self.axis {
+            let frame = MovingFrame::new(points);
+            if f.span == FULL {
+                return f.law.relative_trace(&frame, axis);
+            }
+            // A local segment is an auxiliary match only, not proof of global closure.
+            return f.law.trace(&cropped(&frame.displacement, f.span));
+        }
+        if f.span == FULL {
+            f.law.trace(points)
+        } else {
+            f.law.trace(&cropped(points, f.span))
+        }
+    }
+
+    fn stats(&self, f: &WorkingFrame, rows: &[Validation], gate: Gate) -> (usize, usize, f64, f64) {
+        let (mut hits, mut total, mut error, mut closure) = (0, 0, 0., 0.);
+        for row in rows.iter().filter(|r| r.class == f.law.class) {
+            let t = self.trace(f, &row.points);
+            hits += usize::from(gate(t) == row.valid);
+            total += 1;
+            error += t.error;
+            closure += t.closure;
+        }
+        (
+            hits,
+            total,
+            error / total.max(1) as f64,
+            closure / total.max(1) as f64,
+        )
+    }
+
+    fn verified<'a>(
+        &self,
+        f: &'a WorkingFrame,
+        rows: &[Validation],
+        gate: Gate,
+    ) -> Option<Verified<'a>> {
+        let (good, n, _, _) = self.stats(f, rows, gate);
+        let mut valid = rows
+            .iter()
+            .filter(|r| r.class == f.law.class)
+            .map(|r| r.valid);
+        (f.law.crystallized && good == n && valid.clone().any(|v| v) && valid.any(|v| !v))
+            .then_some(Verified(f))
+    }
+
+    fn score_without(&self, rows: &[Validation], gate: Gate, omitted: Option<usize>) -> Metric {
+        let mut hits = 0;
+        let mut err = 0.;
+        for row in rows {
+            let best = self
+                .active
+                .iter()
+                .filter(|f| f.law.class == row.class && f.span == FULL && Some(f.id) != omitted)
+                .map(|f| self.trace(f, &row.points))
+                .min_by(|a, b| {
+                    (a.error + 0.25 * a.closure).total_cmp(&(b.error + 0.25 * b.closure))
+                });
+            hits += usize::from(best.is_some_and(gate) == row.valid);
+            err += best.map_or(2., |t| t.error);
+        }
+        (hits, err / rows.len().max(1) as f64)
+    }
+
+    pub fn match_class(&self, class: usize, points: &[Point]) -> Option<Trace> {
+        self.active
+            .iter()
+            .filter(|f| f.span == FULL && f.law.class == class)
+            .map(|f| self.trace(f, points))
+            .min_by(|a, b| (a.error + 0.25 * a.closure).total_cmp(&(b.error + 0.25 * b.closure)))
+    }
+
+    pub fn support(&self, class: usize, points: &[Point]) -> f64 {
+        self.active
+            .iter()
+            .filter(|f| f.parents.is_some() && f.law.class == class)
+            .map(|f| {
+                let t = self.trace(f, points);
+                1. / (1. + t.error + t.closure)
+            })
+            .fold(0., f64::max)
+    }
+
+    pub fn bits(&self) -> Vec<Vec<u64>> {
+        self.active
+            .iter()
+            .map(|f| {
+                let mut bits = vec![
+                    f.id as u64,
+                    f.law.class as u64,
+                    f.span.0 as u64,
+                    f.span.1 as u64,
+                    f.law.residual.to_bits(),
+                    u64::from(f.law.crystallized),
+                ];
+                bits.extend(f.parents.into_iter().flatten().map(|x| x as u64));
+                bits.extend(f.origins.iter().map(|&x| x as u64));
+                bits.extend(f.law.control.iter().flatten().map(|x| x.to_bits()));
+                bits
+            })
+            .collect()
+    }
+
+    fn round(
+        &mut self,
+        label: &str,
+        k: usize,
+        rows: &[Validation],
+        gate: Gate,
+        emitted: &mut std::collections::BTreeSet<Vec<usize>>,
+        next: &mut usize,
+    ) -> (usize, usize) {
+        let before = self.active.len();
+        let mut add = Vec::new();
+        let mut weak = std::collections::BTreeSet::new();
+        let verified=self.active.iter().filter_map(|f| {
+            let (hits,n,err,closure)=self.stats(f,rows,gate);
+            let v=self.verified(f,rows,gate);
+            println!("[G5 Distill Frame {label} R{k}] id={} class={} correct={hits}/{n} error={err:.4} closure={closure:.4} verified={}",f.id,f.law.class,v.is_some());
+            if v.is_none() { weak.insert(f.id); }
+            v
+        }).collect::<Vec<_>>();
+        for (i, a) in verified.iter().enumerate() {
+            for b in &verified[i + 1..] {
+                if let Some(core) = distill_overlap(Verified(a.0), Verified(b.0), *next) {
+                    if self.verified(&core, rows, gate).is_some()
+                        && emitted.insert(core.origins.clone())
+                    {
+                        println!("[G5 Distill Core {label} R{k}] id={} parents={:?} span={:?}/{GRID} fit={:.6}",core.id,core.parents,core.span,core.law.residual);
+                        add.push(core);
+                        *next += 1;
+                    }
+                }
+            }
+        }
+        self.active.retain(|f| !weak.contains(&f.id));
+        let added = add.len();
+        self.active.extend(add);
+        let mut pruned = weak.len();
+        // Only new cores with full-phase coverage can replace full original laws.
+        let covers = self
+            .active
+            .iter()
+            .filter(|f| f.span == FULL && f.parents.is_some())
+            .flat_map(|f| f.parents.into_iter().flatten())
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in covers {
+            if !self.active.iter().any(|f| f.id == id) {
+                continue;
+            }
+            let base = self.score_without(rows, gate, None);
+            let tested = self.score_without(rows, gate, Some(id));
+            if tested.0 >= base.0 && tested.1 <= base.1 + 1e-9 {
+                self.active.retain(|f| f.id != id);
+                pruned += 1;
+            }
+        }
+        let (correct, mean) = self.score_without(rows, gate, None);
+        println!("[G5 Distill Round {k}] {label} {before} -> distilled=+{added}, pruned=-{pruned} -> {} | val_acc={correct}/{} mean_err={mean:.6}",self.active.len(),rows.len());
+        (added, pruned)
+    }
+}
+
+impl DynamicBezierChain {
+    pub(super) fn distill_rounds(
+        &self,
+        label: &str,
+        rows: &[Validation],
+        gate: Gate,
+        proposals: &[(usize, Vec<Point>)],
+    ) -> DistilledBeam {
+        let old = self.bits();
+        let mut beam = DistilledBeam {
+            active: Vec::new(),
+            axis: self.axis,
+        };
+        let proposals = proposals.iter().map(|(class, p)| {
+            let frame = self.axis.map(|_| MovingFrame::new(p));
+            BezierLawFrame::fit(
+                *class,
+                frame.as_ref().map_or(p, |f| &f.displacement),
+                3.min(p.len() - 1),
+            )
+        });
+        for (id, law) in self.frames.iter().cloned().chain(proposals).enumerate() {
+            beam.active.push(WorkingFrame {
+                law,
+                origins: vec![id],
+                span: FULL,
+                parents: None,
+                id,
+            });
+        }
+        let mut emitted = std::collections::BTreeSet::new();
+        let mut next = beam.active.len();
+        for k in 1..=32 {
+            if beam.round(label, k, rows, gate, &mut emitted, &mut next) == (0, 0) {
+                println!(
+                    "[G5 Distill CONVERGED] {label} round={k} active={}",
+                    beam.active.len()
+                );
+                let snapshot = beam.bits();
+                assert_eq!(
+                    beam.round(label, k + 1, rows, gate, &mut emitted, &mut next),
+                    (0, 0)
+                );
+                assert_eq!(snapshot, beam.bits());
+                assert_eq!(old, self.bits());
+                println!("[G5 Distill Stress] {label} writes=0 pruned=0 bit_flips=0");
+                return beam;
+            }
+        }
+        panic!("distillation did not converge: {label}");
+    }
+}
+
 /// Local candidate trajectory penalty. Fit a provisional 3D law without publishing it.
 pub(super) fn path_bend(points: &[Point]) -> f64 {
     if points.len() < 3 {
@@ -363,6 +749,129 @@ pub(super) fn gradient_error() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linear(a: Point, b: Point) -> Vec<Point> {
+        (0..5)
+            .map(|i| add3(a, scale3(sub3(b, a), i as f64 / 4.)))
+            .collect()
+    }
+
+    fn validation_gate(t: Trace) -> bool {
+        t.error < 0.10 && t.closure < 0.20
+    }
+
+    #[test]
+    fn intersections_and_overlap_require_verified_curves() {
+        let a = fit_track(&linear([0., 0., 0.], [1., 0., 0.]));
+        let cross = fit_track(&linear([0.25, -1., 0.], [0.25, 1., 0.]));
+        let hit = intersection(&a, &cross);
+        assert!(hit.distance < 1e-8 && norm(sub3(hit.point, [0.25, 0., 0.])) < 1e-8);
+        assert_eq!((hit.t, hit.s), (0.25, 0.5));
+        let frame = |id, law| WorkingFrame {
+            law,
+            id,
+            span: FULL,
+            origins: vec![id],
+            parents: None,
+        };
+        let x = frame(0, a);
+        let y = frame(1, fit_track(&linear([0., 0.04, 0.], [1., 0.04, 0.])));
+        let bad = frame(2, fit_track(&linear([1., 0., 0.], [0., 0., 0.])));
+        let rows = [
+            Validation {
+                class: 0,
+                valid: true,
+                points: linear([0., 0.02, 0.], [1., 0.02, 0.]),
+            },
+            Validation {
+                class: 0,
+                valid: false,
+                points: linear([1., 0.02, 0.], [0., 0.02, 0.]),
+            },
+        ];
+        let beam = DistilledBeam::default();
+        assert!(beam.verified(&bad, &rows, validation_gate).is_none());
+        let core = distill_overlap(
+            beam.verified(&x, &rows, validation_gate).unwrap(),
+            beam.verified(&y, &rows, validation_gate).unwrap(),
+            3,
+        )
+        .unwrap();
+        assert_eq!(core.parents, Some([0, 1]));
+        assert_eq!(core.span, FULL);
+        assert!(core.law.residual < 1e-7 && gradient_error() < 1e-7);
+    }
+
+    #[test]
+    fn a_local_core_cannot_replace_an_entire_parent_law() {
+        let a = fit_track(&linear([0., 0., 0.], [1., 0., 0.]));
+        let b = fit_track(&linear([0., 0.04, 0.], [1., 0.04, 0.]));
+        let frame = |id, law, span| WorkingFrame {
+            law,
+            id,
+            span,
+            origins: vec![id],
+            parents: None,
+        };
+        let x = frame(0, a, FULL);
+        // Parameterize the second witness on a strict interior interval.
+        let interior = fit_track(&linear([0.125, 0.04, 0.], [0.875, 0.04, 0.]));
+        let y = frame(1, interior, (4, 28));
+        let rows = [
+            Validation {
+                class: 0,
+                valid: true,
+                points: linear([0., 0.02, 0.], [1., 0.02, 0.]),
+            },
+            Validation {
+                class: 0,
+                valid: false,
+                points: linear([1., 0.02, 0.], [0., 0.02, 0.]),
+            },
+        ];
+        let beam = DistilledBeam::default();
+        let core = distill_overlap(
+            beam.verified(&x, &rows, validation_gate).unwrap(),
+            beam.verified(&y, &rows, validation_gate).unwrap(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(core.span, (4, 28));
+        let beam = DistilledBeam {
+            axis: None,
+            active: vec![core],
+        };
+        assert!(beam.match_class(0, &rows[0].points).is_none());
+        assert!(beam.support(0, &rows[0].points) > 0.);
+        assert!(b.residual < 1e-7);
+    }
+
+    #[test]
+    fn rounds_prune_only_the_working_beam_and_repeat_without_writes() {
+        let mut b = DynamicBezierChain::default();
+        let good = linear([0., 0., 0.], [1., 0., 0.]);
+        let bad = linear([1., 0., 0.], [0., 0., 0.]);
+        b.observe(0, &good);
+        let sealed = b.bits();
+        let proposals = [(0, good.clone()), (0, bad.clone())];
+        let rows = [
+            Validation {
+                class: 0,
+                valid: true,
+                points: good,
+            },
+            Validation {
+                class: 0,
+                valid: false,
+                points: bad,
+            },
+        ];
+        let beam = b.distill_rounds("test", &rows, validation_gate, &proposals);
+        assert_eq!(beam.active.len(), 1);
+        assert_eq!(beam.active[0].parents, Some([0, 1]));
+        assert_eq!(beam.score_without(&rows, validation_gate, None).0, 2);
+        assert_eq!(b.bits(), sealed);
+    }
 
     #[test]
     fn grows_without_rewriting_previous_frames() {

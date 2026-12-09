@@ -3,8 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jieba_rs::{Jieba, Tag};
 
-use super::bezier_thought::{DynamicBezierChain, Point, Trace};
-use super::curriculum::{EVENTS, PROCESS, QUERIES, STORIES};
+use super::bezier_thought::{
+    fit_track, intersection, DistilledBeam, DynamicBezierChain, Point, Trace, Validation,
+};
+use super::curriculum::{
+    EVENTS, NARRATIVE_DEV, NARRATIVE_PROPOSALS, PROCESS, PROCESS_DEV, PROCESS_PROPOSALS, QUERIES,
+    STORIES,
+};
 use crate::math3d::{dot3, FastRng};
 use crate::school_grade1::{add3, is_cjk, scale3, sub3, PureSensoryOrgan3};
 
@@ -83,7 +88,7 @@ fn prefix(a: &str, b: &str) -> usize {
         .count()
 }
 
-const KEYS: usize = 6;
+const KEYS: usize = 7;
 type Keys = [Point; KEYS];
 
 #[derive(Clone)]
@@ -216,6 +221,8 @@ pub(super) struct Narrative<'a> {
     tagger: Jieba,
     pub chain: DynamicBezierChain,
     outcome: DynamicBezierChain,
+    distilled: DistilledBeam,
+    threshold: f64,
     readout: MergeHead,
 }
 
@@ -231,6 +238,8 @@ impl<'a> Narrative<'a> {
             tagger: Jieba::new(),
             chain: DynamicBezierChain::default(),
             outcome: DynamicBezierChain::default(),
+            distilled: DistilledBeam::default(),
+            threshold: 0.,
             readout: MergeHead::new(),
         };
         for &(story, subject, class) in STORIES {
@@ -238,6 +247,37 @@ impl<'a> Narrative<'a> {
             out.chain.observe(class, &b.tracks[0]);
             out.outcome.observe(0, &b.tracks[2]);
         }
+        let rows = NARRATIVE_DEV
+            .iter()
+            .flat_map(|&(story, subject, class, _, _)| {
+                let track = out.bundle(story, subject).tracks[0].clone();
+                // Reversing a nonconstant trajectory is a controlled temporal negative.
+                let mut reverse = track.clone();
+                reverse.reverse();
+                [
+                    Validation {
+                        class,
+                        valid: true,
+                        points: track,
+                    },
+                    Validation {
+                        class,
+                        valid: false,
+                        points: reverse,
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        let proposals = NARRATIVE_PROPOSALS
+            .iter()
+            .map(|&(story, subject, class)| {
+                let [actor, _, _] = out.bundle(story, subject).tracks;
+                (class, actor)
+            })
+            .collect::<Vec<_>>();
+        out.distilled = out
+            .chain
+            .distill_rounds("narrative", &rows, narrative_gate, &proposals);
         let mut lessons = Vec::new();
         for ((story, _, _), (yes, no)) in STORIES.iter().zip(QUERIES) {
             for (q, label) in [(yes, 1.), (no, -1.)] {
@@ -261,6 +301,42 @@ impl<'a> Narrative<'a> {
             "[G5 narrative curriculum] two-cell merge {hits}/{}; first cell bit drift=0",
             lessons.len()
         );
+        let dev = NARRATIVE_DEV
+            .iter()
+            .flat_map(|&(story, _, _, yes, no)| {
+                [(yes, true), (no, false)]
+                    .into_iter()
+                    .filter_map(|(q, gold)| {
+                        out.features(story, q)
+                            .map(|(k, _, _)| (out.readout.score(&k, 2), gold))
+                    })
+            })
+            .collect::<Vec<_>>();
+        let mut cuts = vec![0.];
+        let mut scores = dev.iter().map(|&(s, _)| s).collect::<Vec<_>>();
+        scores.sort_by(f64::total_cmp);
+        cuts.extend(scores.windows(2).map(|w| 0.5 * (w[0] + w[1])));
+        let objective = |cut: f64| {
+            let mut class = [(0, 0); 2];
+            for &(score, gold) in &dev {
+                let row = &mut class[usize::from(gold)];
+                row.0 += usize::from((score > cut) == gold);
+                row.1 += 1;
+            }
+            class
+                .into_iter()
+                .map(|(n, d)| n as f64 / d.max(1) as f64)
+                .sum::<f64>()
+        };
+        out.threshold = cuts
+            .into_iter()
+            .max_by(|&a, &b| {
+                objective(a)
+                    .total_cmp(&objective(b))
+                    .then_with(|| b.abs().total_cmp(&a.abs()))
+            })
+            .unwrap_or(0.);
+        println!("[G5 Narrative dev calibration] examples={} balanced accuracy {:.3} -> {:.3}; threshold={:+.4}",dev.len(),0.5*objective(0.),0.5*objective(out.threshold),out.threshold);
         out
     }
 
@@ -383,6 +459,11 @@ impl<'a> Narrative<'a> {
         let query = self.state(hypothesis);
         let (class, trace) = self.chain.nearest(actor)?;
         let costs = self.chain.class_costs::<4>(actor);
+        let [actor_curve, other_curve, event_curve] =
+            bundle.tracks.each_ref().map(|p| fit_track(p));
+        let subj = intersection(&actor_curve, &event_curve);
+        let other_intersection = intersection(&other_curve, &event_curve);
+        let shared = (1. - (subj.t - subj.s).abs()) / (1. + dot3(subj.point, subj.point).sqrt());
         let prior = costs.map(|r| 1. / (1. + r));
         let t0 = actor[0];
         let every = f64::from(
@@ -421,6 +502,11 @@ impl<'a> Narrative<'a> {
                 e[2],
             ],
             [every, recent, p],
+            [
+                subj.distance,
+                other_intersection.distance - subj.distance,
+                shared * self.distilled.support(class, actor),
+            ],
         ];
         Some((keys, class, trace))
     }
@@ -429,26 +515,39 @@ impl<'a> Narrative<'a> {
         self.features(story, hypothesis)
             .map_or((false, None), |(k, class, trace)| {
                 (
-                    self.readout.score(&k, 2) > 0.,
+                    self.readout.score(&k, 2) > self.threshold,
                     Some((CLASSES[class], trace)),
                 )
             })
     }
 
     pub fn bits(&self) -> (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<u64>) {
-        let readout = self
-            .readout
-            .0
-            .iter()
-            .flat_map(|c| c.params().map(|v| v.to_bits()))
+        let readout = std::iter::once(self.threshold.to_bits())
+            .chain(
+                self.readout
+                    .0
+                    .iter()
+                    .flat_map(|c| c.params().map(|v| v.to_bits())),
+            )
             .collect();
-        (self.chain.bits(), self.outcome.bits(), readout)
+        let mut actors = self.chain.bits();
+        actors.extend(self.distilled.bits());
+        (actors, self.outcome.bits(), readout)
     }
+}
+
+fn narrative_gate(t: Trace) -> bool {
+    t.error <= 0.31 && t.closure <= 0.46
+}
+
+fn process_gate(t: Trace) -> bool {
+    t.error <= 0.25 && t.closure <= 0.55 && t.peak <= 0.44
 }
 
 pub(super) struct Process {
     encoder: EventEncoder,
     pub chain: DynamicBezierChain,
+    distilled: DistilledBeam,
 }
 
 impl Process {
@@ -467,7 +566,39 @@ impl Process {
         for (i, (phases, _)) in PROCESS.iter().enumerate() {
             chain.observe(i, &phases.map(|s| Self::phase(&encoder, s)));
         }
-        Self { encoder, chain }
+        let points = |phases: &[&str; 4]| phases.map(|s| Self::phase(&encoder, s)).to_vec();
+        let proposals = PROCESS_PROPOSALS
+            .iter()
+            .enumerate()
+            .map(|(class, seq)| (class, points(seq)))
+            .collect::<Vec<_>>();
+        let rows = PROCESS_DEV
+            .iter()
+            .enumerate()
+            .flat_map(|(class, seq)| {
+                let valid = points(seq);
+                let mut broken = valid.clone();
+                broken.swap(1, 2);
+                [
+                    Validation {
+                        class,
+                        valid: true,
+                        points: valid,
+                    },
+                    Validation {
+                        class,
+                        valid: false,
+                        points: broken,
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        let distilled = chain.distill_rounds("process", &rows, process_gate, &proposals);
+        Self {
+            encoder,
+            chain,
+            distilled,
+        }
     }
 
     fn phase(encoder: &EventEncoder, text: &str) -> Point {
@@ -479,13 +610,18 @@ impl Process {
         encoder.state(&known)
     }
 
+    pub fn bits(&self) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+        (self.chain.bits(), self.distilled.bits())
+    }
+
     pub fn judge(&self, text: &[&str]) -> Option<(bool, Trace)> {
         let states: Vec<_> = text.iter().map(|s| Self::phase(&self.encoder, s)).collect();
-        let (_, trace) = self.chain.nearest(&states)?;
-        Some((
-            trace.error <= 0.25 && trace.closure <= 0.55 && trace.peak <= 0.44,
-            trace,
-        ))
+        let (class, fallback) = self.chain.nearest(&states)?;
+        let trace = self
+            .distilled
+            .match_class(class, &states)
+            .unwrap_or(fallback);
+        Some((process_gate(trace), trace))
     }
 }
 
