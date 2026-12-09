@@ -3,10 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jieba_rs::{Jieba, Tag};
 
+use crate::math3d::{dot3, FastRng};
+
 use crate::school_grade1::{is_cjk, PureSensoryOrgan3};
 use crate::school_grade4::sensory_commonsense::{audit_neutral, grow_review_attitudes};
 
-use super::review_head::{Keys, LocalHead};
+use super::review_head::{error, winner, Keys, LocalHead, EPS};
 
 pub(crate) type Story = (&'static str, &'static str, &'static str);
 
@@ -15,6 +17,13 @@ const ATTITUDES: &[(&str, &str)] = &[
     ("留心", "大意"),
     ("看护", "撇下"),
     ("相助", "袖手"),
+    ("放心", "担心"),
+    ("关心", "冷漠"),
+    ("理会", "忽略"),
+    ("坚持", "退缩"),
+    ("勤快", "偷懒"),
+    ("镇定", "慌忙"),
+    ("主动", "旁观"),
 ];
 
 const LESSONS: &[Story] = &[
@@ -69,9 +78,27 @@ pub(super) struct ReviewOrgan3(PureSensoryOrgan3);
 impl ReviewOrgan3 {
     fn with_lessons(mut affect: PureSensoryOrgan3) -> Self {
         for &(positive, negative) in ATTITUDES {
-            // Do not overwrite established coordinates or their learned opposites.
-            if !affect.polarity.contains_key(positive) && !affect.polarity.contains_key(negative) {
-                affect.teach_bipolar_pair(positive, negative);
+            // Add only unseen poles; a word can already have a different teacher pair.
+            let p = affect.get_polarity(positive);
+            let n = affect.get_polarity(negative);
+            if p < 0. || n > 0. {
+                continue;
+            }
+            if p == 0. {
+                affect.polarity.entry(positive.into()).or_insert(1.);
+            }
+            if n == 0. {
+                affect.polarity.entry(negative.into()).or_insert(-1.);
+            }
+            if !affect.opposite_pair.contains_key(positive)
+                && !affect.opposite_pair.contains_key(negative)
+            {
+                affect
+                    .opposite_pair
+                    .insert(positive.into(), negative.into());
+                affect
+                    .opposite_pair
+                    .insert(negative.into(), positive.into());
             }
         }
         Self(affect)
@@ -91,7 +118,14 @@ impl ReviewOrgan3 {
             .filter(|(w, _)| !original.polarity.contains_key(*w))
             .map(|(w, p)| (w.as_str(), format!("{p:+.3}")))
             .collect::<BTreeMap<_, _>>();
-        println!("[ReviewOrgan3] corpus +{p}/-{n}; all new polarities {additions:?}");
+        println!("[ReviewOrgan3] corpus +{p}/-{n}");
+        for (label, sign) in [("positive", '+'), ("negative", '-')] {
+            let signed = additions
+                .iter()
+                .filter(|(_, p)| p.starts_with(sign))
+                .collect::<BTreeMap<_, _>>();
+            println!("[ReviewOrgan3 {label}] {signed:?}");
+        }
         println!(
             "[ReviewOrgan3] neutral={}/24, both exact and sentence strictly IEEE +0.0",
             model.neutral()?
@@ -253,7 +287,38 @@ impl Trace {
     }
 }
 
-fn features(tagger: &Jieba, affect: &ReviewOrgan3, passage: &str, hypothesis: &str) -> Keys {
+fn antecedent_weights(seen: [Option<(usize, f64)>; 2], turn: usize, p: f64) -> [f64; 2] {
+    let sites = seen.iter().flatten().count();
+    let strongest = seen
+        .iter()
+        .flatten()
+        .map(|&(_, prev)| p * prev)
+        .fold(0., f64::max);
+    seen.map(|site| {
+        site.map_or(0., |(at, prev)| {
+            let proximity = 1. / (turn - at) as f64;
+            let resonance = p * prev;
+            let aligned = 1. + resonance.max(0.);
+            // With corroborated alignment elsewhere, a disagreeing recent observer
+            // loses the proximity advantage. With no corroboration keep recency.
+            let inhibition = if sites > 1 && strongest > 0. {
+                1. / (1. + (-resonance).max(0.) / strongest)
+            } else {
+                1.
+            };
+            let distance = if sites > 1 && strongest > 0. {
+                proximity.sqrt()
+            } else {
+                proximity
+            };
+            ((distance + resonance.max(0.)) * aligned * inhibition)
+                .max(0.)
+                .powi(2)
+        })
+    })
+}
+
+fn features(tagger: &Jieba, affect: &ReviewOrgan3, passage: &str, hypothesis: &str) -> ReadingKeys {
     let query = tagger.tag(hypothesis, true);
     let query_front = front(&query);
     let prefix = initial_entity(&query)
@@ -303,12 +368,7 @@ fn features(tagger: &Jieba, affect: &ReviewOrgan3, passage: &str, hypothesis: &s
                 Some((0, bound))
             } else if actor.is_some_and(pronoun) {
                 // Compare prior actors in a two-site local attention pool, never the whole passage.
-                let weights = seen.map(|entry| {
-                    entry.map_or(0., |(at, prev)| {
-                        let proximity = 1. / (turn - at) as f64;
-                        (proximity + (p * prev).max(0.)).powi(2)
-                    })
-                });
+                let weights = antecedent_weights(seen, turn, p);
                 let total = weights.iter().sum::<f64>();
                 if total > 0. {
                     for (side, w) in weights.into_iter().enumerate() {
@@ -356,8 +416,14 @@ fn features(tagger: &Jieba, affect: &ReviewOrgan3, passage: &str, hypothesis: &s
     }
     let first = matched.first.unwrap_or_default();
     let other = contrast.last;
-    // Four 3D keys: binding, subject trajectory, subject/contrast/hypothesis resonance,
-    // and isolated action evidence. No sign or match is itself the classification.
+    // Local 3D keys: binding, subject trajectory, subject/contrast/hypothesis resonance,
+    // isolated action evidence and grammatical scope. No key sets the label.
+    let universal = f64::from(
+        ["一直", "始终", "一贯", "从不", "从未"]
+            .iter()
+            .any(|word| hypothesis.contains(word)),
+    );
+    let reversal = (-first * matched.last).max(0.);
     [
         binding.map(|v| 0.3 * v),
         [
@@ -375,13 +441,130 @@ fn features(tagger: &Jieba, affect: &ReviewOrgan3, passage: &str, hypothesis: &s
             contrast.overlap,
             matched.overlap - contrast.overlap,
         ],
+        [universal, reversal, universal * reversal],
     ]
+}
+
+type ReadingKeys = Keys<5>;
+
+#[derive(Clone)]
+struct ResidualCell {
+    query: [ReadingKeys; 3],
+    bias: [f64; 3],
+    output: [[f64; 3]; 2],
+}
+
+impl ResidualCell {
+    fn new() -> Self {
+        let mut rng = FastRng::new(0x401405);
+        Self {
+            query: std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| 0.45 * rng.next_normal()))
+            }),
+            bias: [0.25; 3],
+            output: std::array::from_fn(|_| std::array::from_fn(|_| 0.15 * rng.next_normal())),
+        }
+    }
+
+    fn preactivation(&self, x: &ReadingKeys) -> [f64; 3] {
+        std::array::from_fn(|i| {
+            self.bias[i]
+                + self.query[i]
+                    .iter()
+                    .zip(x)
+                    .map(|(&q, &k)| dot3(q, k))
+                    .sum::<f64>()
+        })
+    }
+
+    fn scores(&self, x: &ReadingKeys, base: [f64; 2]) -> [f64; 2] {
+        let h = self.preactivation(x).map(|z| z.max(0.).powi(2));
+        std::array::from_fn(|i| base[i] + dot3(h, self.output[i]))
+    }
+
+    fn gradient(&self, x: &ReadingKeys, base: [f64; 2], label: usize) -> (f64, Self, ReadingKeys) {
+        let z = self.preactivation(x);
+        let h = z.map(|v| v.max(0.).powi(2));
+        let scores = self.scores(x, base);
+        let mut loss = 0.;
+        let mut ds = [0.; 2];
+        for c in 0..2 {
+            let sign = if c == label { 1. } else { -1. };
+            let margin = sign * scores[c];
+            loss += (-margin).max(0.) + (-margin.abs()).exp().ln_1p();
+            ds[c] = -sign / (1. + margin.exp());
+        }
+        let bias = std::array::from_fn(|i| {
+            2. * z[i].max(0.) * (ds[0] * self.output[0][i] + ds[1] * self.output[1][i])
+        });
+        let query = std::array::from_fn(|i| x.map(|k| k.map(|v| bias[i] * v)));
+        let output = ds.map(|a| h.map(|v| a * v));
+        let dx = std::array::from_fn(|k| {
+            std::array::from_fn(|j| (0..3).map(|i| bias[i] * self.query[i][k][j]).sum())
+        });
+        (
+            loss,
+            Self {
+                query,
+                bias,
+                output,
+            },
+            dx,
+        )
+    }
+
+    fn parameters(&self) -> impl Iterator<Item = &f64> {
+        self.query
+            .iter()
+            .flatten()
+            .flatten()
+            .chain(&self.bias)
+            .chain(self.output.iter().flatten())
+    }
+
+    fn parameters_mut(&mut self) -> impl Iterator<Item = &mut f64> {
+        self.query
+            .iter_mut()
+            .flatten()
+            .flatten()
+            .chain(&mut self.bias)
+            .chain(self.output.iter_mut().flatten())
+    }
+
+    fn step(&mut self, x: &ReadingKeys, base: [f64; 2], label: usize) {
+        let (_, gradient, _) = self.gradient(x, base, label);
+        for (p, g) in self.parameters_mut().zip(gradient.parameters()) {
+            *p -= 0.035 * g;
+        }
+    }
+
+    fn gradient_error(&self, x: &ReadingKeys, base: [f64; 2], label: usize) -> f64 {
+        let (_, grad, dx) = self.gradient(x, base, label);
+        let loss = |cell: &Self, x: &ReadingKeys| cell.gradient(x, base, label).0;
+        let mut worst: f64 = 0.;
+        for (i, g) in grad.parameters().enumerate() {
+            let (mut plus, mut minus) = (self.clone(), self.clone());
+            *plus.parameters_mut().nth(i).unwrap() += EPS;
+            *minus.parameters_mut().nth(i).unwrap() -= EPS;
+            worst = worst.max(error(*g, loss(&plus, x), loss(&minus, x)));
+        }
+        for (i, key) in dx.iter().enumerate() {
+            for (j, g) in key.iter().enumerate() {
+                let (mut plus, mut minus) = (*x, *x);
+                plus[i][j] += EPS;
+                minus[i][j] -= EPS;
+                worst = worst.max(error(*g, loss(self, &plus), loss(self, &minus)));
+            }
+        }
+        worst
+    }
 }
 
 pub(crate) struct ReviewReading {
     organ: ReviewOrgan3,
     tagger: Jieba,
-    head: LocalHead<2>,
+    head: LocalHead<2, 5>,
+    residual: ResidualCell,
 }
 
 impl ReviewReading {
@@ -395,6 +578,7 @@ impl ReviewReading {
             organ,
             tagger,
             head: LocalHead::new(0x4014),
+            residual: ResidualCell::new(),
         };
         let encode = |&(s, yes, no): &Story| [(model.keys(s, yes), 1), (model.keys(s, no), 0)];
         let rows = original
@@ -403,14 +587,14 @@ impl ReviewReading {
             .flat_map(encode)
             .collect::<Vec<_>>();
         let development = dev.iter().flat_map(encode).collect::<Vec<_>>();
-        let count = |head: &LocalHead<2>, rows: &[(Keys, usize)]| {
+        let count = |predict: &dyn Fn(&ReadingKeys) -> usize, rows: &[(ReadingKeys, usize)]| {
             let mut counts = [0; 2];
             for (k, gold) in rows {
-                counts[*gold] += usize::from(head.predict(k) == *gold);
+                counts[*gold] += usize::from(predict(k) == *gold);
             }
             counts
         };
-        let initial = count(&model.head, &development);
+
         // Bounded streaming rehearsal: only mistakes or small-margin lessons can write.
         for _ in 0..128 {
             let mut writes = 0;
@@ -426,17 +610,40 @@ impl ReviewReading {
                 break;
             }
         }
-        println!("[Review-C14 curriculum] {:?}/{} per label; independent dev TN/TP {initial:?} → {:?}/{}",
-            count(&model.head,&rows), rows.len()/2, count(&model.head,&development), dev.len());
+        let base_train = count(&|k| model.head.predict(k), &rows);
+        let base_dev = count(&|k| model.head.predict(k), &development);
+        let sealed = model.head.bits().collect::<Vec<_>>();
+        let replay = rows
+            .iter()
+            .map(|(x, label)| (x, model.head.scores(x), *label))
+            .collect::<Vec<_>>();
+        // The new cell alone replays unresolved margins; the old cell is read-only.
+        for _ in 0..1536 {
+            let mut writes = 0;
+            for &(x, base, label) in &replay {
+                let scores = model.residual.scores(x, base);
+                if scores[label] - scores[1 - label] < 1.5 {
+                    model.residual.step(x, base, label);
+                    writes += 1;
+                }
+            }
+            if writes == 0 {
+                break;
+            }
+        }
+        assert!(model.head.bits().eq(sealed));
+        let predict = |k: &ReadingKeys| winner(model.scores(k));
+        println!("[Review-C14 curriculum] TN/TP {base_train:?} → {:?}/{} per label; independent dev {base_dev:?} → {:?}/{}; base-cell drift=0",
+            count(&predict,&rows), rows.len()/2, count(&predict,&development), dev.len());
         model
     }
 
-    pub(crate) fn keys(&self, text: &str, query: &str) -> Keys {
+    pub(crate) fn keys(&self, text: &str, query: &str) -> ReadingKeys {
         features(&self.tagger, &self.organ, text, query)
     }
 
-    pub(crate) fn scores(&self, x: &Keys) -> [f64; 2] {
-        self.head.scores(x)
+    pub(crate) fn scores(&self, x: &ReadingKeys) -> [f64; 2] {
+        self.residual.scores(x, self.head.scores(x))
     }
 
     pub(crate) fn neutral(&self) -> Result<usize, String> {
@@ -445,7 +652,10 @@ impl ReviewReading {
 
     pub(super) fn bits(&self) -> (Vec<u64>, BTreeMap<String, u64>, BTreeMap<String, String>) {
         (
-            self.head.bits().collect(),
+            self.head
+                .bits()
+                .chain(self.residual.parameters().map(|p| p.to_bits()))
+                .collect(),
             self.organ
                 .0
                 .polarity
@@ -471,7 +681,11 @@ pub(super) fn gradient_error() -> f64 {
         "小李起初敷衍。她后来学会负责。",
         "小李并非一直敷衍",
     );
-    LocalHead::<2>::new(19).gradient_error(&x, 1)
+    let base = LocalHead::<2, 5>::new(19);
+    let mut cell = ResidualCell::new();
+    cell.step(&x, base.scores(&x), 1);
+    base.gradient_error(&x, 1)
+        .max(cell.gradient_error(&x, base.scores(&x), 1))
 }
 
 #[cfg(test)]
@@ -505,6 +719,38 @@ mod tests {
         let a = features(&tagger, &organ, story, "眠璞乐于整理纸盒");
         let b = features(&tagger, &organ, story, "隅翡乐于整理纸盒");
         assert!(a[0][0] > b[0][0] && a[0][1] < b[0][1]);
+    }
+
+    #[test]
+    fn a_contradicting_recent_observer_does_not_capture_pronoun() {
+        let sites = [Some((1, 0.5)), Some((2, -0.5))];
+        let by_attitude = antecedent_weights(sites, 3, 0.5);
+        assert!(by_attitude[0] > by_attitude[1]);
+        let only_recent = antecedent_weights(sites, 3, 0.0);
+        assert!(only_recent[1] > only_recent[0]);
+        let organ = ReviewOrgan3::with_lessons(PureSensoryOrgan3::new());
+        let tagger = Jieba::new();
+        let a = features(
+            &tagger,
+            &organ,
+            "小王主动。小李旁观。她继续负责。",
+            "小王主动",
+        );
+        assert!(a[0][2] > 0.15, "{a:?}");
+    }
+
+    #[test]
+    fn temporal_quantifier_exposes_a_reversal_without_setting_the_label() {
+        let organ = ReviewOrgan3::with_lessons(PureSensoryOrgan3::new());
+        let tagger = Jieba::new();
+        let text = "小王起初负责。小王后来敷衍。";
+        let universal = features(&tagger, &organ, text, "小王始终负责");
+        let later = features(&tagger, &organ, text, "小王后来负责");
+        assert!(
+            universal[4][1] > 0. && universal[4][2] > 0.,
+            "{universal:?}"
+        );
+        assert_eq!(later[4][2], 0.);
     }
 
     #[test]

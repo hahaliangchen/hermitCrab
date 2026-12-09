@@ -156,6 +156,7 @@ struct Evidence {
     positive: usize,
     negative: usize,
     books: BTreeSet<usize>,
+    by_sign: [BTreeSet<usize>; 2],
 }
 
 fn add_observation(
@@ -175,6 +176,7 @@ fn add_observation(
             _ => return,
         }
         row.books.insert(book);
+        row.by_sign[usize::from(vote == 1)].insert(book);
     }
 }
 
@@ -200,6 +202,30 @@ pub(crate) fn grow_review_attitudes<'a>(
     corpus: impl IntoIterator<Item = (usize, usize, &'a str)>,
 ) -> (usize, usize) {
     propagate(organ, jieba, corpus, true)
+}
+
+fn balanced_polarity(row: &Evidence, anchors: [usize; 2], documents: usize) -> Option<f64> {
+    let prior = anchors.map(|n| (n + 1) as f64 / (documents + 2) as f64);
+    let counts = [row.negative, row.positive];
+    let rate = std::array::from_fn::<_, 2, _>(|i| counts[i] as f64 / prior[i]);
+    let side = usize::from(rate[1] > rate[0]);
+    let n = counts[side];
+    let total = rate.iter().sum::<f64>();
+    // Require two actual independent sources even for the rarest polarity.
+    // Compare normalized evidence against expected co-occurrence, not against
+    // a coverage percentage determined by the most numerous anchor class.
+    let lift = rate[side] / row.documents as f64;
+    let consistency = (rate[side] - rate[1 - side]) / total;
+    if n < 2
+        || row.by_sign[side].len() < 2
+        || lift < 2.5
+        || consistency < 0.8
+        || n * 4 < counts[1 - side] * 5
+    {
+        return None;
+    }
+    let shrinkage = n as f64 / (n + 5) as f64;
+    Some(if side == 1 { 0.5 } else { -0.5 } * shrinkage * consistency)
 }
 
 fn propagate<'a>(
@@ -246,9 +272,9 @@ fn propagate<'a>(
                 continue;
             }
             let row = candidates.entry(word).or_default();
-            // Learn adjectival readings, not generic actions or nouns. Check other
-            // readings of the same surface form across the entire corpus below.
-            if matches!(tag, "a" | "an") {
+            // The review corpus may also attest stable action predicates. Reject
+            // forms that commonly serve as nouns or grammatical particles.
+            if matches!(tag, "a" | "an") || (grouped && matches!(tag, "v" | "vi" | "vd")) {
                 row.1.insert(sign);
             } else {
                 row.0 = true;
@@ -283,14 +309,19 @@ fn propagate<'a>(
             / (2 + corpus_documents.len()) as f64;
         let lift = row.positive.max(row.negative) as f64 / (row.documents as f64 * dominant_prior);
         // Independent books, repeated agreement, low sign variance and minimum evidence coverage.
-        if votes >= 2
+        let legacy = votes >= 2
             && row.books.len() >= 2
             && votes * 12 >= row.documents
             && lift >= 1.5
             && row.qualified * 5 >= row.documents * 4
-            && net.abs() >= 0.8 * votes as f64
-        {
-            let polarity = 0.5 * net / (votes as f64 + 5.0);
+            && net.abs() >= 0.8 * votes as f64;
+        let polarity = if grouped {
+            balanced_polarity(&row, anchor_documents, corpus_documents.len())
+                .filter(|_| row.qualified * 5 >= row.documents * 4)
+        } else {
+            legacy.then_some(0.5 * net / (votes as f64 + 5.0))
+        };
+        if let Some(polarity) = polarity {
             organ.polarity.insert(word.clone(), polarity);
             learned.push((word, polarity, votes, row.documents));
         }
@@ -432,6 +463,46 @@ mod tests {
         assert_eq!(audit_neutral(&organ).unwrap(), NEUTRAL_AUDIT_WORDS.len());
         organ.polarity.insert(NEUTRAL_AUDIT_WORDS[0].into(), 0.001);
         assert!(audit_neutral(&organ).is_err());
+    }
+
+    #[test]
+    fn review_propagation_keeps_rare_negative_evidence_and_neutrals() {
+        let jieba = Jieba::new();
+        let mut organ = PureSensoryOrgan3::new();
+        organ.teach_bipolar_pair("喜欢", "讨厌");
+        let corpus = (0..32)
+            .map(|i| (2, i, "我喜欢这里的天气。"))
+            .chain((0..100).map(|i| (3, i, "桌上放了两张纸。")))
+            .chain([
+                (0, 1, "我喜欢这里，心情非常愉快。"),
+                (1, 1, "我喜欢这里，大家玩得十分愉快。"),
+                (0, 2, "我讨厌这样，心情很沉重。"),
+                (1, 2, "我讨厌这样，今天觉得沉重。"),
+            ]);
+        let (p, n) = grow_review_attitudes(&mut organ, &jieba, corpus);
+        assert!(p > 0 && n > 0, "{p}/{n}");
+        assert!(organ.get_polarity("愉快") > 0.);
+        assert!(organ.get_polarity("沉重") < 0.);
+        assert_eq!(audit_neutral(&organ).unwrap(), 24);
+        assert_eq!(organ.get_polarity("讨厌").to_bits(), (-1.0_f64).to_bits());
+    }
+
+    #[test]
+    fn balancing_cannot_reverse_raw_evidence_or_replace_independent_sources() {
+        let mut row = Evidence {
+            documents: 5,
+            qualified: 5,
+            negative: 2,
+            positive: 3,
+            by_sign: [BTreeSet::from([0, 1]), BTreeSet::from([0, 1])],
+            ..Default::default()
+        };
+        assert!(balanced_polarity(&row, [2, 60], 100).is_none());
+        row.positive = 0;
+        row.by_sign[0] = BTreeSet::from([0]);
+        assert!(balanced_polarity(&row, [2, 60], 100).is_none());
+        row.by_sign[0].insert(1);
+        assert!(balanced_polarity(&row, [2, 60], 100).unwrap() < 0.);
     }
 
     #[test]

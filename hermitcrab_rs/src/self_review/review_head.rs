@@ -1,14 +1,14 @@
-//! Shared zero-Softmax local head. An input is four independent 3D keys.
+//! Shared zero-Softmax local head. Each input slot is an independent 3D key.
 use crate::math3d::{dot3, FastRng};
 
-pub(super) type Keys = [[f64; 3]; 4];
+pub(super) type Keys<const S: usize = 4> = [[f64; 3]; S];
 
 #[derive(Clone)]
-pub(super) struct LocalHead<const N: usize> {
-    query: [Keys; N],
+pub(super) struct LocalHead<const N: usize, const S: usize = 4> {
+    query: [Keys<S>; N],
 }
 
-impl<const N: usize> LocalHead<N> {
+impl<const N: usize, const S: usize> LocalHead<N, S> {
     pub fn new(seed: u64) -> Self {
         let mut rng = FastRng::new(seed);
         Self {
@@ -24,27 +24,27 @@ impl<const N: usize> LocalHead<N> {
         z + z.max(0.).powi(2) - (-z).max(0.).powi(2)
     }
 
-    pub fn scores(&self, x: &Keys) -> [f64; N] {
+    pub fn scores(&self, x: &Keys<S>) -> [f64; N] {
         self.query
             .each_ref()
             .map(|qs| qs.iter().zip(x).map(|(&q, &k)| Self::pair(q, k)).sum())
     }
 
-    pub fn predict(&self, x: &Keys) -> usize {
+    pub fn predict(&self, x: &Keys<S>) -> usize {
         winner(self.scores(x))
     }
 
-    pub fn gradient(&self, x: &Keys, label: usize) -> (f64, [Keys; N], Keys) {
+    pub fn gradient(&self, x: &Keys<S>, label: usize) -> (f64, [Keys<S>; N], Keys<S>) {
         let scores = self.scores(x);
-        let mut dx = [[0.; 3]; 4];
-        let mut dq = [[[0.; 3]; 4]; N];
+        let mut dx = [[0.; 3]; S];
+        let mut dq = [[[0.; 3]; S]; N];
         let mut loss = 0.;
         for c in 0..N {
             let sign = if c == label { 1. } else { -1. };
             let margin = sign * scores[c];
             loss += (-margin).max(0.) + (-margin.abs()).exp().ln_1p();
             let ds = -sign / (1. + margin.exp());
-            for s in 0..4 {
+            for s in 0..S {
                 let dp = ds * (1. + 2. * dot3(self.query[c][s], x[s]).abs());
                 for i in 0..3 {
                     dq[c][s][i] = dp * x[s][i];
@@ -55,7 +55,7 @@ impl<const N: usize> LocalHead<N> {
         (loss, dq, dx)
     }
 
-    pub fn step(&mut self, grad: [Keys; N], rate: f64) {
+    pub fn step(&mut self, grad: [Keys<S>; N], rate: f64) {
         for (q, g) in self
             .query
             .iter_mut()
@@ -71,11 +71,11 @@ impl<const N: usize> LocalHead<N> {
         self.query.iter().flatten().flatten().map(|p| p.to_bits())
     }
 
-    pub fn gradient_error(&self, x: &Keys, label: usize) -> f64 {
+    pub fn gradient_error(&self, x: &Keys<S>, label: usize) -> f64 {
         let (_, dq, dx) = self.gradient(x, label);
         let mut max = 0.0_f64;
         for c in 0..N {
-            for s in 0..4 {
+            for s in 0..S {
                 for i in 0..3 {
                     let mut plus = self.clone();
                     let mut minus = self.clone();
@@ -89,7 +89,7 @@ impl<const N: usize> LocalHead<N> {
                 }
             }
         }
-        for s in 0..4 {
+        for s in 0..S {
             for i in 0..3 {
                 let mut plus = *x;
                 let mut minus = *x;

@@ -1,10 +1,10 @@
 //! Independent learned operator routes over number-anchored, isolated clauses.
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::school_grade1::{add3, scale3, tokenize_school_text};
+use crate::school_grade1::{add3, is_cjk, scale3, tokenize_school_text};
 use crate::school_grade4::number_spans;
 
-use super::review_head::{error, Keys, LocalHead, EPS};
+use super::review_head::{error, winner, Keys, LocalHead, EPS};
 
 pub(crate) type Problem = (&'static str, usize, Option<usize>);
 
@@ -64,6 +64,41 @@ struct Views<'a> {
     first: [&'a str; 2],
     delta: &'a str,
     tail: &'a str,
+    units: [f64; 3],
+}
+
+fn dimension_slots(raw: &str, nums: &[std::ops::Range<usize>]) -> [f64; 3] {
+    let unit = |i: usize| {
+        nums.get(i)
+            .and_then(|span| raw[span.end..].trim_start().chars().next())
+            .filter(|&c| is_cjk(c))
+    };
+    let [a, b, c] = [unit(0), unit(1), unit(2)];
+    [(a, b), (a, c), (b, c)].map(|(x, y)| f64::from(x.is_some() && x == y))
+}
+
+// A small, generic classroom signal. The routes learn how much it matters;
+// an unseen expression contributes zero and is still handled by other keys.
+const CHANGE_PAIRS: &[(&str, &str)] = &[
+    ("增加", "减少"),
+    ("加上", "减去"),
+    ("添上", "拿走"),
+    ("补上", "扣去"),
+    ("多出", "少了"),
+    ("收入", "支出"),
+    ("得到", "用去"),
+    ("一共", "还剩"),
+    ("总计", "剩余"),
+];
+
+fn signed_change(text: &str) -> f64 {
+    let (p, n) = CHANGE_PAIRS.iter().fold((0., 0.), |(p, n), (up, down)| {
+        (
+            p + f64::from(text.contains(up)),
+            n + f64::from(text.contains(down)),
+        )
+    });
+    (p - n) / (1. + p + n)
 }
 
 fn views(raw: &str) -> Option<Views<'_>> {
@@ -103,6 +138,7 @@ fn views(raw: &str) -> Option<Views<'_>> {
             first,
             delta: "",
             tail: "",
+            units: [0.; 3],
         });
     };
     let c = c.unwrap().max(b_end);
@@ -117,6 +153,7 @@ fn views(raw: &str) -> Option<Views<'_>> {
         first,
         delta: raw[c..delta_end].trim(),
         tail,
+        units: dimension_slots(raw, &nums),
     })
 }
 
@@ -130,6 +167,12 @@ fn words(input: &str) -> BTreeSet<String> {
 type Terms = [BTreeSet<String>; 4];
 
 impl Views<'_> {
+    fn conditions(&self, first: [f64; 3]) -> [[f64; 3]; 3] {
+        let delta = signed_change(self.delta);
+        let tail = signed_change(self.tail);
+        [self.units, first, [delta, tail, (delta + tail) * 0.5]]
+    }
+
     fn setup(&self) -> Terms {
         let a = words(self.first[0]);
         let b = words(self.first[1]);
@@ -151,13 +194,15 @@ impl Views<'_> {
 }
 
 #[derive(Clone)]
-struct Route {
-    head: LocalHead<3>,
+struct Route<const S: usize> {
+    head: LocalHead<3, S>,
     words: [BTreeMap<String, [f64; 3]>; 4],
     attenuation: [f64; 4],
 }
 
-impl Route {
+type RouteBits = (Vec<u64>, [BTreeMap<String, [u64; 3]>; 4]);
+
+impl<const S: usize> Route<S> {
     fn new(seed: u64, attenuation: [f64; 4]) -> Self {
         Self {
             head: LocalHead::new(seed),
@@ -166,10 +211,14 @@ impl Route {
         }
     }
 
-    fn keys(&self, terms: &Terms) -> (Keys, [f64; 4]) {
+    fn keys(&self, terms: &Terms, conditions: &[[f64; 3]]) -> (Keys<S>, [f64; 4]) {
         let scales =
             std::array::from_fn(|i| self.attenuation[i] / (terms[i].len().max(1) as f64).sqrt());
+        debug_assert_eq!(S, 4 + conditions.len());
         let keys = std::array::from_fn(|i| {
+            if i >= 4 {
+                return conditions[i - 4];
+            }
             let sum = terms[i]
                 .iter()
                 .filter_map(|t| self.words[i].get(t))
@@ -180,12 +229,12 @@ impl Route {
         (keys, scales)
     }
 
-    fn scores(&self, terms: &Terms) -> [f64; 3] {
-        self.head.scores(&self.keys(terms).0)
+    fn scores(&self, terms: &Terms, conditions: &[[f64; 3]]) -> [f64; 3] {
+        self.head.scores(&self.keys(terms, conditions).0)
     }
 
-    fn step(&mut self, terms: &Terms, label: usize) {
-        let (x, scales) = self.keys(terms);
+    fn step(&mut self, terms: &Terms, conditions: &[[f64; 3]], label: usize) {
+        let (x, scales) = self.keys(terms, conditions);
         let (_, dq, dx) = self.head.gradient(&x, label);
         for i in 0..4 {
             for term in &terms[i] {
@@ -196,14 +245,14 @@ impl Route {
         self.head.step(dq, 0.04);
     }
 
-    fn fit(&mut self, data: &[(Terms, usize)]) -> usize {
+    fn fit<const C: usize>(&mut self, data: &[(Terms, [[f64; 3]; C], usize)]) -> usize {
         // Online residual writes: only the active route and active words are updated.
         for _ in 0..120 {
             let mut changes = 0;
-            for (terms, label) in data {
-                let score = self.scores(terms);
+            for (terms, keys, label) in data {
+                let score = self.scores(terms, keys);
                 if (0..3).any(|j| j != *label && score[*label] - score[j] < 1.5) {
-                    self.step(terms, *label);
+                    self.step(terms, keys, *label);
                     changes += 1;
                 }
             }
@@ -212,11 +261,11 @@ impl Route {
             }
         }
         data.iter()
-            .filter(|(terms, label)| super::review_head::winner(self.scores(terms)) == *label)
+            .filter(|(terms, keys, label)| winner(self.scores(terms, keys)) == *label)
             .count()
     }
 
-    fn bits(&self) -> (Vec<u64>, [BTreeMap<String, [u64; 3]>; 4]) {
+    fn bits(&self) -> RouteBits {
         (
             self.head
                 .bits()
@@ -230,11 +279,11 @@ impl Route {
         )
     }
 
-    fn gradient_error(&self, terms: &Terms, label: usize) -> f64 {
-        let (x, scales) = self.keys(terms);
+    fn gradient_error(&self, terms: &Terms, conditions: &[[f64; 3]], label: usize) -> f64 {
+        let (x, scales) = self.keys(terms, conditions);
         let mut worst = self.head.gradient_error(&x, label);
         let (_, _, dx) = self.head.gradient(&x, label);
-        let loss = |r: &Self| r.head.gradient(&r.keys(terms).0, label).0;
+        let loss = |r: &Self| r.head.gradient(&r.keys(terms, conditions).0, label).0;
         for i in 0..4 {
             for term in &terms[i] {
                 for j in 0..3 {
@@ -251,8 +300,8 @@ impl Route {
 }
 
 pub(crate) struct ReviewMath {
-    first: Route,
-    second: Route,
+    first: Route<4>,
+    second: Route<7>,
 }
 
 fn validate(rows: impl IntoIterator<Item = Problem>) -> Result<(), &'static str> {
@@ -278,6 +327,11 @@ pub(crate) fn training_problems<'a>(
         .chain(division.iter().map(|&(raw, _)| (raw, 2, None)))
 }
 
+fn one_hot(scores: [f64; 3]) -> [f64; 3] {
+    let op = winner(scores);
+    std::array::from_fn(|i| f64::from(i == op))
+}
+
 impl ReviewMath {
     pub(super) fn teach(
         problems: &[Problem],
@@ -285,20 +339,27 @@ impl ReviewMath {
     ) -> Result<Self, &'static str> {
         let lessons = training_problems(problems, division);
         validate(lessons.clone())?;
-        let mut first = Vec::new();
-        let mut next = Vec::new();
-        for (raw, op, later) in lessons {
-            let v = views(raw).ok_or("missing number view")?;
-            first.push((v.setup(), op));
-            if let Some(op) = later {
-                next.push((v.change(), op));
-            }
-        }
+        let rows = lessons
+            .map(|(raw, op, later)| Ok((views(raw).ok_or("missing number view")?, op, later)))
+            .collect::<Result<Vec<_>, &'static str>>()?;
         let mut model = Self {
             first: Route::new(0x4016, [1., 1., 1., 0.8]),
-            second: Route::new(0x4017, [1., 0.75, 1., 0.12]),
+            second: Route::new(0x4017, [1., 0.75, 1., 0.05]),
         };
+        let first = rows
+            .iter()
+            .map(|(v, op, _)| (v.setup(), [], *op))
+            .collect::<Vec<_>>();
         let first_score = model.first.fit(&first);
+        let next = rows
+            .iter()
+            .filter_map(|(v, _, later)| {
+                let label = (*later)?;
+                // Use the sealed first route's prediction, not the teacher label.
+                let op = one_hot(model.first.scores(&v.setup(), &[]));
+                Some((v.change(), v.conditions(op), label))
+            })
+            .collect::<Vec<_>>();
         let second_score = model.second.fit(&next);
         println!("[Review-C16 curriculum] first={first_score}/{} second={second_score}/{}; quotient follow-ups=0",first.len(),next.len());
         Ok(model)
@@ -309,30 +370,30 @@ impl ReviewMath {
             return None;
         }
         let v = views(raw)?;
+        let first = self.first.scores(&v.setup(), &[]);
         Some([
-            self.first.scores(&v.setup()),
-            self.second.scores(&v.change()),
+            first,
+            self.second
+                .scores(&v.change(), &v.conditions(one_hot(first))),
         ])
     }
 
-    pub(super) fn bits(&self) -> [(Vec<u64>, [BTreeMap<String, [u64; 3]>; 4]); 2] {
+    pub(super) fn bits(&self) -> [RouteBits; 2] {
         [self.first.bits(), self.second.bits()]
     }
 }
 
 pub(super) fn gradient_error() -> f64 {
     let v = views("每架晾衣架有7根杆，摆了4架，又增添3根，一共多少根？").unwrap();
-    [
-        (v.setup(), 1, [1., 1., 1., 0.8]),
-        (v.change(), 0, [1., 0.75, 1., 0.12]),
-    ]
-    .into_iter()
-    .map(|(x, y, scale)| {
-        let mut r = Route::new(42, scale);
-        r.step(&x, y);
-        r.gradient_error(&x, y)
-    })
-    .fold(0., f64::max)
+    let mut first = Route::<4>::new(42, [1., 1., 1., 0.8]);
+    let mut second = Route::<7>::new(43, [1., 0.75, 1., 0.05]);
+    let (setup, change) = (v.setup(), v.change());
+    first.step(&setup, &[], 1);
+    let conditions = v.conditions([0.2, 0.7, 0.1]);
+    second.step(&change, &conditions, 0);
+    first
+        .gradient_error(&setup, &[], 1)
+        .max(second.gradient_error(&change, &conditions, 0))
 }
 
 #[cfg(test)]
@@ -348,6 +409,33 @@ mod tests {
         let a = views("用13盒各9个然后再拿来3个，总共有多少？").unwrap();
         assert_eq!(a.first[0], "用13盒各9");
         assert_eq!(a.delta, "个然后再拿来3个");
+    }
+
+    #[test]
+    fn unit_slots_are_positional_and_do_not_match_missing_units() {
+        let eq = |s| views(s).unwrap().units;
+        assert_eq!(eq("有1枚，摆了2匣，另有3 枚。"), [0., 1., 0.]);
+        assert_eq!(eq("有1袋，另有2袋，放成3组。"), [1., 0., 0.]);
+        assert_eq!(eq("有1匣，拿来2袋，又摆3袋。"), [0., 0., 1.]);
+        assert_eq!(eq("有1，拿来2，合成3。"), [0.; 3]);
+        assert_eq!(eq("有1.2枚，拿来2袋，再用3枚。"), [0., 1., 0.]);
+    }
+
+    #[test]
+    fn cascade_reads_only_the_predicted_first_operator_and_local_change() {
+        let a = views("纸船有6组，每组4只，又增加3只，还剩多少只？").unwrap();
+        assert_eq!(a.conditions([0., 1., 0.])[1], [0., 1., 0.]);
+        assert_eq!(a.conditions([0., 0., 1.])[1], [0., 0., 1.]);
+        assert_eq!(a.conditions([0., 1., 0.])[2], [0.5, -0.5, 0.]);
+        let trained = ReviewMath::teach(&[], &[]).unwrap();
+        let base = "每架放6盆，摆了4架，";
+        let add = format!("{base}再加上3盆，一共有多少盆？");
+        let sub = format!("{base}另减少3盆，还剩多少盆？");
+        let a = trained.route(&add).unwrap();
+        let b = trained.route(&sub).unwrap();
+        assert_eq!(a[0], b[0]);
+        assert_eq!(winner(a[1]), 0);
+        assert_eq!(winner(b[1]), 2);
     }
 
     #[test]

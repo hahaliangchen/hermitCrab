@@ -503,8 +503,9 @@ impl Grade4Frozen {
                 }
                 trace.extend(scores.map(f64::to_bits));
                 trace.extend([old as u64, new as u64]);
-                if verbose && new != gold {
-                    println!("[Review-C14 MISS] {s} => {query}: old={old} review={new} gold={gold}; keys={:?} scores={scores:?}",keys[gold]);
+                if verbose {
+                    let mark = if new == gold { "OK" } else { "MISS" };
+                    println!("[Review-C14 {mark}] {s} => {query}: old={old} review={new} gold={gold}; keys={:?} scores={scores:?}",keys[gold]);
                 }
             }
         }
