@@ -206,13 +206,31 @@ impl ScienceCorpus {
             .iter()
             .enumerate()
             .map(|(i, (book, line))| (100 + *book, offset + i, line.as_str()));
+        let baike_path = "data/chinese_open/baike_qa2019/baike_qa_train.json";
+        let baike_file = std::fs::File::open(baike_path)?;
+        let mut baike_answers = Vec::<(usize, String)>::new();
+        for (record, line) in std::io::BufRead::lines(std::io::BufReader::new(baike_file))
+            .take(10_000)
+            .enumerate()
+        {
+            let line = line?;
+            let value: serde_json::Value = serde_json::from_str(&line)?;
+            if let Some(answer) = value.get("answer").and_then(|v| v.as_str()) {
+                baike_answers.push((record, answer.to_owned()));
+            }
+        }
         println!(
-            "[PHYS corpus] existing rooms={} extra grade5 windows={}",
+            "[PHYS corpus] existing rooms={} extra grade5 windows={} baike answers={}",
             offset,
-            grade5.len()
+            grade5.len(),
+            baike_answers.len()
         );
+        let baike_base = offset + grade5.len();
+        let baike = baike_answers
+            .iter()
+            .map(|(record, answer)| (300, baike_base + *record, answer.as_str()));
         Ok(super::physical_sensory::PhysicalSensoryOrgan::observe(
-            first.chain(extra),
+            first.chain(extra).chain(baike),
         ))
     }
 

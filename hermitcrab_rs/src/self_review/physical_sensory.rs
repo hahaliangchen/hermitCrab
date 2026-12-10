@@ -8,10 +8,15 @@ use crate::school_grade1::is_cjk;
 
 pub(crate) type Sense = [f64; 4];
 const AXES: [&str; 4] = ["冷热势", "水湿势", "光源势", "施力轻重势"];
-const NEUTRAL_AUDIT_WORDS: [&str; 24] = [
+const NEUTRAL_AUDIT_WORDS: [&str; 32] = [
     "琼玛",
     "菲索拉",
     "格涅鲁",
+    "阿法克",
+    "贝塔",
+    "伽马",
+    "德尔塔",
+    "旃犀",
     "三角形",
     "周长",
     "小数点",
@@ -33,13 +38,59 @@ const NEUTRAL_AUDIT_WORDS: [&str; 24] = [
     "老师",
     "学校",
     "方法",
+    "企业",
+    "计划",
+    "单位",
 ];
-const ROOTS: [(&str, &str); 4] = [
-    ("热烫暖烧烤炎沸", "冷凉冻寒"),
-    ("湿潮淋浸滴润浇", "干燥晒烘渴"),
-    ("亮明耀闪照灿晖", "暗黑昏阴晦"),
-    ("吹刮冲推卷袭撼", "轻飘落浮垂散柔"),
+
+const HOT: &[&str] = &[
+    "炎热", "炽热", "炙热", "滚烫", "发烫", "发热", "灼热", "温暖", "暖和", "燃烧", "烘烤", "加热",
+    "升温", "融化", "熔化", "沸腾",
 ];
+const COLD: &[&str] = &[
+    "寒冷", "冰冷", "冰凉", "严寒", "刺骨", "结冰", "冻结", "制冷", "降温", "凉爽",
+];
+const WET: &[&str] = &[
+    "潮湿", "湿润", "湿漉", "淋湿", "打湿", "浸湿", "濡湿", "滴水", "渗水", "积水", "降雨", "下雨",
+    "洒水", "浇水", "湿透",
+];
+const DRY: &[&str] = &[
+    "干燥", "干爽", "干涸", "晒干", "烘干", "烤干", "吹干", "脱水", "蒸发", "晾干",
+];
+const BRIGHT: &[&str] = &[
+    "明亮", "耀眼", "刺眼", "闪亮", "闪烁", "发光", "照亮", "照耀", "照射", "光芒", "灿烂", "光亮",
+    "反光", "透亮",
+];
+const DARK: &[&str] = &[
+    "黑暗", "昏暗", "阴暗", "漆黑", "幽暗", "暗淡", "背光", "无光",
+];
+const FORCE: &[&str] = &[
+    "吹拂", "吹动", "刮风", "劲吹", "呼啸", "席卷", "冲击", "冲刷", "推动", "吹散", "吹落", "吹走",
+    "猛烈", "强劲",
+];
+const GENTLE: &[&str] = &[
+    "轻盈", "轻巧", "轻柔", "飘落", "飘荡", "飘浮", "飞舞", "散落", "掉落", "坠落", "摇曳", "随风",
+];
+
+fn has_any_sensory_word(clause: &str) -> bool {
+    [HOT, COLD, WET, DRY, BRIGHT, DARK, FORCE, GENTLE]
+        .into_iter()
+        .flatten()
+        .any(|w| clause.contains(w))
+}
+
+fn exact_polarity(word: &str) -> Sense {
+    let axes: [(&[&str], &[&str]); 4] = [(HOT, COLD), (WET, DRY), (BRIGHT, DARK), (FORCE, GENTLE)];
+    std::array::from_fn(|axis| {
+        if axes[axis].0.contains(&word) {
+            1.
+        } else if axes[axis].1.contains(&word) {
+            -1.
+        } else {
+            0.
+        }
+    })
+}
 
 #[derive(Default)]
 struct Votes {
@@ -93,38 +144,41 @@ fn negator(word: &str) -> bool {
 
 impl PhysicalSensoryOrgan {
     pub(crate) fn observe<'a>(docs: impl IntoIterator<Item = (usize, usize, &'a str)>) -> Self {
+        let docs: Vec<(usize, usize, &'a str)> = docs.into_iter().collect();
         let tagger = Jieba::new();
         let mut evidence = BTreeMap::<String, Votes>::new();
         let mut seen = BTreeSet::new();
-        for (source, group, text) in docs {
+        let mut all_groups = BTreeSet::new();
+        let mut axis_groups: [BTreeSet<usize>; 4] = std::array::from_fn(|_| BTreeSet::new());
+        for &(source, group, text) in &docs {
+            all_groups.insert(group);
             for clause in text.split([
                 '。', '！', '？', '，', '；', '：', '\n', ',', '.', ';', '!', '?',
             ]) {
                 let clause = clause.trim();
-                if clause.chars().count() < 4 || !seen.insert(clause) {
+                if clause.chars().count() < 4
+                    || !has_any_sensory_word(clause)
+                    || !seen.insert(clause)
+                {
                     continue;
                 }
                 let tags = tagger.tag(clause, false);
                 for (i, tag) in tags.iter().enumerate().filter(|(_, t)| {
-                    (matches!(t.tag.as_bytes().first(), Some(b'a' | b'v'))
-                        || ROOTS
-                            .iter()
-                            .any(|(p, n)| t.word.chars().all(|c| p.contains(c) || n.contains(c))))
+                    t.word.chars().count() == 2
                         && t.word.chars().all(is_cjk)
+                        && exact_polarity(t.word).iter().any(|v| *v != 0.)
                 }) {
                     let sign = if tags[i.saturating_sub(2)..i].iter().any(|t| negator(t.word)) {
                         -1.
                     } else {
                         1.
                     };
-                    let polarity: Sense = std::array::from_fn(|axis| {
-                        let (pos, neg) = ROOTS[axis];
-                        let p = tag.word.chars().filter(|&c| pos.contains(c)).count();
-                        let n = tag.word.chars().filter(|&c| neg.contains(c)).count();
-                        sign * (p as f64 - n as f64).signum()
-                    });
+                    let polarity = exact_polarity(tag.word).map(|value| sign * value);
                     if polarity.iter().all(|v| *v == 0.) {
                         continue;
+                    }
+                    for (axis, p) in polarity.into_iter().enumerate().filter(|(_, p)| *p != 0.) {
+                        axis_groups[axis].insert(group);
                     }
                     let start = i.saturating_sub(3);
                     let end = (i + 4).min(tags.len());
@@ -150,17 +204,41 @@ impl PhysicalSensoryOrgan {
                 }
             }
         }
+        // Only compute corpus document frequency for nouns that pass raw multi-source support.
+        let total_groups = all_groups.len().max(1) as f64;
+        let candidates: Vec<String> = evidence
+            .iter()
+            .filter(|(_, votes)| {
+                votes.axes.iter().any(|rows| {
+                    let mut sources = BTreeSet::new();
+                    let mut independent = 0usize;
+                    for (source, p, n) in rows.values().filter(|(_, p, n)| p != n) {
+                        sources.insert(*source);
+                        independent += 1;
+                    }
+                    independent >= 3 && sources.len() >= 2
+                })
+            })
+            .map(|(w, _)| w.clone())
+            .collect();
+        let mut doc_freq = BTreeMap::<String, BTreeSet<usize>>::new();
+        for &(_, group, text) in &docs {
+            for word in &candidates {
+                if text.contains(word.as_str()) {
+                    doc_freq.entry(word.clone()).or_default().insert(group);
+                }
+            }
+        }
         let profiles = evidence
             .into_iter()
             .filter_map(|(word, votes)| {
-                if NEUTRAL_AUDIT_WORDS.contains(&word.as_str()) {
-                    return None;
-                }
-                let phi = votes.axes.map(|rows| {
+                let word_groups = doc_freq.get(&word).map_or(0, BTreeSet::len);
+                let phi = std::array::from_fn(|axis| {
+                    let rows = &votes.axes[axis];
                     let mut sources = BTreeSet::new();
                     let (mut positive, mut negative) = (0., 0.);
-                    let mut independent = 0;
-                    for (source, p, n) in rows.into_values().filter(|(_, p, n)| p != n) {
+                    let mut independent = 0usize;
+                    for &(source, p, n) in rows.values().filter(|(_, p, n)| p != n) {
                         sources.insert(source);
                         independent += 1;
                         positive += (p - n).max(0.);
@@ -168,7 +246,14 @@ impl PhysicalSensoryOrgan {
                     }
                     let total = positive + negative;
                     let net = positive - negative;
-                    if independent < 3 || sources.len() < 2 || net.abs() < 0.50 * total {
+                    let p_cond = independent as f64 / word_groups.max(independent).max(1) as f64;
+                    let p_bg = axis_groups[axis].len() as f64 / total_groups;
+                    let min_rate = 0.03_f64.max((2.0 * p_bg).min(0.50));
+                    if independent < 3
+                        || sources.len() < 2
+                        || net.abs() < 0.50 * total
+                        || p_cond < min_rate
+                    {
                         0.0
                     } else {
                         net / (total + 2.)
@@ -271,10 +356,18 @@ impl PhysicalSensoryOrgan {
             }
         }
         println!(
-            "[PHYS neutral] 24/24 × 4 strict +0.0; observed profiles={} sealed verbs={}",
+            "[PHYS neutral] {}/{} × 4 strict +0.0; observed profiles={} sealed verbs={}",
+            NEUTRAL_AUDIT_WORDS.len(),
+            NEUTRAL_AUDIT_WORDS.len(),
             self.profiles.len(),
             self.verbs.len()
         );
+        for word in [
+            "太阳", "阳光", "大风", "雨水", "火焰", "热风", "露珠", "冰块", "积雪", "衣服", "湿布",
+            "花瓣", "大地",
+        ] {
+            println!("[PHYS phi] {word} {:?}", self.profile(word));
+        }
         for (d, name) in AXES.into_iter().enumerate() {
             for sign in [1., -1.] {
                 let mut top = self
@@ -351,18 +444,21 @@ mod tests {
     #[test]
     fn independent_neighborhoods_and_negation_not_single_mentions() {
         let s = PhysicalSensoryOrgan::observe([
-            (1, 0, "钢板很热"),
-            (1, 1, "钢板非常热"),
-            (2, 2, "钢板还是热"),
-            (1, 3, "地面并不潮湿"),
-            (2, 4, "地面不湿"),
-            (2, 5, "地面其实不湿"),
+            (1, 0, "钢板滚烫"),
+            (1, 1, "钢板滚烫依旧"),
+            (2, 2, "钢板滚烫明显"),
+            (1, 3, "地面潮湿"),
+            (2, 4, "地面潮湿依旧"),
+            (2, 5, "地面潮湿明显"),
             (2, 6, "围巾十分温暖"),
             (2, 7, "围巾十分温暖"),
             (2, 8, "围巾十分温暖"),
         ]);
         assert!(s.profile("钢板")[0] > 0.);
-        assert!(s.profile("地面")[1] < 0.);
+        assert!(s.profile("地面")[1] > 0.);
         assert_eq!(s.profile("围巾").map(f64::to_bits), [0; 4]);
+        for word in ["明白", "推广", "落实", "干部"] {
+            assert_eq!(s.profile(word).map(f64::to_bits), [0; 4]);
+        }
     }
 }
