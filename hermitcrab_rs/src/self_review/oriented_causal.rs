@@ -165,7 +165,7 @@ struct Link {
 }
 
 #[derive(Default)]
-pub(super) struct OrientedRooms {
+pub(crate) struct OrientedRooms {
     rooms: Vec<OrientedCausalRoom>,
     links: Vec<Link>,
     seen: BTreeSet<Triple>,
@@ -174,9 +174,9 @@ pub(super) struct OrientedRooms {
 }
 
 #[derive(Debug)]
-pub(super) struct DirectionConflict;
+pub(crate) struct DirectionConflict;
 
-pub(super) struct Evidence {
+pub(crate) struct Evidence {
     pub score: f64,
     pub bridge_error: Option<f64>,
     pub trace: String,
@@ -268,6 +268,14 @@ impl OrientedRooms {
         }
         self.verify()?;
         Ok(wrote)
+    }
+
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = (usize, &Triple, [Vec3; 3])> {
+        self.rooms.iter().enumerate().flat_map(|(id, room)| {
+            room.facts
+                .iter()
+                .map(move |t| (id, t, room.get(t).map(Option::unwrap)))
+        })
     }
 
     pub fn role_frames(&self) -> impl Iterator<Item = RoleFrame<'_>> + Clone {

@@ -6,6 +6,7 @@ mod equation_so3;
 mod events;
 mod exam;
 mod math_g5;
+mod relation_unfold;
 
 use std::error::Error;
 use std::fs;
@@ -19,7 +20,7 @@ use equation_so3::EquationSO3;
 use events::{Narrative, Process};
 use math_g5::MathG5;
 
-const BOOKS: [&str; 6] = [
+pub(crate) const BOOKS: [&str; 6] = [
     "yw_g5_1",
     "yw_g5_2",
     "math_g5_1",
@@ -36,7 +37,7 @@ fn check_text(raw: &str) -> Result<usize, &'static str> {
     Ok(count)
 }
 
-fn chapters(book: &str) -> Result<(Vec<String>, usize, String), Box<dyn Error>> {
+pub(crate) fn chapters(book: &str) -> Result<(Vec<String>, usize, String), Box<dyn Error>> {
     let path = format!("data/china_textbook/{book}");
     let raw = fs::read_to_string(format!("{path}.txt"))?;
     let count = check_text(&raw)?;
@@ -107,6 +108,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         bands.push(low..high);
     }
     frozen.verify_growth(&prefix, true)?;
+    relation_unfold::audit(&frozen)?;
     let narrative = Narrative::teach(frozen.review_affect());
     let process = Process::teach();
     let equation = EquationSO3::teach();

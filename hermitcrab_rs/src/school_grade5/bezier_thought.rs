@@ -6,7 +6,7 @@ pub(super) type Point = [f64; 3];
 const FIT: f64 = 0.055;
 const COMPATIBLE: f64 = 0.19;
 
-fn weights(degree: usize, t: f64) -> Vec<f64> {
+pub(super) fn weights(degree: usize, t: f64) -> Vec<f64> {
     let mut b = vec![1.; degree + 1];
     for n in 1..=degree {
         b[n] = b[n - 1] * t;
@@ -18,7 +18,7 @@ fn weights(degree: usize, t: f64) -> Vec<f64> {
     b
 }
 
-fn at(q: &[Point], b: &[f64]) -> Point {
+pub(super) fn at(q: &[Point], b: &[f64]) -> Point {
     q.iter()
         .zip(b)
         .fold([0.; 3], |sum, (&p, &w)| add3(sum, scale3(p, w)))
@@ -630,10 +630,57 @@ impl DistilledBeam {
                 }
             }
         }
-        self.active.retain(|f| !weak.contains(&f.id));
+        let mut preserve = std::collections::BTreeSet::new();
+        if label == "narrative" {
+            // Protect distinct validated positive subpatterns, not merely the best mean residual.
+            // A retained specialist cannot vote for any negative development case.
+            for row in rows.iter().filter(|r| r.valid) {
+                let fits = |f: &WorkingFrame| {
+                    f.law.class == row.class
+                        && f.span == FULL
+                        && f.law.crystallized
+                        && gate(self.trace(f, &row.points))
+                        && rows
+                            .iter()
+                            .filter(|r| r.class == row.class && !r.valid)
+                            .all(|r| !gate(self.trace(f, &r.points)))
+                };
+                let mut ranked = self
+                    .active
+                    .iter()
+                    .chain(&add)
+                    .filter(|f| fits(f))
+                    .collect::<Vec<_>>();
+                ranked.sort_by(|a, b| {
+                    self.trace(a, &row.points)
+                        .error
+                        .total_cmp(&self.trace(b, &row.points).error)
+                        .then(a.id.cmp(&b.id))
+                });
+                let Some(best) = ranked.first() else {
+                    continue;
+                };
+                preserve.insert(best.id);
+                if let Some(other) = ranked.iter().find(|other| {
+                    other.origins.iter().all(|id| !best.origins.contains(id))
+                        && (1..4).any(|phase| {
+                            norm(sub3(
+                                best.law.sample(phase as f64 / 4.),
+                                other.law.sample(phase as f64 / 4.),
+                            )) > 0.025
+                        })
+                }) {
+                    preserve.insert(other.id);
+                }
+            }
+            println!("[G5 diversity R{k}] protected={:?}", preserve);
+        }
+        let removed = weak.difference(&preserve).count();
+        self.active
+            .retain(|f| !weak.contains(&f.id) || preserve.contains(&f.id));
         let added = add.len();
         self.active.extend(add);
-        let mut pruned = weak.len();
+        let mut pruned = removed;
         // Only new cores with full-phase coverage can replace full original laws.
         let covers = self
             .active
@@ -642,7 +689,7 @@ impl DistilledBeam {
             .flat_map(|f| f.parents.into_iter().flatten())
             .collect::<std::collections::BTreeSet<_>>();
         for id in covers {
-            if !self.active.iter().any(|f| f.id == id) {
+            if preserve.contains(&id) || !self.active.iter().any(|f| f.id == id) {
                 continue;
             }
             let base = self.score_without(rows, gate, None);

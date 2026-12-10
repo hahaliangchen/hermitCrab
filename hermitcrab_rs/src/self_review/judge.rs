@@ -111,6 +111,7 @@ impl Judgment {
 pub struct EpistemicJudge<'a> {
     pub frozen: &'a Grade4Frozen,
     pub physics: &'a OrientedRooms,
+    pub sensory: Option<&'a super::physical_sensory::PhysicalSensoryOrgan>,
     pub domains: &'a HomeworkGenerator<'a>,
     pub roles: &'a Roles<'a>,
 }
@@ -145,6 +146,16 @@ impl EpistemicJudge<'_> {
             });
         let rev_bridge = bridge;
         let mut projected = false;
+        if s == 0.0 {
+            if let Some(proof) = self.sensory.and_then(|organ| organ.evidence(a, v, b)) {
+                s = proof.score;
+                rev = -s;
+                trace = format!(
+                    "物理势差：{}；φ({a})={:+.6}, φ({b})={:+.6}；s={s:+.6}",
+                    proof.axis, proof.left, proof.right
+                );
+            }
+        }
         if s == 0.0 && rev == 0.0 {
             match self.roles.infer(
                 self.domains.graph,
@@ -160,7 +171,9 @@ impl EpistemicJudge<'_> {
                     rev = -s;
                     trace = format!("Tier 2 积木角色投影：{}", proof.trace);
                 }
-                Err(rejected) => trace = format!("Tier 1 拒答；Tier 2 未通过：{rejected}"),
+                Err(rejected) => {
+                    trace = format!("Tier 1 与物理势差拒答；Tier 2 未通过：{rejected}")
+                }
             }
         }
         let (verdict, note, patient) = if s >= 0.1 && rev <= -0.1 {

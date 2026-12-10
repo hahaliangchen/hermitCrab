@@ -2,15 +2,16 @@
 mod homework;
 mod judge;
 mod loop_engine;
-mod oriented_causal;
+pub(crate) mod oriented_causal;
+pub(crate) mod physical_sensory;
 pub(crate) mod review_head;
 pub(crate) mod review_math;
 pub(crate) mod review_reading;
 mod role_projection;
-mod science_corpus;
+pub(crate) mod science_corpus;
 mod split;
 mod svo_miner;
-mod teacher;
+pub(crate) mod teacher;
 
 use crate::domain_mining::{
     cohesion::{mine, Graph},
@@ -31,6 +32,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn std::error::Error
         oriented_causal::gradient_error(),
         review_reading::gradient_error(),
         review_math::gradient_error(),
+        physical_sensory::gradient_error(),
     ];
     println!(
         "[SR gradients] V-split={:.3e} causal={:.3e} Cayley={:.3e} role projection={:.3e} hemisphere={:.3e}",
@@ -40,6 +42,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn std::error::Error
         "[SR subject gradients] reading={:.3e} math={:.3e}",
         gradient[5], gradient[6]
     );
+    println!("[PHYS gradient] {:.3e}", gradient[7]);
     if !gradient.into_iter().all(|x| x.is_finite() && x < 1e-7) {
         return Err("self-review finite-difference gate failed".into());
     }

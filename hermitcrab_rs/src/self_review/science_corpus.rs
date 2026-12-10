@@ -55,7 +55,7 @@ fn common_rooms(
 }
 
 #[derive(Clone)]
-pub(super) struct ScienceCorpus {
+pub(crate) struct ScienceCorpus {
     pub memory: TextbookMemoryOrgan1,
     original: usize,
     books: Vec<(usize, String)>,
@@ -178,6 +178,42 @@ impl ScienceCorpus {
             output.memory.rooms.len() - output.science_end
         );
         Ok(output)
+    }
+
+    pub(crate) fn physical_profiles(
+        &self,
+        frozen: &crate::school_grade4::Grade4Frozen,
+        attach_grade5: bool,
+    ) -> Result<super::physical_sensory::PhysicalSensoryOrgan, Box<dyn std::error::Error>> {
+        // Grade five can already be present in the read-only original memory prefix.
+        let mut grade5 = Vec::new();
+        if attach_grade5 {
+            for (book, id) in crate::school_grade5::BOOKS.into_iter().enumerate() {
+                for line in crate::school_grade5::chapters(id)?.0 {
+                    grade5.push((book, line));
+                }
+            }
+        }
+        let first = self.memory.rooms.iter().enumerate().map(|(i, room)| {
+            (
+                self.attitude_book(i, frozen.review_book_group(i)),
+                self.group(i),
+                room.text.as_str(),
+            )
+        });
+        let offset = self.memory.rooms.len();
+        let extra = grade5
+            .iter()
+            .enumerate()
+            .map(|(i, (book, line))| (100 + *book, offset + i, line.as_str()));
+        println!(
+            "[PHYS corpus] existing rooms={} extra grade5 windows={}",
+            offset,
+            grade5.len()
+        );
+        Ok(super::physical_sensory::PhysicalSensoryOrgan::observe(
+            first.chain(extra),
+        ))
     }
 
     pub fn group(&self, room: usize) -> usize {

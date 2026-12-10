@@ -39,6 +39,7 @@ impl Delta {
 
 struct Review {
     physics: OrientedRooms,
+    sensory: super::physical_sensory::PhysicalSensoryOrgan,
     splits: Vec<VConflictSplitRoom>,
     accepted: BTreeMap<(Frame, String), [f64; 3]>,
     receipts: BTreeMap<(usize, usize, usize), Mat3>,
@@ -52,6 +53,7 @@ fn label(t: &Triple) -> String {
 impl Review {
     fn bits(&self) -> Vec<u64> {
         let mut bits = self.physics.bits();
+        bits.extend(self.sensory.bits());
         bits.extend(
             [
                 self.splits.len(),
@@ -117,6 +119,7 @@ impl Pool<'_> {
         let judge = EpistemicJudge {
             frozen: self.frozen,
             physics: &state.physics,
+            sensory: Some(&state.sensory),
             domains: self.domains,
             roles: self.roles,
         };
@@ -164,6 +167,7 @@ impl Pool<'_> {
             let judge = EpistemicJudge {
                 frozen: self.frozen,
                 physics: &state.physics,
+                sensory: Some(&state.sensory),
                 domains: self.domains,
                 roles: self.roles,
             };
@@ -234,6 +238,7 @@ impl Pool<'_> {
         let judge = EpistemicJudge {
             frozen: self.frozen,
             physics: &state.physics,
+            sensory: Some(&state.sensory),
             domains: self.domains,
             roles: self.roles,
         };
@@ -388,14 +393,20 @@ fn exam_with_judge(
     domains: &HomeworkGenerator<'_>,
     roles: &Roles<'_>,
     show: bool,
+    physical: bool,
 ) -> Result<((usize, Vec<u64>), Vec<Vec<u64>>), String> {
     let probe_bits = std::cell::RefCell::new(Vec::new());
     let judge = EpistemicJudge {
         frozen,
         physics: &state.physics,
+        sensory: Some(&state.sensory),
         domains,
         roles,
     };
+    let mut judge = judge;
+    if !physical {
+        judge.sensory = None;
+    }
     let tier2 = std::cell::Cell::new(0);
     let exam = frozen.review_exam(checked, |a, v, b| {
         let triple = (a.to_owned(), v.to_owned(), b.to_owned());
@@ -619,7 +630,19 @@ pub fn run(
         replacements.len(),
         demos.iter().map(Vec::len).sum::<usize>()
     );
+    let mut sensory = corpus
+        .physical_profiles(frozen, true)
+        .map_err(|e| e.to_string())?;
+    let trained = sensory.teach(&trusted)?;
+    println!(
+        "[PHYS teach] screened={} accepted={} rejected={}",
+        trusted.len(),
+        trained.0,
+        trained.1
+    );
+    sensory.audit()?;
     let mut state = Review {
+        sensory,
         physics: oriented,
         splits: Vec::new(),
         accepted: BTreeMap::new(),
@@ -649,6 +672,7 @@ pub fn run(
             EpistemicJudge {
                 frozen,
                 physics: &state.physics,
+                sensory: Some(&state.sensory),
                 domains,
                 roles: &roles,
             }
@@ -662,6 +686,7 @@ pub fn run(
             EpistemicJudge {
                 frozen,
                 physics: &state.physics,
+                sensory: Some(&state.sensory),
                 domains,
                 roles: &roles,
             }
@@ -682,13 +707,30 @@ pub fn run(
     if !saturated {
         return Err("review did not reach a fixed point".into());
     }
-    let ((after_ok, after_bits), after_judge) =
-        exam_with_judge(frozen, &state, &checked_with_probes, domains, &roles, true)?;
+    let ((before_phys_ok, before_phys_bits), _) = exam_with_judge(
+        frozen,
+        &state,
+        &checked_with_probes,
+        domains,
+        &roles,
+        false,
+        false,
+    )?;
+    let ((after_ok, after_bits), after_judge) = exam_with_judge(
+        frozen,
+        &state,
+        &checked_with_probes,
+        domains,
+        &roles,
+        true,
+        true,
+    )?;
     for (stage, correct, bits) in [
         ("old", base_ok, &base_bits),
         ("oriented-only", oriented_ok, &oriented_bits),
         ("science", science_ok, &science_bits),
-        ("commonsense+Tier2", after_ok, &after_bits),
+        ("commonsense+Tier2", before_phys_ok, &before_phys_bits),
+        ("+PHYS", after_ok, &after_bits),
     ] {
         let abstain = bits.iter().filter(|&&b| f64::from_bits(b) == 0.0).count();
         println!(
@@ -700,8 +742,9 @@ pub fn run(
     for (i, &old) in base_bits.iter().enumerate() {
         let [old, only, science, after] =
             [old, oriented_bits[i], science_bits[i], after_bits[i]].map(f64::from_bits);
+        let prior = f64::from_bits(before_phys_bits[i]);
         println!(
-            "[SR C14b item {:02}] {old:+.6} → {only:+.6} → {science:+.6} → {after:+.6}",
+            "[SR C14b item {:02}] {old:+.6} → {only:+.6} → {science:+.6} → {prior:+.6} → {after:+.6}",
             i + 1
         );
     }
@@ -719,6 +762,7 @@ pub fn run(
     let judge = EpistemicJudge {
         frozen,
         physics: &state.physics,
+        sensory: Some(&state.sensory),
         domains,
         roles: &roles,
     };
@@ -801,8 +845,15 @@ pub fn run(
     let preds = pool.predictions(&state);
     for k in 1..=2 {
         let d = pool.round(&mut state, teacher, false)?;
-        let ((right, exam_bits), exam_judge) =
-            exam_with_judge(frozen, &state, &checked_with_probes, domains, &roles, false)?;
+        let ((right, exam_bits), exam_judge) = exam_with_judge(
+            frozen,
+            &state,
+            &checked_with_probes,
+            domains,
+            &roles,
+            false,
+            true,
+        )?;
         if !d.saturated()
             || state.bits() != frozen_review
             || (reading.bits(), mathematics.bits()) != subject_bits

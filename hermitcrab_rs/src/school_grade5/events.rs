@@ -315,7 +315,13 @@ impl<'a> Narrative<'a> {
         let mut cuts = vec![0.];
         let mut scores = dev.iter().map(|&(s, _)| s).collect::<Vec<_>>();
         scores.sort_by(f64::total_cmp);
-        cuts.extend(scores.windows(2).map(|w| 0.5 * (w[0] + w[1])));
+        cuts.extend(
+            scores
+                .windows(2)
+                .map(|w| 0.5 * (w[0] + w[1]))
+                .filter(|&cut| cut >= 0.),
+        );
+        cuts.extend(scores.iter().copied().filter(|&cut| cut >= 0.));
         let objective = |cut: f64| {
             let mut class = [(0, 0); 2];
             for &(score, gold) in &dev {
@@ -333,9 +339,25 @@ impl<'a> Narrative<'a> {
             .max_by(|&a, &b| {
                 objective(a)
                     .total_cmp(&objective(b))
-                    .then_with(|| b.abs().total_cmp(&a.abs()))
+                    .then_with(|| {
+                        let false_positives =
+                            |cut| dev.iter().filter(|&&(s, gold)| !gold && s > cut).count();
+                        false_positives(b).cmp(&false_positives(a))
+                    })
+                    .then_with(|| b.total_cmp(&a))
             })
             .unwrap_or(0.);
+        let errors = |cut| {
+            dev.iter().fold([0, 0], |mut c, &(s, y)| {
+                c[usize::from(y)] += usize::from((s > cut) != y);
+                c
+            })
+        };
+        println!(
+            "[G5 Narrative dev errors] FP/FN {:?} → {:?}",
+            errors(0.),
+            errors(out.threshold)
+        );
         println!("[G5 Narrative dev calibration] examples={} balanced accuracy {:.3} -> {:.3}; threshold={:+.4}",dev.len(),0.5*objective(0.),0.5*objective(out.threshold),out.threshold);
         out
     }
