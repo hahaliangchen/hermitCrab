@@ -679,3 +679,37 @@ cargo test --release --manifest-path hermitcrab_rs/Cargo.toml school_grade4
   2. `C23` 剩余 1 篇 2 问失手（`#2 周岚`）：语境尾句 `"随后立刻开始绘制分工表"` 仍因冻结器官 3 中某高频词的微弱负极性（`c=[-0.34, +0.06, -0.17]`）被判为 `Contrast`（`score=-0.135/+0.038`），后续初中阶段可引入句法动作-情感角色解耦加以根治；
   3. `C24` 中 `#17`（`"画册淋湿了吗？"`）虽准确输出 `YesNo(false)` 且隔离了警告状态，但因 `jieba-rs` 对 `"画册淋湿"` 的切分边界导致理由文本走了 `"现实状态表无「画册淋湿」发生记录"` 分支而非显式引用 `"画筒"` 安全落点，后续可进一步细化问句事件切分以丰富解释信息量。
 
+### 12.3 G6-03：小学毕业彻底“脱拐杖”重构 + 基本常识盲区总检验（`C24=20/20` 纯几何无退化 + `C25=12/24` 诚实暴露盲区）
+
+- **彻底“脱拐杖”前后对比（[`world_state.rs`](../hermitcrab_rs/src/school_grade6/world_state.rs)）**：
+  - **已彻底拆除的 4 张手工拐杖表**（由新增源码级+无尾字合成单测 `world_state_has_no_hardcoded_suffix_crutches` 硬锁，无任何换壳搬家残留）：
+    1. 手工容器/承载尾字集（原 `'盒罐袋箱匣夹瓶筒筐篮屉格架台盘柜桌案几台架床'` 及 `looks_like_container_or_surface`）→ 升级为 **36,140 间器官 1 3D 角色密度空间 `ContainerPrototype / SurfacePrototype` 零 Softmax `ReLU²` 共振 + 第一阶自学习右槽角色 + 句内局域收纳语法角色**（纯中文非数词 `"q"` 复合词重组，零字符表）；
+    2. 手工户外尾字集与固定户外名（原 `'场园边岸路道廊坪阶地坡巷'` 与 `球场/花园/溪边/池塘/马路`）→ 升级为 **第一阶非收纳处所句法自挖掘 + 器官 1 3D `IndoorPrototype` vs `OutdoorPrototype` 域距共振 + 场景内部连通图与空间指示词（`窗外/门外/远处`）**；
+    3. 手工危险源词根表与重复热/湿词表（原 `'炉/锅/池/洼/暖气'` 与 `滚烫/炽热/...`）→ 彻底删除，全部统一委托给只读 **`PHYS-02` + `MisconceptionGuard::sense_clause_profile` + 第一阶安全公理**；
+    4. 手工尺幅形容词表（原 `clause_size_hint` 中 `宽大/高大/...` 与 `小巧/轻便/...`）→ 彻底删除，纯靠 **第一阶铰链梯度反对称尺度势 `size_sigma` + 器官 1 邻域尺度迁移 + 句内包含传递与房间固定件结构层级**。
+  - **脱拐杖前后核心指标对比**：
+    - `C24`（20 题复杂长句世界状态）：**脱拐杖前 `20/20` → 脱拐杖后依然 `20/20`**（`implicit=4/4, scale=4/4, capacity_override=4/4, safety=4/4, warning=4/4`）；Stage-1 冻结规模 `520` 个 `u64` 字（含 4 项 3D 原型），最大位漂移严格 **`0.0000000000`**；`WorldScoreHead` 解析梯度保持 **`4.788e-10`**；
+    - **纯合成无尾字场景验证**（`甲物 / 乙器 / 丁座 / 丙旷`）与真实无尾字生活词（`冰箱 / 厨房`）：全部不靠尾字、仅靠 3D 几何与第一阶学习通过！
+    - 白盒推演样例（脱拐杖后）：`#01 铅笔 -> 铅笔盒 -> 书桌`（`hippo_reply=「铅笔放进铅笔盒」`）、`#05 书桌能放进铅笔盒里吗`（`尺度反对称否决: σ(书桌) >= σ(铅笔盒), scale_gap_feat=-0.81`）、`#09 多余的铅笔 -> 抽屉`（`hippo_reply=「铅笔放进抽屉」`）、`#13 火炉`（`物理安全否决: 携带危险冷热势`）、`#17–#20` 警告隔离 `4/4`。
+- **新增 `C25` 小学毕业基本常识只读体检（24 题，[`commonsense_audit.rs`](../hermitcrab_rs/src/school_grade6/commonsense_audit.rs)）**：
+  - 严禁硬编码常识库，严格只读复用 1–6 年级已有器官（`36,140` 间课本房 + `1,636` 间科学房 + `PHYS-02` + `MisconceptionGuard` + 脱拐杖 `WorldStateOrgan` + `PureSensoryOrgan3` + `HippocampalHabitBank`），`corpus_prefix.verify` 证实 **0 比特写入**；扩展 `g6_curriculum_has_zero_overlap_with_sealed_exam` 硬锁 `C25` 与全部课程 **0 重叠**。
+  - **六大维度 100% 如实实测成绩**（总分 **`12/24 (50.0%)`**，作答准确率 **`10/17 (58.8%)`**，诚实拒答 `7` 题，外星词拒答 **`2/2 (100%)`**）：
+    1. `[C25 Dim 1 反尾字生活归位] 2/4`：通过 `#01 冻肉→冰箱`、`#02 炒菜→厨房`；**盲区**：`#03 棉被枕头→误选灶台`（`hippo=+0.00`，课本极少出现“棉被铺在床铺上”）、`#04 倾盆大雨防雨→误选冰块`（课本缺 `雨具` 词条，`冰块` 因天气/水词高频共现胜出）；
+    2. `[C25 Dim 2 生物生命常识] 3/4`：通过 `#05 植物→阳光和水分`、`#06 鱼离水→false`、`#07 鸟→翅膀`；**盲区**：`#08 绿植关在漆黑无水柜里→诚实拒答`（课本以正向陈述“植物生长需要阳光和水”为主，尚未建立“缺少必要条件→否定结果”的逻辑蕴涵桥）；
+    3. `[C25 Dim 3 物质三态冷热] 2/4`：通过 `#09 零度以下→冰`、`#10 冰受热→融化成水`；**盲区**：`#11 烧开冒热气→误选生锈氧化`（六年级科学铁生锈章节与“水/气”的高 IDF 共现盖过了“蒸发汽化”）、`#12 铁棒与木棒传热→误选木棒`（对称共现无法区分比较级方向“铁比木传热更快”）；
+    4. `[C25 Dim 4 昼夜四季常识] 1/4`：通过 `#13 太阳→东方`；**盲区**：`#14 冬天保暖→诚实拒答`（课本缺 `保暖↔厚棉袄` 共现）、`#15 落叶树木→误选冬发夏落`（无序词袋共现无法区分“春-发/秋-落”配对顺序与错配“冬-发/夏-落”）、`#16 酷暑露天池塘结厚冰→诚实拒答`（`结出厚冰` 未与 `结冰` 单一负冷极性挂钩导致物理矛盾未触发）；
+    5. `[C25 Dim 5 社会安全规则] 1/4`：通过 `#18 借物→按时归还`；**盲区**：`#17 交通信号灯→误选闭眼冲过去`、`#19 发高烧→误选用冷水泼头`、`#20 湿手摸带电插座→诚实拒答`（1–6 年级仅摄入了语文/数学/科学，尚未摄入《道德与法治》与生活安全健康教材，导致社会与医疗常识语料近乎空白）；
+    6. `[C25 Dim 6 反常识与外星拒答] 3/4 (alien_abstained=2/2)`：通过 `#22 暗室冰块照亮→false`、`#23 阿法克/旃犀→诚实拒答`、`#24 格涅鲁/琼玛/菲索拉→诚实拒答`；**盲区**：`#21 纸质作业本放进炉膛→诚实拒答`（`炉膛` 中 `膛` 在小学课本中频次 `< 5`，触发了保守的未见证词拒答门禁）。
+- **冻结边界与规格第四节全部 7 条 Release 验收命令实测（全部退出 `0`）**：
+  - 4 份绝对冻结文件（`school_grade4/causal_rooms.rs`、`school_grade4/exam.rs`、`school_grade4/causal_exam.rs`、`school_grade5/exam.rs`）`git diff` 严格 **0 字节**；`school_grade6/exam.rs` 原有 `C20..C24` 行 **0 删除 / 0 篡改**；未触碰 C3 封存盲测；
+  1. `cargo build --release --manifest-path hermitcrab_rs/Cargo.toml`：退出 `0`（`1m 40s`）；
+  2. `cargo test --release --manifest-path hermitcrab_rs/Cargo.toml`：**`98/98` 全部通过（`4.43s`）**（含新增 `world_state_has_no_hardcoded_suffix_crutches` 与 `commonsense_audit_abstains_on_alien_and_preserves_freeze`）；
+  3. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade4`：退出 `0`（`0.65s`，冻结漂移 `0.0000000000`）；
+  4. `./hermitcrab_rs/target/release/hermitcrab_rs test-domain-mining`：退出 `0`（冻结漂移 `0.0000000000`）；
+  5. `./hermitcrab_rs/target/release/hermitcrab_rs test-self-review`：退出 `0`（`7.528s`，`C14b=16/20`、`C16=18/18`、`C14=14/24`、`Stress +1/+2` 0 写入 0 翻转，冻结漂移 `0.0000000000`）；
+  6. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade5`：退出 `0`（`3.640s`，`[Grade 5] course targets met; inherited recall non-regression=true; frozen bit audit passed`，冻结漂移 `0.0000000000`）；
+  7. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade6`：退出 `0`（`19.6s`），小学毕业总门禁继续全面通过：
+     - **`[Grade 6] course targets met; elementary school graduated; inherited G1-5 non-regression=true; frozen bit audit passed in 19.6s (C20=12/12, C21=14/16 [bin=15/16, traps=4/4], C22a=16/16, C22b=16/16, C23=18/20, C24=20/20, C25=12/24 [alien=2/2])`**；
+     - 1–5 年级 `27,185` 间旧房（总 `36,140` 间）、11 层 / 16 胞 / 7 `SO(3)` / 23 物理房、五年级冻结器官及 `C24` 第一阶原子层最大位漂移严格 **`0.0000000000`**。
+
+

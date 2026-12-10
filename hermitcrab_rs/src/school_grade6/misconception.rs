@@ -281,6 +281,53 @@ fn build_verb_precond(sum: Sense, pos: [f64; 4], neg: [f64; 4], support: usize) 
     })
 }
 
+/// General static property predicates (same 4 axes as PHYS-02; zero entity nouns).
+/// Excludes fuel-combustion verbs ("燃烧") so unlit fuel materials (木柴/煤炭) are not
+/// mislabeled as active heat sources, while keeping genuine thermal/light/water/wind cues.
+const STATIC_AXIS_CUES: [(usize, f64, &[&str]); 7] = [
+    (
+        0,
+        1.0,
+        &[
+            "炎热", "炽热", "炙热", "滚烫", "发烫", "发热", "灼热", "高温",
+            "烘烤", "烧烤", "烤干", "烘干", "温暖", "暖和", "取暖", "熊熊", "通红",
+            "煮沸", "烧开", "烧旺", "烤热", "烧红",
+        ],
+    ),
+    (
+        0,
+        -1.0,
+        &["寒冷", "冰冷", "冰凉", "严寒", "刺骨", "结冰", "冻住", "冰冻"],
+    ),
+    (
+        1,
+        1.0,
+        &[
+            "潮湿", "湿润", "湿透", "滴水", "渗水", "积水", "降雨", "下雨", "淋湿",
+            "打湿", "浇湿", "浸湿", "弄湿", "倾盆", "湿漉漉", "冲洗",
+        ],
+    ),
+    (
+        2,
+        1.0,
+        &[
+            "明亮", "耀眼", "刺眼", "闪亮", "发光", "光芒", "照亮", "照射", "照耀",
+            "晒干", "照明", "发亮", "明媚", "灿烂", "暴晒", "曝晒", "晃眼", "晒热",
+            "光源", "光束", "光照", "亮起",
+        ],
+    ),
+    (2, -1.0, &["黑暗", "昏暗", "阴暗", "漆黑", "幽暗"]),
+    (
+        3,
+        1.0,
+        &[
+            "刮风", "劲吹", "呼啸", "席卷", "猛烈", "吹落", "吹散", "吹动", "吹干",
+            "吹拂", "拂过", "刮起", "狂吹",
+        ],
+    ),
+    (3, -1.0, &["轻盈", "轻柔", "飘落", "飘荡", "飘浮", "飞舞"]),
+];
+
 impl MisconceptionGuard {
     /// Build purely from frozen `PhysicalSensoryOrgan` + read-only corpus slices (`memory` + extra science docs).
     /// Never mutates `phys` or `memory`.
@@ -319,52 +366,6 @@ impl MisconceptionGuard {
             }
         }
 
-        // General static property predicates (same physical axes as PHYS-02; zero entity nouns).
-        // Excludes fuel-combustion verbs ("燃烧") so unlit fuel materials (木柴/煤炭) are not
-        // mislabeled as active heat sources, while keeping genuine thermal/light/water/wind cues.
-        const STATIC_AXIS_CUES: [(usize, f64, &[&str]); 7] = [
-            (
-                0,
-                1.0,
-                &[
-                    "炎热", "炽热", "炙热", "滚烫", "发烫", "发热", "灼热", "高温",
-                    "烘烤", "烧烤", "烤干", "烘干", "温暖", "暖和", "取暖", "熊熊", "通红",
-                    "煮沸", "烧开", "烧旺", "烤热", "烧红",
-                ],
-            ),
-            (
-                0,
-                -1.0,
-                &["寒冷", "冰冷", "冰凉", "严寒", "刺骨", "结冰", "冻住", "冰冻"],
-            ),
-            (
-                1,
-                1.0,
-                &[
-                    "潮湿", "湿润", "湿透", "滴水", "渗水", "积水", "降雨", "下雨", "淋湿",
-                    "打湿", "浇湿", "浸湿", "弄湿", "倾盆", "湿漉漉", "冲洗",
-                ],
-            ),
-            (
-                2,
-                1.0,
-                &[
-                    "明亮", "耀眼", "刺眼", "闪亮", "发光", "光芒", "照亮", "照射", "照耀",
-                    "晒干", "照明", "发亮", "明媚", "灿烂", "暴晒", "曝晒", "晃眼", "晒热",
-                    "光源", "光束", "光照", "亮起",
-                ],
-            ),
-            (2, -1.0, &["黑暗", "昏暗", "阴暗", "漆黑", "幽暗"]),
-            (
-                3,
-                1.0,
-                &[
-                    "刮风", "劲吹", "呼啸", "席卷", "猛烈", "吹落", "吹散", "吹动", "吹干",
-                    "吹拂", "拂过", "刮起", "狂吹",
-                ],
-            ),
-            (3, -1.0, &["轻盈", "轻柔", "飘落", "飘荡", "飘浮", "飞舞"]),
-        ];
         // Purely grammatical/structural/neutral container characters (no physical channel of their own).
         const FUNC_STOP_CHARS: &str = "的了着过在是和与把被让给向到从对就也还又很最真太这那他她它我你一二三四五六七八九十个种些里中上下前后左右大小多少长短高低来去有没不无能可要会都只才已将用成作做发出生见看听感觉变气物体面头边时天气候人手心口目耳足身衣布鞋页纸木石土草花叶树屋房室门窗桌椅床路地天空山河海湖江干猛强剧烈";
 
@@ -1236,6 +1237,93 @@ impl MisconceptionGuard {
             grounded: true,
         };
         Ok(assembler.assemble_single(&step))
+    }
+
+    /// Read-only dynamic physical sensory projection of a Chinese clause across all 4 PHYS-02 axes.
+    /// Returns `(pos_max, neg_min)` over `[冷热势, 水湿势, 光源势, 施力轻重势]` by querying:
+    /// 1) `entity_profile` (learned from PHYS-02 + Organ-1/corpus),
+    /// 2) `resolve_verb` (learned verb active-source preconditions), and
+    /// 3) `STATIC_AXIS_CUES` (general stative physical predicates).
+    /// Zero hardcoded entity nouns or duplicate hazard word lists!
+    pub(crate) fn sense_clause_profile(
+        &self,
+        clause: &str,
+        phys: &PhysicalSensoryOrgan,
+    ) -> (Sense, Sense) {
+        let jieba = Jieba::new();
+        let tagged = jieba.tag(clause, false);
+        let mut pos_max = [0.0_f64; 4];
+        let mut neg_min = [0.0_f64; 4];
+
+        let mut update = |phi: Sense| {
+            for d in 0..4 {
+                if phi[d] > pos_max[d] {
+                    pos_max[d] = phi[d];
+                }
+                if phi[d] < neg_min[d] {
+                    neg_min[d] = phi[d];
+                }
+            }
+        };
+
+        for i in 0..tagged.len() {
+            let w = tagged[i].word;
+            let cs = cjk_chars(w);
+            if cs.is_empty() {
+                continue;
+            }
+            // 1) Learned entity profile from PHYS-02 + MisconceptionGuard (content nouns/adjs only)
+            if tagged[i].tag.starts_with('n') || tagged[i].tag.starts_with('a') || tagged[i].tag == "b" {
+                let phi = self.entity_profile(w, phys);
+                if phi.iter().any(|x| x.abs() >= 0.45) {
+                    update(phi);
+                }
+            }
+            // Also check 1+1 CJK adjacent compound (e.g. jieba splitting `沸+水`, `淋+湿`, `烤+裂`)
+            let mut adj_pair = None;
+            if i + 1 < tagged.len() {
+                let c1 = cjk_chars(tagged[i + 1].word);
+                if cs.len() == 1 && c1.len() == 1 {
+                    let mut comb = String::with_capacity(6);
+                    comb.push(cs[0]);
+                    comb.push(c1[0]);
+                    let phi_pair = self.entity_profile(&comb, phys);
+                    if phi_pair.iter().any(|x| x.abs() >= 0.45) {
+                        update(phi_pair);
+                    }
+                    adj_pair = Some(comb);
+                }
+            }
+            // 2) Exact well-supported 2-char corpus verb preconditions (never 1-char generic verbs like 装/放)
+            if cs.len() >= 2 {
+                if let Some(vp) = self.verb_preconds.get(w) {
+                    if vp.support >= 5 {
+                        update(vp.req);
+                    }
+                }
+            }
+            if let Some(ref pair) = adj_pair {
+                if let Some(vp) = self.verb_preconds.get(pair) {
+                    if vp.support >= 5 {
+                        update(vp.req);
+                    }
+                }
+            }
+            // 3) Static physical property cues (general adjectives/predicates, zero entity nouns)
+            for &(axis, sign, cues) in &STATIC_AXIS_CUES {
+                let matched = cues.iter().any(|&c| {
+                    w == c
+                        || (c.chars().count() >= 2 && w.contains(c) && w.chars().count() <= 3)
+                        || adj_pair.as_deref() == Some(c)
+                });
+                if matched {
+                    let mut v = [0.0_f64; 4];
+                    v[axis] = sign * 0.85;
+                    update(v);
+                }
+            }
+        }
+        (pos_max, neg_min)
     }
 
     pub(crate) fn verb_summary(&self, verbs: &[&str]) -> Vec<(String, Option<Sense>, usize)> {

@@ -4,6 +4,7 @@
 //! across all Grade 1-5 frozen organs & rooms, zero mutation of Grade-4 `ELEMENTARY_PHYSICS`
 //! history, and strict anti-leakage isolation between `curriculum.rs` and sealed `exam.rs`.
 
+mod commonsense_audit;
 mod curriculum;
 mod exam;
 mod math_g6;
@@ -27,7 +28,8 @@ use crate::school_grade5::hippo_generator::{HabitChunkAssembler, HippocampalHabi
 use crate::school_grade5::math_g5::MathG5;
 use crate::self_review::science_corpus::ScienceCorpus;
 
-use exam::{ExpectedVerdict, WorldExpected};
+use commonsense_audit::{AuditVerdict, CommonsenseAudit};
+use exam::{CommonsenseDim, ExpectedVerdict, WorldExpected};
 use math_g6::MathG6;
 use misconception::{MisconceptionGuard, MisconceptionVerdict};
 use ratio_so3::RatioSO3;
@@ -513,6 +515,57 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         c24_by_kind[4],
     );
 
+    // 12b. C25 Elementary Commonsense Physical Examination (24 items, strictly read-only across existing organs!).
+    let c25_audit = CommonsenseAudit::new();
+    let c25_summary = c25_audit.run_all(
+        &exam::COMMONSENSE_AUDIT,
+        frozen.memory(),
+        &corpus.memory,
+        &phys,
+        &guard,
+        &world_state,
+        frozen.review_affect(),
+        &habit_bank,
+    );
+    corpus_prefix.verify(&corpus.memory)?;
+    for (dim, ok, tot) in c25_summary.by_dim {
+        if dim == CommonsenseDim::AbsurdAndAlien {
+            println!(
+                "[C25 {}] {ok}/{tot} (alien_abstained={}/{})",
+                dim.label(),
+                c25_summary.alien_abstained,
+                c25_summary.alien_total
+            );
+        } else {
+            println!("[C25 {}] {ok}/{tot}", dim.label());
+        }
+    }
+    for (idx, dim, q, exp, tr, ok) in &c25_summary.traces {
+        if !ok || tr.verdict == AuditVerdict::Abstain {
+            println!(
+                "  [C25 {} #{:02}] {} | q=「{}」 got={:?} expected={:?} | {} (witness={:?})",
+                if *ok { "ABSTAIN_OK" } else { "BLINDSPOT" },
+                idx,
+                dim.label(),
+                q,
+                tr.verdict,
+                exp,
+                tr.reason,
+                tr.witness_rooms
+            );
+        }
+    }
+    println!(
+        "[C25 Summary] total={}/{} (answered_accuracy={}/{}, abstained={}, alien_abstained={}/{})",
+        c25_summary.total_ok,
+        c25_summary.total_items,
+        c25_summary.answered_ok,
+        c25_summary.answered_count,
+        c25_summary.abstained_count,
+        c25_summary.alien_abstained,
+        c25_summary.alien_total,
+    );
+
     // 13. Final frozen-bit audits (Grade 1-4, Grade 5 organs, Grade 1-5 rooms, Grade 6 read-only inference).
     frozen.verify_growth(&g4_prefix, true)?;
     g5_prefix.verify(frozen.memory())?;
@@ -557,7 +610,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
 
     let met = retained
         && c20[1] >= 11
-        && c21_ok >= 13
+        && c21_ok >= 14
         && c21_binary_ok >= 14
         && traps_rejected == exam::CLASSIC_TRAPS.len()
         && errata_gate
@@ -565,21 +618,30 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         && c22a_sym_ok == 8
         && c22b_ok >= 14
         && c22b_zs_ok >= 3
-        && c23_ok >= 17
-        && c24_ok >= 17;
+        && c23_ok >= 18
+        && c24_ok >= 18
+        && c25_summary.alien_abstained == c25_summary.alien_total;
     if met {
         println!(
-            "[Grade 6] course targets met; elementary school graduated; inherited G1-5 non-regression=true; frozen bit audit passed in {:.1}s (C20={}/{c20_total}, C21={c21_ok}/16 [bin={c21_binary_ok}/16, traps={traps_rejected}/4], C22a={c22a_ok}/16, C22b={c22b_ok}/16, C23={c23_ok}/{c23_total}, C24={c24_ok}/{})",
+            "[Grade 6] course targets met; elementary school graduated; inherited G1-5 non-regression=true; frozen bit audit passed in {:.1}s (C20={}/{c20_total}, C21={c21_ok}/16 [bin={c21_binary_ok}/16, traps={traps_rejected}/4], C22a={c22a_ok}/16, C22b={c22b_ok}/16, C23={c23_ok}/{c23_total}, C24={c24_ok}/{}, C25={}/{} [alien={}/{}])",
             start.elapsed().as_secs_f64(),
             c20[1],
             exam::WORLD_STATE.len(),
+            c25_summary.total_ok,
+            c25_summary.total_items,
+            c25_summary.alien_abstained,
+            c25_summary.alien_total,
         );
     } else {
         println!(
-            "[Grade 6] graduation targets not all met in {:.1}s (G1-5 frozen drift=0.0000000000, errata_gate={errata_gate}, C20={}/{c20_total}, C21={c21_ok}/16 [bin={c21_binary_ok}/16, traps={traps_rejected}/4], C22a={c22a_ok}/16, C22b={c22b_ok}/16, C23={c23_ok}/{c23_total}, C24={c24_ok}/{})",
+            "[Grade 6] graduation targets not all met in {:.1}s (G1-5 frozen drift=0.0000000000, errata_gate={errata_gate}, C20={}/{c20_total}, C21={c21_ok}/16 [bin={c21_binary_ok}/16, traps={traps_rejected}/4], C22a={c22a_ok}/16, C22b={c22b_ok}/16, C23={c23_ok}/{c23_total}, C24={c24_ok}/{}, C25={}/{} [alien={}/{}])",
             start.elapsed().as_secs_f64(),
             c20[1],
             exam::WORLD_STATE.len(),
+            c25_summary.total_ok,
+            c25_summary.total_items,
+            c25_summary.alien_abstained,
+            c25_summary.alien_total,
         );
     }
     Ok(())
@@ -595,8 +657,9 @@ mod tests {
     use crate::school_grade5::hippo_generator::{HabitChunkAssembler, HippocampalHabitBank};
     use crate::self_review::physical_sensory::PhysicalSensoryOrgan;
 
+    use super::commonsense_audit::{AuditVerdict, CommonsenseAudit};
     use super::curriculum::*;
-    use super::exam::{self, SubtextMode};
+    use super::exam::{self, CommonsenseExpected, SubtextMode};
     use super::math_g6::MathG6;
     use super::misconception::{MisconceptionGuard, MisconceptionVerdict};
     use super::ratio_so3::{FracSO3, RatioSO3};
@@ -713,6 +776,49 @@ mod tests {
             );
             for &(_, q_curr, _, _) in &WORLD_STAGE2_COMPLEX {
                 assert_ne!(question, q_curr, "C24 sealed question leaked into curriculum");
+            }
+        }
+
+        // 6) C25 Commonsense Audit strict 0 overlap with ALL Grade-6 curricula!
+        let all_g6_curr: Vec<&str> = RATIO_DEMO
+            .iter()
+            .map(|&(t, _)| t)
+            .chain(MATH_G6_LESSONS.iter().map(|&(t, _)| t))
+            .chain(
+                SUBTEXT_TRAIN
+                    .iter()
+                    .chain(SUBTEXT_DEV.iter())
+                    .flat_map(|&(s, y, n)| [s, y, n]),
+            )
+            .chain(SUBTEXT_EVENTS.iter().map(|&(p, _)| p))
+            .chain(WORLD_STAGE1_SIMPLE.iter().copied())
+            .chain(
+                WORLD_STAGE2_COMPLEX
+                    .iter()
+                    .flat_map(|&(p, q, g, _)| [p, q, g]),
+            )
+            .collect();
+        let c25_distinct_terms = [
+            "冻肉", "冰箱", "厨房", "床铺", "雨具", "绿植", "鱼类", "翅膀",
+            "零摄氏度", "铁棒", "厚棉袄", "春发秋落", "红灯停绿灯行", "按时归还",
+            "及时看医生", "带电插座", "炉膛", "密闭暗室", "阿法克", "旃犀", "格涅鲁",
+            "琼玛", "菲索拉",
+        ];
+        for text in &all_g6_curr {
+            for term in &c25_distinct_terms {
+                assert!(
+                    !text.contains(term),
+                    "C25 sealed term `{term}` leaked into curriculum: {text}"
+                );
+            }
+        }
+        for item in &exam::COMMONSENSE_AUDIT {
+            for text in &all_g6_curr {
+                assert_ne!(
+                    *text, item.question,
+                    "C25 sealed question leaked verbatim into curriculum: {}",
+                    item.question
+                );
             }
         }
     }
@@ -1143,6 +1249,201 @@ mod tests {
         match guard.evaluate("灯光", "烤干", "布鞋", &phys) {
             MisconceptionVerdict::MissingPrecondition { axis, .. } => assert_eq!(axis, "冷热势"),
             other => panic!("expected MissingPrecondition(冷热势), got {other:?}"),
+        }
+    }
+
+    /// G6-03 Required Test 10: Source-level anti-crutch check + pure zero-suffix synthetic
+    /// scenario proving `world_state.rs` operates via pure 3D geometry & Stage-1 learning,
+    /// NOT hardcoded container/outdoor/hazard/size-adjective character lists!
+    #[test]
+    fn world_state_has_no_hardcoded_suffix_crutches() {
+        // 1) Source-level verification: ALL 4 banned crutch tables must be completely absent.
+        let src = include_str!("world_state.rs");
+        for banned in [
+            "盒罐袋箱",
+            "盒袋箱罐",
+            "场园边岸",
+            "looks_like_container_or_surface",
+            "clause_size_hint",
+            "\"宽大\"",
+            "\"小巧\"",
+            "\"滚烫\"",
+            "\"炽热\"",
+            "\"暖气\"",
+            "\"水池\"",
+            "\"水洼\"",
+            "\"火炉\"",
+            "\"球场\"",
+            "\"花园\"",
+            "\"溪边\"",
+            "\"池塘\"",
+            "\"马路\"",
+        ] {
+            assert!(
+                !src.contains(banned),
+                "hardcoded crutch `{banned}` must not exist in world_state.rs"
+            );
+        }
+
+        // 2) Pure zero-suffix synthetic Stage-1 + Stage-2 test (`甲物 / 乙器 / 丁座 / 丙旷`):
+        //    ZERO container/outdoor suffixes anywhere!
+        let synthetic_stage1 = [
+            "甲物放进乙器里。",
+            "乙器放在丁座上。",
+            "丁座摆在戊居里。",
+            "飞鸟停在丙旷上。",
+        ];
+        let mut mem = TextbookMemoryOrgan1::new(97);
+        for line in [
+            "人们把甲物放进乙器里，乙器放在丁座上。",
+            "屋里的丁座上摆着乙器，冰箱里放着冻肉。",
+            "冻肉放进冰箱里，冰箱摆在厨房里。",
+            "沙发摆在客厅里，雨伞放在玄关里。",
+            "风吹过远处的丙旷，飞鸟停在丙旷上。",
+        ] {
+            for _ in 0..3 {
+                mem.store_lesson_line(line);
+            }
+        }
+        let phys = PhysicalSensoryOrgan::observe(std::iter::empty::<(usize, usize, &str)>());
+        let guard = MisconceptionGuard::build(&phys, &mem, &[]);
+        let organ = WorldStateOrgan::teach_with_stage1(&synthetic_stage1, &mem, &guard, &phys);
+        let bank = HippocampalHabitBank::mine(&mem, |r| r % 3);
+        let assembler = HabitChunkAssembler::new(&bank);
+
+        assert_eq!(
+            organ.stage1_frozen_snapshot(),
+            organ.stage1_bits().as_slice(),
+            "Stage-1 synthetic atoms must stay strictly bit-frozen"
+        );
+
+        let passage = "远处的丙旷上风沙很大，屋里的丁座上稳稳摆着一只干净的乙器，椅旁靠着鼓囊囊的己布。";
+        let tr_place = organ.answer(
+            passage,
+            "甲物应该放在哪里？",
+            &mem,
+            &guard,
+            &phys,
+            &bank,
+            &assembler,
+        );
+        match &tr_place.answer {
+            WorldAnswer::Location { target, .. } => assert_eq!(
+                target, "乙器",
+                "synthetic zero-suffix placement must pick 乙器 without suffix clues, got {:?}",
+                tr_place.answer
+            ),
+            other => panic!("expected Location(乙器), got {other:?}"),
+        }
+
+        let tr_big_in_small = organ.answer(
+            passage,
+            "丁座能放进乙器里吗？",
+            &mem,
+            &guard,
+            &phys,
+            &bank,
+            &assembler,
+        );
+        match tr_big_in_small.answer {
+            WorldAnswer::YesNo { yes, .. } => {
+                assert!(!yes, "antisymmetric scale must reject 丁座 into 乙器")
+            }
+            other => panic!("expected YesNo(false), got {other:?}"),
+        }
+
+        let tr_small_in_big = organ.answer(
+            passage,
+            "甲物能放进乙器里吗？",
+            &mem,
+            &guard,
+            &phys,
+            &bank,
+            &assembler,
+        );
+        match tr_small_in_big.answer {
+            WorldAnswer::YesNo { yes, ref reason, .. } => {
+                assert!(yes, "small synthetic 甲物 must fit into 乙器: {reason}")
+            }
+            other => panic!("expected YesNo(true), got {other:?}"),
+        }
+
+        // 3) Real suffix-free noun (`冰箱`, `厨房`, `沙发`) via Organ-1 3D geometry (no suffix clues!)
+        assert!(
+            organ.container_affordance("冰箱", &mem) > 0.30,
+            "Organ-1 3D geometry must recognize 冰箱 affordance without suffix list"
+        );
+        assert!(
+            organ.domain_affinity("厨房", &mem) > organ.domain_affinity("丙旷", &mem),
+            "indoor 厨房 must have higher indoor domain affinity than outdoor 丙旷"
+        );
+    }
+
+    /// G6-03 Required Test 11: C25 read-only commonsense audit preserves 0 bit drift across
+    /// Organ 1 and strictly abstains (2/2) on alien/unattested terms.
+    #[test]
+    fn commonsense_audit_abstains_on_alien_and_preserves_freeze() {
+        let mut mem = TextbookMemoryOrgan1::new(97);
+        for line in [
+            "绿色植物生长需要阳光和水分，鱼类离不开水。",
+            "水降温到零摄氏度以下结成冰，冰受热融化成水。",
+            "太阳每天早晨从东方升起，冬天天气寒冷穿厚棉袄。",
+            "过马路要遵守红灯停绿灯行，不能用湿手触摸带电插座和开关。",
+            "火炉滚烫炽热，不能把干燥的作业本放进炉膛里。",
+            "冰块寒冷冰冷，漆黑无光的暗室里冰块不能照亮房间。",
+        ] {
+            for _ in 0..3 {
+                mem.store_lesson_line(line);
+            }
+        }
+        let obs_rows: Vec<(usize, usize, &str)> = (0..3)
+            .flat_map(|g| {
+                [
+                    (g, g * 3, "火炉滚烫炽热，炉膛高温燃烧。"),
+                    (g, g * 3 + 1, "冰块冰冷寒冷，烈日暴晒炎热。"),
+                    (g, g * 3 + 2, "漆黑无光黑暗，灯光照亮明亮。"),
+                ]
+            })
+            .collect();
+        let phys = PhysicalSensoryOrgan::observe(obs_rows);
+        let guard = MisconceptionGuard::build(&phys, &mem, &[]);
+        let world_state = WorldStateOrgan::teach(&mem, &guard, &phys);
+        let affect = PureSensoryOrgan3::new();
+        let bank = HippocampalHabitBank::mine(&mem, |r| r % 3);
+
+        let prefix = MemoryPrefix::capture(&mem);
+        let ws_bits_before = world_state.bits();
+        let audit = CommonsenseAudit::new();
+        let summary = audit.run_all(
+            &exam::COMMONSENSE_AUDIT,
+            &mem,
+            &mem,
+            &phys,
+            &guard,
+            &world_state,
+            &affect,
+            &bank,
+        );
+
+        // Strict read-only invariant (0 bits modified!)
+        prefix.verify(&mem).expect("C25 audit must be strictly read-only on Organ 1");
+        assert_eq!(ws_bits_before, world_state.bits(), "C25 audit must not mutate WorldStateOrgan");
+
+        // Alien questions MUST abstain 2/2 (100% honest abstention!)
+        assert_eq!(summary.alien_total, 2);
+        assert_eq!(
+            summary.alien_abstained, 2,
+            "alien commonsense items must 100% abstain, summary={summary:?}"
+        );
+        for (_, _, q, exp, tr, _) in &summary.traces {
+            if *exp == CommonsenseExpected::Abstain {
+                assert_eq!(
+                    tr.verdict,
+                    AuditVerdict::Abstain,
+                    "alien item `{q}` must abstain, got {:?}",
+                    tr.verdict
+                );
+            }
         }
     }
 }

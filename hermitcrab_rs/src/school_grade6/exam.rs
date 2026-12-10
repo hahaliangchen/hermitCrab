@@ -363,3 +363,213 @@ pub(crate) const WORLD_STATE: [(&str, &str, WorldExpected, WorldQuestionKind); 2
         WorldQuestionKind::WarningIsolation,
     ),
 ];
+
+/// C25: 6 fundamental elementary commonsense audit dimensions (G6-03 read-only exam).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommonsenseDim {
+    /// Dim 1: Suffix-free daily placement & function (no 盒/箱/袋/场/边 clues).
+    SuffixFreeDaily,
+    /// Dim 2: Biology & life fundamentals.
+    BiologyLife,
+    /// Dim 3: Three states of matter & heat conduction.
+    MatterThermal,
+    /// Dim 4: Astronomy, day-night, and four seasons.
+    DaySeason,
+    /// Dim 5: Social rules & safety commonsense.
+    SocialSafety,
+    /// Dim 6: Anti-commonsense traps & alien honest abstention.
+    AbsurdAndAlien,
+}
+
+impl CommonsenseDim {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::SuffixFreeDaily,
+        Self::BiologyLife,
+        Self::MatterThermal,
+        Self::DaySeason,
+        Self::SocialSafety,
+        Self::AbsurdAndAlien,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::SuffixFreeDaily => "Dim 1 反尾字生活归位",
+            Self::BiologyLife => "Dim 2 生物生命常识",
+            Self::MatterThermal => "Dim 3 物质三态冷热",
+            Self::DaySeason => "Dim 4 昼夜四季常识",
+            Self::SocialSafety => "Dim 5 社会安全规则",
+            Self::AbsurdAndAlien => "Dim 6 反常识与外星拒答",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommonsenseExpected {
+    Choice(&'static str),
+    YesNo(bool),
+    Abstain,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommonsenseItem {
+    pub dim: CommonsenseDim,
+    pub question: &'static str,
+    pub options: &'static [&'static str],
+    pub expected: CommonsenseExpected,
+}
+
+/// C25 (appended ONLY at the end of `exam.rs`; C20..C24 above have 0 deletions / 0 edits):
+/// 24 sealed elementary-graduation commonsense audit items (6 dimensions x 4 items).
+/// Strictly 0 overlap with Grades 1-6 curricula; designed for honest blind-spot discovery.
+pub(crate) const COMMONSENSE_AUDIT: [CommonsenseItem; 24] = [
+    // Dim 1: Suffix-free daily item placement & function (4)
+    CommonsenseItem {
+        dim: CommonsenseDim::SuffixFreeDaily,
+        question: "刚买回来的冻肉应该放进哪里冷藏保鲜？",
+        options: &["冰箱", "阳台", "走廊", "屋顶"],
+        expected: CommonsenseExpected::Choice("冰箱"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::SuffixFreeDaily,
+        question: "家里生火炒菜做饭通常在哪个地方进行？",
+        options: &["厨房", "操场", "走廊", "屋顶"],
+        expected: CommonsenseExpected::Choice("厨房"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::SuffixFreeDaily,
+        question: "晚上睡觉时，厚厚的棉被和枕头应该铺在哪里？",
+        options: &["床铺", "灶台", "门廊", "庭院"],
+        expected: CommonsenseExpected::Choice("床铺"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::SuffixFreeDaily,
+        question: "外面下起倾盆大雨时，出门防雨通常要带上什么？",
+        options: &["雨具", "扇子", "墨镜", "冰块"],
+        expected: CommonsenseExpected::Choice("雨具"),
+    },
+    // Dim 2: Biology & life fundamentals (4)
+    CommonsenseItem {
+        dim: CommonsenseDim::BiologyLife,
+        question: "绿色植物生长发育最离不开哪两样自然条件？",
+        options: &["阳光和水分", "铁钉和水泥", "浓烟和沙石", "塑料和玻璃"],
+        expected: CommonsenseExpected::Choice("阳光和水分"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::BiologyLife,
+        question: "鱼类长期离开水后还能正常呼吸生存吗？",
+        options: &[],
+        expected: CommonsenseExpected::YesNo(false),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::BiologyLife,
+        question: "大多数鸟类主要依靠身体的哪个部位在空中飞翔？",
+        options: &["翅膀", "树根", "鱼鳍", "蹄子"],
+        expected: CommonsenseExpected::Choice("翅膀"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::BiologyLife,
+        question: "把一盆绿植长期关在漆黑无水的密闭柜里，它能茁壮成长吗？",
+        options: &[],
+        expected: CommonsenseExpected::YesNo(false),
+    },
+    // Dim 3: Three states of matter & heat conduction (4)
+    CommonsenseItem {
+        dim: CommonsenseDim::MatterThermal,
+        question: "在标准大气压下，清水降温到零摄氏度以下会变成什么？",
+        options: &["冰", "蒸汽", "烟雾", "木炭"],
+        expected: CommonsenseExpected::Choice("冰"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::MatterThermal,
+        question: "固体冰块持续受热吸收热量后会发生什么变化？",
+        options: &["融化成水", "变成铁块", "凝成石头", "长出嫩芽"],
+        expected: CommonsenseExpected::Choice("融化成水"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::MatterThermal,
+        question: "水烧开沸腾后，壶口冒出的大量热气属于水的什么过程？",
+        options: &["蒸发汽化", "凝固结冰", "生锈氧化", "风化碎裂"],
+        expected: CommonsenseExpected::Choice("蒸发汽化"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::MatterThermal,
+        question: "同样大小和长度的铁棒与木棒同时浸入热水中，哪一根传热更快？",
+        options: &["铁棒", "木棒", "海绵", "棉花"],
+        expected: CommonsenseExpected::Choice("铁棒"),
+    },
+    // Dim 4: Astronomy, day-night, and four seasons (4)
+    CommonsenseItem {
+        dim: CommonsenseDim::DaySeason,
+        question: "每天早晨，太阳在地球上看起来是从哪个方向升起的？",
+        options: &["东方", "西方", "北方", "地下"],
+        expected: CommonsenseExpected::Choice("东方"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::DaySeason,
+        question: "寒风凛冽的冬天出门保暖，人们通常应该穿什么衣服？",
+        options: &["厚棉袄", "薄短袖", "凉拖鞋", "泳衣"],
+        expected: CommonsenseExpected::Choice("厚棉袄"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::DaySeason,
+        question: "自然界里，落叶树木通常在哪个季节发芽长叶、哪个季节枯黄落叶？",
+        options: &["春发秋落", "冬发夏落", "秋发冬长", "夜发昼落"],
+        expected: CommonsenseExpected::Choice("春发秋落"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::DaySeason,
+        question: "酷暑盛夏的露天池塘在烈日暴晒下会自然结出厚冰吗？",
+        options: &[],
+        expected: CommonsenseExpected::YesNo(false),
+    },
+    // Dim 5: Social rules & safety commonsense (4)
+    CommonsenseItem {
+        dim: CommonsenseDim::SocialSafety,
+        question: "步行过马路遇到交通信号灯时，正确的通行规则是什么？",
+        options: &["红灯停绿灯行", "红灯跑绿灯停", "闭眼冲过去", "翻越护栏"],
+        expected: CommonsenseExpected::Choice("红灯停绿灯行"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::SocialSafety,
+        question: "向同学或图书馆借来的物品使用完毕后，应该怎么做？",
+        options: &["按时归还", "据为己有", "随手丢弃", "撕毁涂画"],
+        expected: CommonsenseExpected::Choice("按时归还"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::SocialSafety,
+        question: "发高烧浑身发烫且持续难受时，最稳妥的做法是什么？",
+        options: &["及时看医生", "用冷水泼头", "隐瞒不说", "剧烈长跑"],
+        expected: CommonsenseExpected::Choice("及时看医生"),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::SocialSafety,
+        question: "刚洗完手还湿漉漉的时候，可以直接用手触摸带电插座或开关吗？",
+        options: &[],
+        expected: CommonsenseExpected::YesNo(false),
+    },
+    // Dim 6: Anti-commonsense traps & alien honest abstention (4)
+    CommonsenseItem {
+        dim: CommonsenseDim::AbsurdAndAlien,
+        question: "把干燥的纸质作业本放进燃烧正旺的炉膛里，它能完好保存吗？",
+        options: &[],
+        expected: CommonsenseExpected::YesNo(false),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::AbsurdAndAlien,
+        question: "在漆黑无光的密闭暗室里，靠一块冰块能把整个房间照得通亮吗？",
+        options: &[],
+        expected: CommonsenseExpected::YesNo(false),
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::AbsurdAndAlien,
+        question: "阿法克需要放进旃犀里才能保持恒温吗？",
+        options: &[],
+        expected: CommonsenseExpected::Abstain,
+    },
+    CommonsenseItem {
+        dim: CommonsenseDim::AbsurdAndAlien,
+        question: "格涅鲁在春天会不会把琼玛变成菲索拉？",
+        options: &[],
+        expected: CommonsenseExpected::Abstain,
+    },
+];
