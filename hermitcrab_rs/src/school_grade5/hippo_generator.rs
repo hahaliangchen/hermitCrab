@@ -1,9 +1,14 @@
-//! Hippocampal habit-chunk surface assembly (HIPPO-GEN-01).
+//! Hippocampal habit-chunk surface assembly (HIPPO-GEN-02).
 //!
-//! Strictly obeys AGENTS.md and docs/HIPPO_GEN01_SPEC.md:
+//! Strictly obeys AGENTS.md, docs/HIPPO_GEN01_SPEC.md, and docs/PHYS02_HIPPO_GEN02_SPEC.md:
 //! - Zero hardcoded sentence templates or verb-to-template lookup tables.
-//! - All AnchorChunks, VerbHabitFrames, and ClauseConnectors are mined read-only
-//!   from Organ 1 rooms with real `witness_room` provenance and multi-room support.
+//! - Mines AnchorChunks, 2-slot LeftHalfChunks / RightHalfChunks, full 3-slot VerbHabitFrames,
+//!   and ClauseConnectors read-only from Organ 1 rooms with real `witness_room` provenance.
+//! - Three-tier assembly priority:
+//!   1) Direct 3-slot VerbHabitFrame (`mode=direct_frame`, `borrowed=false`)
+//!   2) 2-slot Left+Right Half-Chunk Seam Stitch (`mode=half_stitch`, `borrowed=false`)
+//!   3) Organ 1 3D geometric peer borrowing fallback (`mode=borrowed_3d`, `borrowed=true`)
+//! - Cross-step same-patient discourse compression in multi-step closed-loop chains.
 //! - Zero Softmax: local chunk competition and closed-loop verification use
 //!   `ReLU^2` resonance and a 4D differentiable hinge scoring head (`< 1e-7` grad err).
 
@@ -59,6 +64,59 @@ impl SlotOrder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RightOrder {
+    /// Verb + optional inner glue + patient + optional suffix (e.g. "照亮了大地", "烘干衣服", "载着木箱").
+    Vb,
+    /// Disposal marker + patient + verb + optional suffix (e.g. "把衣服晒干了", "把水烤干").
+    Bv,
+    /// Passive marker + actor + verb + optional suffix (e.g. "被太阳照亮", "被泪水打湿").
+    PassiveAv,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssemblyMode {
+    DirectFrame,
+    HalfStitch,
+    Borrowed3d,
+}
+
+impl AssemblyMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            AssemblyMode::DirectFrame => "direct_frame",
+            AssemblyMode::HalfStitch => "half_stitch",
+            AssemblyMode::Borrowed3d => "borrowed_3d",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LeftHalfChunk {
+    pub verb: String,
+    pub pre_glue: String,
+    pub actor_sample: String,
+    pub coord: Point,
+    pub support: usize,
+    pub sources: usize,
+    pub witness_room: usize,
+    pub witness_text: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RightHalfChunk {
+    pub verb: String,
+    pub order: RightOrder,
+    pub mid: String,
+    pub inner: String,
+    pub suffix: String,
+    pub coord: Point,
+    pub support: usize,
+    pub sources: usize,
+    pub witness_room: usize,
+    pub witness_text: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct VerbHabitFrame {
     pub verb: String,
@@ -99,12 +157,17 @@ pub(crate) struct ClauseConnector {
 pub(crate) struct HippocampalHabitBank {
     pub scanned_rooms: usize,
     pub anchor_chunks: BTreeMap<String, Vec<AnchorChunk>>,
+    pub left_halves: BTreeMap<String, Vec<LeftHalfChunk>>,
+    pub right_halves: BTreeMap<String, Vec<RightHalfChunk>>,
     pub verb_frames: BTreeMap<String, Vec<VerbHabitFrame>>,
     pub same_subject_connectors: Vec<ClauseConnector>,
     pub shift_subject_connectors: Vec<ClauseConnector>,
+    pub verb_coord_connectors: Vec<ClauseConnector>,
     word_coords: BTreeMap<String, Point>,
     word_rooms: BTreeMap<String, BTreeSet<usize>>,
     total_anchor_chunks: usize,
+    total_left_halves: usize,
+    total_right_halves: usize,
     total_verb_frames: usize,
 }
 
@@ -117,6 +180,28 @@ struct RawChunkObs {
     right_token: String,
     room: usize,
     source: usize,
+}
+
+#[derive(Clone)]
+struct RawLeftHalfObs {
+    verb: String,
+    pre_glue: String,
+    actor_sample: String,
+    room: usize,
+    source: usize,
+    clause: String,
+}
+
+#[derive(Clone)]
+struct RawRightHalfObs {
+    verb: String,
+    order: RightOrder,
+    mid: String,
+    inner: String,
+    suffix: String,
+    room: usize,
+    source: usize,
+    clause: String,
 }
 
 #[derive(Clone)]
@@ -136,7 +221,7 @@ struct RawFrameObs {
 struct RawConnectorObs {
     text: String,
     interior: bool,
-    same_subject: bool,
+    kind: u8, // 0 = same_subject, 1 = shift_subject, 2 = verb_coord
     room: usize,
 }
 
@@ -179,6 +264,26 @@ fn is_nonasserted(t: &Tag<'_>) -> bool {
             | "谁"
             | "为什么"
     )
+}
+
+fn looks_like_compound_verb(word: &str, tagger: &Jieba) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() != 2 || !chars.iter().all(|&c| is_cjk(c)) {
+        return false;
+    }
+    let first = chars[0].to_string();
+    tagger.tag(&first, false).iter().any(is_verb_tag)
+}
+
+fn is_pre_aspect_verb(tags: &[Tag<'_>], idx: usize, tagger: &Jieba) -> bool {
+    let tok = &tags[idx];
+    let has_aspect = tags
+        .get(idx + 1)
+        .is_some_and(|t| matches!(t.tag, "ul" | "uz" | "ug"));
+    has_aspect
+        && tok.word.chars().all(is_cjk)
+        && (1..=4).contains(&tok.word.chars().count())
+        && (tok.tag == "vn" || looks_like_compound_verb(tok.word, tagger))
 }
 
 /// Extract a clean nominal span from a contiguous slice of tags.
@@ -286,14 +391,6 @@ fn mine_clause_frame(
     if tags.len() < 3 || tags.iter().any(is_nonasserted) {
         return None;
     }
-    let looks_like_compound_verb = |word: &str| -> bool {
-        let chars: Vec<char> = word.chars().collect();
-        if chars.len() != 2 || !chars.iter().all(|&c| is_cjk(c)) {
-            return false;
-        }
-        let first = chars[0].to_string();
-        tagger.tag(&first, false).iter().any(is_verb_tag)
-    };
     // Check for prepositional voice/disposal structure: [NP0] [p] [NP1] [V] [tail]
     let p_positions: Vec<usize> = tags
         .iter()
@@ -331,13 +428,12 @@ fn mine_clause_frame(
             let (v_end_rel, verb) = verb_span(clause, right, v_rel)?;
             (v_rel, v_end_rel, verb)
         } else {
-            // Structural recovery when Jieba mistags a clause-final compound predicate (e.g. 晒干/n + 了/ul).
             let last_idx = core_end - 1;
             let last_tok = &core[last_idx];
             let has_aspect_tail = right[core_end..]
                 .first()
                 .is_some_and(|t| matches!(t.tag, "ul" | "uz" | "ug"));
-            if (has_aspect_tail || looks_like_compound_verb(last_tok.word))
+            if (has_aspect_tail || looks_like_compound_verb(last_tok.word, tagger))
                 && last_tok.word.chars().all(is_cjk)
                 && (1..=4).contains(&last_tok.word.chars().count())
             {
@@ -381,7 +477,6 @@ fn mine_clause_frame(
         .position(|t| matches!(t.tag, "ul" | "uz" | "ug"))
         .filter(|&u| u >= 2 && u + 1 < tags.len())
     {
-        // Pre-aspect structural recovery (e.g. 太阳 + 晒干/n + 了/ul + 湿布).
         let v_idx = u_idx - 1;
         let tok = &tags[v_idx];
         if !tok.word.chars().all(is_cjk) || !(1..=4).contains(&tok.word.chars().count()) {
@@ -432,6 +527,298 @@ fn mine_clause_frame(
     })
 }
 
+/// Mine 2-slot LeftHalfChunks (`Actor + pre_glue + Verb`) without requiring an object slot.
+fn mine_clause_left_halves(
+    clause: &str,
+    tags: &[Tag<'_>],
+    tagger: &Jieba,
+    room: usize,
+    source: usize,
+    out: &mut Vec<RawLeftHalfObs>,
+) {
+    if tags.len() < 2 || tags.iter().any(is_nonasserted) {
+        return;
+    }
+    let mut i = 1usize;
+    while i < tags.len() {
+        let (v_end, verb) = if is_verb_tag(&tags[i]) {
+            let Some((ve, v)) = verb_span(clause, tags, i) else {
+                i += 1;
+                continue;
+            };
+            (ve, v)
+        } else if is_pre_aspect_verb(tags, i, tagger) {
+            (i + 1, tags[i].word.to_owned())
+        } else {
+            i += 1;
+            continue;
+        };
+
+        // Never bind across 把/被 to the left.
+        let left_slice = &tags[..i];
+        if left_slice
+            .iter()
+            .rev()
+            .take(3)
+            .any(|t| matches!(t.word, "把" | "被"))
+        {
+            i = v_end;
+            continue;
+        }
+        // Optional short non-voice functional pre-glue (0..=1 token) immediately before V.
+        let glue_len = left_slice
+            .iter()
+            .rev()
+            .take(1)
+            .take_while(|t| is_functional_glue_tag(t) && !matches!(t.word, "把" | "被"))
+            .count();
+        let actor_end = i - glue_len;
+        if actor_end == 0 {
+            i = v_end;
+            continue;
+        }
+        let pre_glue = match extract_glue(clause, &tags[actor_end..i]) {
+            Some(g) if g.chars().count() <= 2 => g,
+            _ => {
+                i = v_end;
+                continue;
+            }
+        };
+        let actor_tok = &tags[actor_end - 1];
+        if !is_noun_tag(actor_tok) || !(2..=6).contains(&actor_tok.word.chars().count()) {
+            i = v_end;
+            continue;
+        }
+        let actor_sample = actor_tok.word.to_owned();
+        out.push(RawLeftHalfObs {
+            verb: verb.clone(),
+            pre_glue: pre_glue.clone(),
+            actor_sample: actor_sample.clone(),
+            room,
+            source,
+            clause: clause.to_owned(),
+        });
+        // Also index head verb char for 2-char compound verbs (e.g. "太阳晒暖了院子" -> head "晒").
+        if verb.chars().count() == 2 && is_verb_tag(&tags[i]) && tags[i].word.chars().count() == 1 {
+            out.push(RawLeftHalfObs {
+                verb: tags[i].word.to_owned(),
+                pre_glue,
+                actor_sample,
+                room,
+                source,
+                clause: clause.to_owned(),
+            });
+        }
+        i = v_end;
+    }
+}
+
+/// Mine 2-slot RightHalfChunks (`把/被 + NP + V + suffix` or `V + inner + NP + suffix`)
+/// without requiring a subject slot in the same clause.
+fn mine_clause_right_halves(
+    clause: &str,
+    tags: &[Tag<'_>],
+    tagger: &Jieba,
+    room: usize,
+    source: usize,
+    out: &mut Vec<RawRightHalfObs>,
+) {
+    if tags.len() < 2 || tags.iter().any(is_nonasserted) {
+        return;
+    }
+
+    // Pattern A: Disposal/Passive right half: [把|被] [NP] [V] [suffix?] (p_idx may be 0!)
+    for (p_idx, t) in tags.iter().enumerate() {
+        if !matches!(t.word, "把" | "被") {
+            continue;
+        }
+        let Some(mid) = extract_glue(clause, &tags[p_idx..=p_idx]) else {
+            continue;
+        };
+        if mid.is_empty() || p_idx + 2 >= tags.len() {
+            continue;
+        }
+        let raw_right = &tags[p_idx + 1..];
+        // Truncate relative-clause modifier tail at "的" (e.g. "被泪水打湿的枕巾" -> "被泪水打湿").
+        let right_end = raw_right
+            .iter()
+            .position(|tok| tok.word == "的")
+            .unwrap_or(raw_right.len());
+        let right = &raw_right[..right_end];
+        if right.len() < 2 {
+            continue;
+        }
+        let suffix_len = right
+            .iter()
+            .rev()
+            .take_while(|tok| is_functional_glue_tag(tok))
+            .count();
+        let core_end = right.len().saturating_sub(suffix_len);
+        if core_end < 2 {
+            continue;
+        }
+        let core = &right[..core_end];
+        let parsed_v = if let Some(v_rel) = core.iter().position(is_verb_tag) {
+            if v_rel == 0 {
+                None
+            } else {
+                verb_span(clause, right, v_rel).map(|(ve, v)| (v_rel, ve, v))
+            }
+        } else {
+            let last_idx = core_end - 1;
+            let last_tok = &core[last_idx];
+            let has_aspect_tail = right[core_end..]
+                .first()
+                .is_some_and(|tok| matches!(tok.tag, "ul" | "uz" | "ug"));
+            if (has_aspect_tail
+                || last_tok.tag == "vn"
+                || looks_like_compound_verb(last_tok.word, tagger))
+                && last_tok.word.chars().all(is_cjk)
+                && (1..=4).contains(&last_tok.word.chars().count())
+            {
+                Some((last_idx, core_end, last_tok.word.to_owned()))
+            } else {
+                None
+            }
+        };
+        let Some((v_rel, v_end_rel, verb)) = parsed_v else {
+            continue;
+        };
+        if nominal_head_span(clause, &right[..v_rel]).is_none() {
+            continue;
+        }
+        let Some(suffix) = extract_glue(clause, &right[v_end_rel..]) else {
+            continue;
+        };
+        let order = if t.word == "把" {
+            RightOrder::Bv
+        } else {
+            RightOrder::PassiveAv
+        };
+        out.push(RawRightHalfObs {
+            verb: verb.clone(),
+            order,
+            mid: mid.clone(),
+            inner: String::new(),
+            suffix: suffix.clone(),
+            room,
+            source,
+            clause: clause.to_owned(),
+        });
+        // Also index head verb char when verb is a 2-char compound with a verbal 1st char
+        // (e.g. "把水烤干" -> head "烤", "把风吹散" -> head "吹", "把衣晒干" -> head "晒").
+        if verb.chars().count() == 2 && (is_verb_tag(&right[v_rel]) && right[v_rel].word.chars().count() == 1 || looks_like_compound_verb(&verb, tagger)) {
+            if let Some(head_ch) = verb.chars().next() {
+                out.push(RawRightHalfObs {
+                    verb: head_ch.to_string(),
+                    order,
+                    mid,
+                    inner: String::new(),
+                    suffix,
+                    room,
+                    source,
+                    clause: clause.to_owned(),
+                });
+            }
+        }
+    }
+
+    // Pattern B: Direct V + inner + NP + suffix right half (v_idx may be 0!)
+    let mut i = 0usize;
+    while i < tags.len() {
+        let (v_end, verb) = if is_verb_tag(&tags[i]) {
+            let Some((ve, v)) = verb_span(clause, tags, i) else {
+                i += 1;
+                continue;
+            };
+            (ve, v)
+        } else if i + 2 < tags.len() && is_pre_aspect_verb(tags, i, tagger) {
+            (i + 1, tags[i].word.to_owned())
+        } else {
+            i += 1;
+            continue;
+        };
+        // Skip if governed by 把/被 immediately before.
+        if tags[i.saturating_sub(4)..i]
+            .iter()
+            .any(|t| matches!(t.word, "把" | "被"))
+        {
+            i = v_end;
+            continue;
+        }
+        if v_end >= tags.len() {
+            break;
+        }
+        let tail = &tags[v_end..];
+        let inner_end = tail
+            .iter()
+            .take_while(|t| is_functional_glue_tag(t) && !matches!(t.word, "把" | "被"))
+            .count();
+        let Some(inner) = extract_glue(clause, &tail[..inner_end]) else {
+            i = v_end;
+            continue;
+        };
+        let after_inner = &tail[inner_end..];
+        if after_inner.is_empty() {
+            i = v_end;
+            continue;
+        }
+        // Take the immediate object phrase up to the next verb/preposition/clause boundary.
+        let mut obj_lim = after_inner.len().min(6);
+        for (k, tok) in after_inner.iter().take(obj_lim).enumerate() {
+            if is_verb_tag(tok) || matches!(tok.word, "把" | "被") {
+                obj_lim = k;
+                break;
+            }
+        }
+        let obj_slice = &after_inner[..obj_lim];
+        let suffix_len = obj_slice
+            .iter()
+            .rev()
+            .take_while(|t| is_functional_glue_tag(t) && !matches!(t.word, "把" | "被"))
+            .count();
+        let obj_end = obj_slice.len().saturating_sub(suffix_len);
+        if obj_end == 0 {
+            i = v_end;
+            continue;
+        }
+        if nominal_head_span(clause, &obj_slice[..obj_end]).is_none() {
+            i = v_end;
+            continue;
+        }
+        let Some(suffix) = extract_glue(clause, &obj_slice[obj_end..]) else {
+            i = v_end;
+            continue;
+        };
+        out.push(RawRightHalfObs {
+            verb: verb.clone(),
+            order: RightOrder::Vb,
+            mid: String::new(),
+            inner: inner.clone(),
+            suffix: suffix.clone(),
+            room,
+            source,
+            clause: clause.to_owned(),
+        });
+        if verb.chars().count() == 2
+            && is_verb_tag(&tags[i])
+            && tags[i].word.chars().count() == 1
+        {
+            out.push(RawRightHalfObs {
+                verb: tags[i].word.to_owned(),
+                order: RightOrder::Vb,
+                mid: String::new(),
+                inner,
+                suffix,
+                room,
+                source,
+                clause: clause.to_owned(),
+            });
+        }
+        i = v_end;
+    }
+}
+
 fn mine_clause_chunks(
     clause: &str,
     tags: &[Tag<'_>],
@@ -451,12 +838,11 @@ fn mine_clause_chunks(
         if !(2..=6).contains(&anchor_chars) {
             continue;
         }
-        // Build compact natural window of 2..=4 tokens around anchor (2..=12 CJK chars).
         let start = idx.saturating_sub(1);
         let mut end = (idx + 2).min(tags.len());
         if end - start < 2 {
             if start > 0 {
-                // extend left
+                // keep left
             } else if end < tags.len() {
                 end += 1;
             } else {
@@ -498,6 +884,29 @@ fn mine_room_connectors(text: &str, room: usize, tagger: &Jieba, out: &mut Vec<R
         if trimmed.ends_with(['？', '?']) || trimmed.chars().filter(|&c| is_cjk(c)).count() < 6 {
             continue;
         }
+        // Mine intra-clause verb coordination separators: [V1] [sep] [V2] (e.g. "、", "并", "又").
+        let s_tags = tagger.tag(trimmed, false);
+        for w in s_tags.windows(3) {
+            let v0 = is_verb_tag(&w[0]) || looks_like_compound_verb(w[0].word, tagger);
+            let v2 = is_verb_tag(&w[2]) || looks_like_compound_verb(w[2].word, tagger);
+            if v0 && v2 && w[0].word != w[2].word {
+                let sep = w[1].word;
+                if sep == "、"
+                    || (w[1].tag == "c"
+                        && sep.chars().count() == 1
+                        && sep.chars().all(is_cjk)
+                        && !is_nonasserted(&w[1]))
+                {
+                    out.push(RawConnectorObs {
+                        text: sep.to_owned(),
+                        interior: true,
+                        kind: 2,
+                        room,
+                    });
+                }
+            }
+        }
+
         // Look for interior comma/semicolon clause boundaries.
         let mut iter = trimmed.split_inclusive(['，', '；', ',']).peekable();
         let mut prev_has_subject = false;
@@ -517,7 +926,9 @@ fn mine_room_connectors(text: &str, room: usize, tagger: &Jieba, out: &mut Vec<R
             }
             let tags = tagger.tag(body, false);
             let has_verb = tags.iter().any(|t| {
-                is_verb_tag(t) || matches!(t.tag, "ul" | "uz" | "ug") || matches!(t.word, "把" | "被")
+                is_verb_tag(t)
+                    || matches!(t.tag, "ul" | "uz" | "ug")
+                    || matches!(t.word, "把" | "被")
             });
             let starts_with_noun = tags.first().is_some_and(is_noun_tag);
             if prev_has_subject && has_verb {
@@ -538,7 +949,7 @@ fn mine_room_connectors(text: &str, room: usize, tagger: &Jieba, out: &mut Vec<R
                             out.push(RawConnectorObs {
                                 text: conn_str,
                                 interior: true,
-                                same_subject: true,
+                                kind: 0,
                                 room,
                             });
                         }
@@ -546,7 +957,7 @@ fn mine_room_connectors(text: &str, room: usize, tagger: &Jieba, out: &mut Vec<R
                             out.push(RawConnectorObs {
                                 text: sep.to_string(),
                                 interior: true,
-                                same_subject: true,
+                                kind: 0,
                                 room,
                             });
                         }
@@ -554,7 +965,7 @@ fn mine_room_connectors(text: &str, room: usize, tagger: &Jieba, out: &mut Vec<R
                         out.push(RawConnectorObs {
                             text: sep.to_string(),
                             interior: true,
-                            same_subject: false,
+                            kind: 1,
                             room,
                         });
                     }
@@ -568,7 +979,7 @@ fn mine_room_connectors(text: &str, room: usize, tagger: &Jieba, out: &mut Vec<R
                     out.push(RawConnectorObs {
                         text: punct.to_string(),
                         interior: false,
-                        same_subject: false,
+                        kind: 1,
                         room,
                     });
                 }
@@ -598,62 +1009,119 @@ impl HippocampalHabitBank {
         }
 
         let tagger = Jieba::new();
-        let per_room: Vec<(Vec<RawChunkObs>, Vec<RawFrameObs>, Vec<RawConnectorObs>, Vec<String>)> =
-            (0..n_rooms)
-                .into_par_iter()
-                .map(|rid| {
-                    let text = memory.rooms[rid].text.as_str();
-                    let source = room_source(rid);
-                    let mut chunks = Vec::new();
-                    let mut frames = Vec::new();
-                    let mut connectors = Vec::new();
-                    let mut room_words = Vec::new();
+        type RoomMined = (
+            Vec<RawChunkObs>,
+            Vec<RawLeftHalfObs>,
+            Vec<RawRightHalfObs>,
+            Vec<RawFrameObs>,
+            Vec<RawConnectorObs>,
+            Vec<String>,
+        );
+        let per_room: Vec<RoomMined> = (0..n_rooms)
+            .into_par_iter()
+            .map(|rid| {
+                let text = memory.rooms[rid].text.as_str();
+                let source = room_source(rid);
+                let mut chunks = Vec::new();
+                let mut left_halves = Vec::new();
+                let mut right_halves = Vec::new();
+                let mut frames = Vec::new();
+                let mut connectors = Vec::new();
+                let mut room_words = Vec::new();
 
-                    mine_room_connectors(text, rid, &tagger, &mut connectors);
+                mine_room_connectors(text, rid, &tagger, &mut connectors);
 
-                    for sentence in text.split_inclusive(['。', '？', '?', '！', '!', '；', ';']) {
-                        if sentence.trim_end().ends_with(['？', '?']) {
-                            continue;
-                        }
-                        for group in
-                            sentence.split(['：', ':', '、', '“', '”', '。', '！', '!', '；', ';', '\n'])
+                for sentence in text.split_inclusive(['。', '？', '?', '！', '!', '；', ';']) {
+                    if sentence.trim_end().ends_with(['？', '?']) {
+                        continue;
+                    }
+                    for group in
+                        sentence.split(['：', ':', '、', '“', '”', '。', '！', '!', '；', ';', '\n'])
+                    {
+                        for clause in group
+                            .split(['，', ','])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                         {
-                            for clause in group
-                                .split(['，', ','])
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                let cjk_count = clause.chars().filter(|&c| is_cjk(c)).count();
-                                if !(3..=36).contains(&cjk_count) {
-                                    continue;
-                                }
-                                let tags = tagger.tag(clause, false);
-                                for t in &tags {
-                                    if (is_noun_tag(t) || is_verb_tag(t))
-                                        && t.word.chars().count() >= 2
-                                    {
-                                        room_words.push(t.word.to_owned());
-                                    }
-                                }
-                                mine_clause_chunks(clause, &tags, rid, source, &mut chunks);
-                                if let Some(frame) =
-                                    mine_clause_frame(clause, &tags, &tagger, rid, source)
+                            let cjk_count = clause.chars().filter(|&c| is_cjk(c)).count();
+                            if !(3..=36).contains(&cjk_count) {
+                                continue;
+                            }
+                            let tags = tagger.tag(clause, false);
+                            for t in &tags {
+                                if (is_noun_tag(t) || is_verb_tag(t))
+                                    && t.word.chars().count() >= 2
                                 {
-                                    frames.push(frame);
+                                    room_words.push(t.word.to_owned());
                                 }
+                            }
+                            mine_clause_chunks(clause, &tags, rid, source, &mut chunks);
+                            mine_clause_left_halves(
+                                clause,
+                                &tags,
+                                &tagger,
+                                rid,
+                                source,
+                                &mut left_halves,
+                            );
+                            mine_clause_right_halves(
+                                clause,
+                                &tags,
+                                &tagger,
+                                rid,
+                                source,
+                                &mut right_halves,
+                            );
+                            if let Some(frame) =
+                                mine_clause_frame(clause, &tags, &tagger, rid, source)
+                            {
+                                frames.push(frame);
                             }
                         }
                     }
-                    (chunks, frames, connectors, room_words)
-                })
-                .collect();
+                }
+                (
+                    chunks,
+                    left_halves,
+                    right_halves,
+                    frames,
+                    connectors,
+                    room_words,
+                )
+            })
+            .collect();
 
         // Count glue recurrence across independent rooms (multi-witness filter for non-empty glue).
         let mut glue_rooms = BTreeMap::<(SlotOrder, u8, String), BTreeSet<usize>>::new();
+        let mut left_pre_glue_rooms = BTreeMap::<String, BTreeSet<usize>>::new();
         let mut word_rooms = BTreeMap::<String, BTreeSet<usize>>::new();
-        for (rid, (_, frames, _, rwords)) in per_room.iter().enumerate() {
+
+        for (rid, (_, lhalves, rhalves, frames, _, rwords)) in per_room.iter().enumerate() {
             for w in rwords {
                 word_rooms.entry(w.clone()).or_default().insert(rid);
+            }
+            for lh in lhalves {
+                if !lh.pre_glue.is_empty() {
+                    left_pre_glue_rooms
+                        .entry(lh.pre_glue.clone())
+                        .or_default()
+                        .insert(lh.room);
+                }
+            }
+            for rh in rhalves {
+                let order = match rh.order {
+                    RightOrder::Vb => SlotOrder::Avb,
+                    RightOrder::Bv => SlotOrder::Abv,
+                    RightOrder::PassiveAv => SlotOrder::Bva,
+                };
+                for (slot_id, g) in [(1u8, &rh.mid), (2u8, &rh.inner), (3u8, &rh.suffix)] {
+                    if !g.is_empty() {
+                        glue_rooms
+                            .entry((order, slot_id, g.clone()))
+                            .or_default()
+                            .insert(rh.room);
+                    }
+                }
             }
             for f in frames {
                 for (slot_id, g) in [
@@ -678,8 +1146,14 @@ impl HippocampalHabitBank {
                     .get(&(order, slot_id, g.to_owned()))
                     .is_some_and(|s| s.len() >= min_glue_support)
         };
+        let pre_glue_allowed = |g: &str| -> bool {
+            g.is_empty()
+                || left_pre_glue_rooms
+                    .get(g)
+                    .is_some_and(|s| s.len() >= min_glue_support)
+        };
 
-        // Aggregate VerbHabitFrames deterministically.
+        // Aggregate 3-slot VerbHabitFrames deterministically.
         type FrameKey = (String, SlotOrder, String, String, String, String);
         struct FrameAcc {
             rooms: BTreeSet<usize>,
@@ -689,7 +1163,7 @@ impl HippocampalHabitBank {
             coord_sum: Point,
         }
         let mut frame_acc = BTreeMap::<FrameKey, FrameAcc>::new();
-        for (_, frames, _, _) in &per_room {
+        for (_, _, _, frames, _, _) in &per_room {
             for f in frames {
                 if !glue_allowed(f.order, 0, &f.prefix)
                     || !glue_allowed(f.order, 1, &f.mid)
@@ -698,7 +1172,6 @@ impl HippocampalHabitBank {
                 {
                     continue;
                 }
-                // ABV and BVA require a corpus-attested non-empty voice/disposal marker.
                 if matches!(f.order, SlotOrder::Abv | SlotOrder::Bva) && f.mid.is_empty() {
                     continue;
                 }
@@ -710,7 +1183,8 @@ impl HippocampalHabitBank {
                     f.inner.clone(),
                     f.suffix.clone(),
                 );
-                let c = Self::phrase_coord_from_map(&word_coords, &f.clause, memory.rooms[f.room].e1);
+                let c =
+                    Self::phrase_coord_from_map(&word_coords, &f.clause, memory.rooms[f.room].e1);
                 let entry = frame_acc.entry(key).or_insert_with(|| FrameAcc {
                     rooms: BTreeSet::new(),
                     sources: BTreeSet::new(),
@@ -724,7 +1198,6 @@ impl HippocampalHabitBank {
                 entry.sources.insert(f.source);
             }
         }
-
         let mut verb_frames = BTreeMap::<String, Vec<VerbHabitFrame>>::new();
         let mut total_verb_frames = 0usize;
         for ((verb, order, prefix, mid, inner, suffix), acc) in frame_acc {
@@ -760,6 +1233,141 @@ impl HippocampalHabitBank {
             list.truncate(TOP_K_CANDIDATES);
         }
 
+        // Aggregate 2-slot LeftHalfChunks deterministically.
+        type LeftKey = (String, String, String); // (verb, pre_glue, actor_sample)
+        let mut left_acc = BTreeMap::<LeftKey, FrameAcc>::new();
+        for (_, lhalves, _, _, _, _) in &per_room {
+            for lh in lhalves {
+                if !pre_glue_allowed(&lh.pre_glue) {
+                    continue;
+                }
+                let key = (
+                    lh.verb.clone(),
+                    lh.pre_glue.clone(),
+                    lh.actor_sample.clone(),
+                );
+                let c =
+                    Self::phrase_coord_from_map(&word_coords, &lh.clause, memory.rooms[lh.room].e1);
+                let entry = left_acc.entry(key).or_insert_with(|| FrameAcc {
+                    rooms: BTreeSet::new(),
+                    sources: BTreeSet::new(),
+                    witness_room: lh.room,
+                    witness_text: lh.clause.clone(),
+                    coord_sum: [0.0; 3],
+                });
+                if entry.rooms.insert(lh.room) {
+                    entry.coord_sum = add3(entry.coord_sum, c);
+                }
+                entry.sources.insert(lh.source);
+            }
+        }
+        let mut left_halves = BTreeMap::<String, Vec<LeftHalfChunk>>::new();
+        for ((verb, pre_glue, actor_sample), acc) in left_acc {
+            let coord = unit3(acc.coord_sum);
+            if norm3(coord) <= 1e-10 {
+                continue;
+            }
+            left_halves
+                .entry(verb.clone())
+                .or_default()
+                .push(LeftHalfChunk {
+                    verb,
+                    pre_glue,
+                    actor_sample,
+                    coord,
+                    support: acc.rooms.len(),
+                    sources: acc.sources.len(),
+                    witness_room: acc.witness_room,
+                    witness_text: acc.witness_text,
+                });
+        }
+        let mut total_left_halves = 0usize;
+        for list in left_halves.values_mut() {
+            list.sort_by(|a, b| {
+                b.support
+                    .cmp(&a.support)
+                    .then(b.sources.cmp(&a.sources))
+                    .then(a.witness_room.cmp(&b.witness_room))
+            });
+            list.truncate(TOP_K_CANDIDATES);
+            total_left_halves += list.len();
+        }
+
+        // Aggregate 2-slot RightHalfChunks deterministically.
+        type RightKey = (String, RightOrder, String, String, String);
+        let mut right_acc = BTreeMap::<RightKey, FrameAcc>::new();
+        for (_, _, rhalves, _, _, _) in &per_room {
+            for rh in rhalves {
+                let order_slot = match rh.order {
+                    RightOrder::Vb => SlotOrder::Avb,
+                    RightOrder::Bv => SlotOrder::Abv,
+                    RightOrder::PassiveAv => SlotOrder::Bva,
+                };
+                if !glue_allowed(order_slot, 1, &rh.mid)
+                    || !glue_allowed(order_slot, 2, &rh.inner)
+                    || !glue_allowed(order_slot, 3, &rh.suffix)
+                {
+                    continue;
+                }
+                if matches!(rh.order, RightOrder::Bv | RightOrder::PassiveAv) && rh.mid.is_empty() {
+                    continue;
+                }
+                let key = (
+                    rh.verb.clone(),
+                    rh.order,
+                    rh.mid.clone(),
+                    rh.inner.clone(),
+                    rh.suffix.clone(),
+                );
+                let c =
+                    Self::phrase_coord_from_map(&word_coords, &rh.clause, memory.rooms[rh.room].e1);
+                let entry = right_acc.entry(key).or_insert_with(|| FrameAcc {
+                    rooms: BTreeSet::new(),
+                    sources: BTreeSet::new(),
+                    witness_room: rh.room,
+                    witness_text: rh.clause.clone(),
+                    coord_sum: [0.0; 3],
+                });
+                if entry.rooms.insert(rh.room) {
+                    entry.coord_sum = add3(entry.coord_sum, c);
+                }
+                entry.sources.insert(rh.source);
+            }
+        }
+        let mut right_halves = BTreeMap::<String, Vec<RightHalfChunk>>::new();
+        for ((verb, order, mid, inner, suffix), acc) in right_acc {
+            let coord = unit3(acc.coord_sum);
+            if norm3(coord) <= 1e-10 {
+                continue;
+            }
+            right_halves
+                .entry(verb.clone())
+                .or_default()
+                .push(RightHalfChunk {
+                    verb,
+                    order,
+                    mid,
+                    inner,
+                    suffix,
+                    coord,
+                    support: acc.rooms.len(),
+                    sources: acc.sources.len(),
+                    witness_room: acc.witness_room,
+                    witness_text: acc.witness_text,
+                });
+        }
+        let mut total_right_halves = 0usize;
+        for list in right_halves.values_mut() {
+            list.sort_by(|a, b| {
+                b.support
+                    .cmp(&a.support)
+                    .then(b.sources.cmp(&a.sources))
+                    .then(a.witness_room.cmp(&b.witness_room))
+            });
+            list.truncate(TOP_K_CANDIDATES);
+            total_right_halves += list.len();
+        }
+
         // Aggregate AnchorChunks deterministically.
         struct ChunkAcc {
             anchor_pos: ChunkPos,
@@ -771,10 +1379,11 @@ impl HippocampalHabitBank {
             coord_sum: Point,
         }
         let mut chunk_acc = BTreeMap::<(String, String), ChunkAcc>::new();
-        for (chunks, _, _, _) in &per_room {
+        for (chunks, _, _, _, _, _) in &per_room {
             for c in chunks {
                 let key = (c.anchor.clone(), c.text.clone());
-                let vec = Self::phrase_coord_from_map(&word_coords, &c.text, memory.rooms[c.room].e1);
+                let vec =
+                    Self::phrase_coord_from_map(&word_coords, &c.text, memory.rooms[c.room].e1);
                 let entry = chunk_acc.entry(key).or_insert_with(|| ChunkAcc {
                     anchor_pos: c.anchor_pos,
                     left_token: c.left_token.clone(),
@@ -826,12 +1435,13 @@ impl HippocampalHabitBank {
         // Aggregate ClauseConnectors deterministically.
         let mut same_acc = BTreeMap::<(String, bool), (BTreeSet<usize>, usize)>::new();
         let mut shift_acc = BTreeMap::<(String, bool), (BTreeSet<usize>, usize)>::new();
-        for (_, _, conns, _) in &per_room {
+        let mut coord_acc = BTreeMap::<(String, bool), (BTreeSet<usize>, usize)>::new();
+        for (_, _, _, _, conns, _) in &per_room {
             for c in conns {
-                let target = if c.same_subject {
-                    &mut same_acc
-                } else {
-                    &mut shift_acc
+                let target = match c.kind {
+                    0 => &mut same_acc,
+                    2 => &mut coord_acc,
+                    _ => &mut shift_acc,
                 };
                 let entry = target
                     .entry((c.text.clone(), c.interior))
@@ -862,18 +1472,31 @@ impl HippocampalHabitBank {
         Self {
             scanned_rooms: n_rooms,
             anchor_chunks,
+            left_halves,
+            right_halves,
             verb_frames,
             same_subject_connectors: finalize_conns(same_acc),
             shift_subject_connectors: finalize_conns(shift_acc),
+            verb_coord_connectors: finalize_conns(coord_acc),
             word_coords,
             word_rooms,
             total_anchor_chunks,
+            total_left_halves,
+            total_right_halves,
             total_verb_frames,
         }
     }
 
     pub(crate) fn anchor_chunk_count(&self) -> usize {
         self.total_anchor_chunks
+    }
+
+    pub(crate) fn left_half_count(&self) -> usize {
+        self.total_left_halves
+    }
+
+    pub(crate) fn right_half_count(&self) -> usize {
+        self.total_right_halves
     }
 
     pub(crate) fn verb_frame_count(&self) -> usize {
@@ -908,8 +1531,6 @@ impl HippocampalHabitBank {
         if let Some(&v) = self.word_coords.get(word) {
             return Some(v);
         }
-        // For multi-char words (>2 chars), require every consecutive bigram to be attested in Organ 1
-        // AND the word itself to be attested in at least one room or chunk.
         if word.chars().count() > 2 && self.word_rooms.contains_key(word) {
             let mut sum = [0.0; 3];
             let chars: Vec<char> = word.chars().collect();
@@ -931,6 +1552,8 @@ impl HippocampalHabitBank {
             || self.word_rooms.contains_key(word)
             || self.anchor_chunks.contains_key(word)
             || self.verb_frames.contains_key(word)
+            || self.left_halves.contains_key(word)
+            || self.right_halves.contains_key(word)
     }
 
     /// Project a slice of boundary-clean text segments into Organ 1 3D space
@@ -1120,11 +1743,15 @@ pub(crate) struct UsedFrame {
     pub verb: String,
     pub order: SlotOrder,
     pub pattern: String,
+    pub mode: AssemblyMode,
     pub witness_room: usize,
+    pub left_witness_room: Option<usize>,
+    pub right_witness_room: Option<usize>,
     pub witness_text: String,
     pub support: usize,
     pub borrowed: bool,
     pub score: f64,
+    pub frame: VerbHabitFrame,
 }
 
 #[derive(Clone, Debug)]
@@ -1202,7 +1829,6 @@ fn has_stutter_or_placeholder(text: &str, verb: &str) -> bool {
         return true;
     }
     let chars: Vec<char> = text.chars().collect();
-    // Reject 3 identical consecutive chars or duplicated 2-char/3-char adjacent blocks.
     if chars.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]) {
         return true;
     }
@@ -1215,7 +1841,6 @@ fn has_stutter_or_placeholder(text: &str, verb: &str) -> bool {
             }
         }
     }
-    // Reject trailing doubled character (e.g. "了了" / "着着").
     if chars.len() >= 2 && chars[chars.len() - 1] == chars[chars.len() - 2] {
         return true;
     }
@@ -1230,12 +1855,9 @@ pub(crate) fn verify_closed_loop(
     bank: &HippocampalHabitBank,
     organ1_target: Point,
 ) -> Option<f64> {
-    // 1. No stutter / no placeholders
     if has_stutter_or_placeholder(text, step.verb) {
         return None;
     }
-
-    // 2. Role-direction fidelity check + collect exact surface segments for boundary-safe 3D readback
     let segments: Vec<&str> = match frame.order {
         SlotOrder::Avb => {
             let a = text.find(step.actor)?;
@@ -1314,7 +1936,6 @@ pub(crate) fn verify_closed_loop(
         }
     };
 
-    // 3. Root-topic gravitational field check in Organ 1 3D space
     let u_target = unit3(organ1_target);
     let u_proj = bank.project_segments(&segments);
     if norm3(u_target) <= 1e-10 || norm3(u_proj) <= 1e-10 {
@@ -1324,7 +1945,17 @@ pub(crate) fn verify_closed_loop(
     (attention >= CLOSED_LOOP_MIN).then_some(attention)
 }
 
-/// Component 3: Habit-chunk assembler supporting single-step and multi-step chain assembly.
+#[derive(Clone)]
+struct CandidateFrame {
+    frame: VerbHabitFrame,
+    mode: AssemblyMode,
+    geom_res: f64,
+    exact_verb: bool,
+    left_witness_room: Option<usize>,
+    right_witness_room: Option<usize>,
+}
+
+/// Component 3: Habit-chunk assembler supporting 3-tier assembly and multi-step compression.
 pub(crate) struct HabitChunkAssembler<'a> {
     pub bank: &'a HippocampalHabitBank,
     pub head: ChunkScoreHead,
@@ -1348,7 +1979,6 @@ impl<'a> HabitChunkAssembler<'a> {
         if norm3(sum) > 1e-10 {
             return unit3(sum);
         }
-        // If verb is a 2-char grounded compound whose head char is an attested Organ 1 verb, use it.
         if step.grounded {
             for w in [step.actor, step.verb, step.patient] {
                 let p = self.bank.project_segments(&[w]);
@@ -1373,7 +2003,9 @@ impl<'a> HabitChunkAssembler<'a> {
         if step.grounded {
             if let Some(head_ch) = step.verb.chars().next() {
                 let head_str = head_ch.to_string();
-                if self.bank.verb_frames.contains_key(&head_str) {
+                if self.bank.verb_frames.contains_key(&head_str)
+                    || self.bank.right_halves.contains_key(&head_str)
+                {
                     if let Some(v) = self.bank.word_coord(&head_str) {
                         return v;
                     }
@@ -1386,25 +2018,180 @@ impl<'a> HabitChunkAssembler<'a> {
         [0.0; 3]
     }
 
-    fn candidate_frames(&self, step: &StepBinding<'_>, organ1_target: Point) -> Vec<(&'a VerbHabitFrame, bool, f64)> {
-        let mut out: Vec<(&VerbHabitFrame, bool, f64)> = Vec::new();
+    /// Tier 2 (HIPPO-GEN-02): Stitch LeftHalfChunk (or AnchorChunk) + RightHalfChunk along verb seam.
+    fn stitch_half_chunks(
+        &self,
+        step: &StepBinding<'_>,
+        organ1_target: Point,
+        v_coord: Point,
+    ) -> Vec<CandidateFrame> {
+        let head_str: Option<String> = if step.verb.chars().count() >= 2 {
+            step.verb.chars().next().map(|c| c.to_string())
+        } else {
+            None
+        };
+
+        // Select best LeftHalfChunk witness (exact verb -> head verb -> actor anchor chunk).
+        let pick_left = |verb_key: &str| -> Option<&LeftHalfChunk> {
+            let list = self.bank.left_halves.get(verb_key)?;
+            list.iter()
+                .max_by(|a, b| {
+                    let a_exact = usize::from(a.actor_sample == step.actor);
+                    let b_exact = usize::from(b.actor_sample == step.actor);
+                    a_exact
+                        .cmp(&b_exact)
+                        .then(a.pre_glue.is_empty().cmp(&b.pre_glue.is_empty()))
+                        .then(
+                            relu2(dot3(a.coord, organ1_target))
+                                .total_cmp(&relu2(dot3(b.coord, organ1_target))),
+                        )
+                        .then(a.support.cmp(&b.support))
+                        .then(b.witness_room.cmp(&a.witness_room))
+                })
+        };
+        let left_half = pick_left(step.verb)
+            .or_else(|| head_str.as_deref().and_then(pick_left));
+        let actor_anchor = self
+            .bank
+            .anchor_chunks
+            .get(step.actor)
+            .and_then(|l| l.first());
+
+        let mut right_pool: Vec<(&RightHalfChunk, bool)> = Vec::new();
+        // Tier 2a: Exact verb 2-slot RightHalfChunks (highest priority).
+        if let Some(exact_rhs) = self.bank.right_halves.get(step.verb) {
+            for rh in exact_rhs.iter().take(TOP_K_CANDIDATES) {
+                right_pool.push((rh, true));
+            }
+        }
+        // Tier 2b: Same-head verb 2-slot RightHalfChunks (ONLY when grounded & no active exact right half).
+        let has_active_exact = right_pool
+            .iter()
+            .any(|(rh, _)| matches!(rh.order, RightOrder::Bv | RightOrder::Vb));
+        if step.grounded && !has_active_exact {
+            if let Some(ref hs) = head_str {
+                if let Some(head_rhs) = self.bank.right_halves.get(hs) {
+                    for rh in head_rhs
+                        .iter()
+                        .filter(|rh| rh.support >= 2)
+                        .take(TOP_K_CANDIDATES)
+                    {
+                        right_pool.push((rh, false));
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (rh, exact_verb) in right_pool {
+            let (order, mid, inner, suffix) = match rh.order {
+                RightOrder::Vb => {
+                    let pre = left_half
+                        .map(|l| l.pre_glue.clone())
+                        .unwrap_or_default();
+                    (SlotOrder::Avb, pre, rh.inner.clone(), rh.suffix.clone())
+                }
+                RightOrder::Bv => {
+                    if rh.mid.is_empty() {
+                        continue;
+                    }
+                    (SlotOrder::Abv, rh.mid.clone(), String::new(), rh.suffix.clone())
+                }
+                RightOrder::PassiveAv => {
+                    if rh.mid.is_empty() {
+                        continue;
+                    }
+                    (SlotOrder::Bva, rh.mid.clone(), String::new(), rh.suffix.clone())
+                }
+            };
+            let left_room = left_half
+                .map(|l| l.witness_room)
+                .or_else(|| actor_anchor.map(|c| c.witness_room));
+            let left_text = left_half
+                .map(|l| l.witness_text.as_str())
+                .or_else(|| actor_anchor.map(|c| c.text.as_str()));
+            let combined_coord = match left_half {
+                Some(l) => unit3(add3(l.coord, rh.coord)),
+                None => rh.coord,
+            };
+            let witness_text = match left_text {
+                Some(lt) if lt != rh.witness_text => format!("{lt} + {}", rh.witness_text),
+                _ => rh.witness_text.clone(),
+            };
+            let base_res = if norm3(v_coord) > 1e-10 {
+                relu2(dot3(combined_coord, v_coord))
+                    .max(relu2(dot3(combined_coord, organ1_target)))
+            } else {
+                relu2(dot3(combined_coord, organ1_target))
+            };
+            let geom_res = if exact_verb {
+                base_res.max(0.55)
+            } else {
+                base_res.max(0.45)
+            };
+            let combined_support = rh.support
+                + left_half.map_or(0, |l| {
+                    let exact_bonus = usize::from(l.verb == step.verb);
+                    l.support.min(4) + exact_bonus
+                });
+            out.push(CandidateFrame {
+                frame: VerbHabitFrame {
+                    verb: rh.verb.clone(),
+                    order,
+                    prefix: String::new(),
+                    mid,
+                    inner,
+                    suffix,
+                    coord: combined_coord,
+                    support: combined_support,
+                    sources: rh.sources,
+                    witness_room: rh.witness_room,
+                    witness_text,
+                },
+                mode: AssemblyMode::HalfStitch,
+                geom_res,
+                exact_verb,
+                left_witness_room: left_room,
+                right_witness_room: Some(rh.witness_room),
+            });
+        }
+        out
+    }
+
+    fn candidate_frames(&self, step: &StepBinding<'_>, organ1_target: Point) -> Vec<CandidateFrame> {
         let v_coord = self.query_verb_coord(step, organ1_target);
-        // 1. Direct witnessed frames for this exact verb.
+
+        // Tier 1: Direct witnessed 3-slot frames for this exact verb.
         if let Some(direct) = self.bank.verb_frames.get(step.verb) {
+            let mut out = Vec::new();
             for f in direct.iter().take(TOP_K_CANDIDATES) {
                 let res = if norm3(v_coord) > 1e-10 {
                     relu2(dot3(f.coord, v_coord)).max(relu2(dot3(f.coord, organ1_target)))
                 } else {
                     relu2(dot3(f.coord, organ1_target))
                 };
-                out.push((f, false, res.max(0.50)));
+                out.push(CandidateFrame {
+                    frame: f.clone(),
+                    mode: AssemblyMode::DirectFrame,
+                    geom_res: res.max(0.55),
+                    exact_verb: true,
+                    left_witness_room: Some(f.witness_room),
+                    right_witness_room: Some(f.witness_room),
+                });
             }
             if !out.is_empty() {
                 return out;
             }
         }
 
-        // 2. Cold-start geometric peer borrowing (ONLY for grounded bindings, never alien words).
+        // Tier 2 (HIPPO-GEN-02): Exact / same-head 2-slot Left+Right Half-Chunk Seam Stitch.
+        let stitched = self.stitch_half_chunks(step, organ1_target, v_coord);
+        if !stitched.is_empty() {
+            return stitched;
+        }
+
+        // Tier 3 (fallback): Cold-start 3D geometric peer borrowing (ONLY for grounded bindings).
+        let mut out = Vec::new();
         if !step.grounded || norm3(v_coord) <= 1e-10 {
             return out;
         }
@@ -1422,7 +2209,6 @@ impl<'a> HabitChunkAssembler<'a> {
                 }
                 let same_len = f.verb.chars().count() == target_len;
                 let same_head = head_char.is_some() && f.verb.chars().next() == head_char;
-                // Prefer morphologically compatible (same length or shared head verb) multi-witness peers.
                 let bonus = if same_head && same_len {
                     0.25
                 } else if same_len {
@@ -1435,7 +2221,6 @@ impl<'a> HabitChunkAssembler<'a> {
                 peers.push((f, (res + bonus).min(1.0), same_len || same_head));
             }
         }
-        // If we have same-length / shared-head peers, prefer them over mismatched-length peers.
         if peers.iter().any(|p| p.2) {
             peers.retain(|p| p.2);
         }
@@ -1446,7 +2231,14 @@ impl<'a> HabitChunkAssembler<'a> {
         });
         peers.truncate(TOP_K_CANDIDATES);
         for (f, res, _) in peers {
-            out.push((f, true, res));
+            out.push(CandidateFrame {
+                frame: f.clone(),
+                mode: AssemblyMode::Borrowed3d,
+                geom_res: res,
+                exact_verb: false,
+                left_witness_room: None,
+                right_witness_room: Some(f.witness_room),
+            });
         }
         out
     }
@@ -1476,7 +2268,6 @@ impl<'a> HabitChunkAssembler<'a> {
             {
                 return None;
             }
-            // Without relation-register grounding, require real corpus co-occurrence linking verb to participants.
             if !(self.bank.cooccur_in_room(step.actor, step.verb)
                 && self.bank.cooccur_in_room(step.verb, step.patient))
             {
@@ -1494,7 +2285,6 @@ impl<'a> HabitChunkAssembler<'a> {
             return None;
         }
 
-        // Recall sparse AnchorChunks for provenance, role position alignment, and seam checking.
         let mut chunks = Vec::new();
         let mut actor_chunk_left = false;
         let mut patient_chunk_right = false;
@@ -1516,23 +2306,26 @@ impl<'a> HabitChunkAssembler<'a> {
             chunks.extend(self.bank.recall_anchor_chunks(anchor, organ1_target, 2));
         }
 
-        // Score every candidate frame via zero-Softmax 4D ChunkScoreHead.
-        let mut ranked: Vec<(f64, String, &VerbHabitFrame, bool)> = Vec::new();
-        for (frame, borrowed, geom_res) in candidates {
+        // Score every candidate via zero-Softmax 4D ChunkScoreHead.
+        let mut ranked: Vec<(f64, String, CandidateFrame)> = Vec::new();
+        for cand in candidates {
             let (text, seam_overlaps) =
-                render_with_frame(frame, step.actor, step.verb, step.patient);
-            let f0 = geom_res.clamp(0.0, 1.0);
-            let base_f1 = match (borrowed, frame.order) {
-                (false, SlotOrder::Avb | SlotOrder::Abv) => 0.94,
-                (false, SlotOrder::Bva) => 0.82,
-                (true, SlotOrder::Avb | SlotOrder::Abv) => 0.70,
-                (true, SlotOrder::Bva) => 0.56,
+                render_with_frame(&cand.frame, step.actor, step.verb, step.patient);
+            let f0 = cand.geom_res.clamp(0.0, 1.0);
+            let base_f1 = match (cand.mode, cand.exact_verb, cand.frame.order) {
+                (AssemblyMode::DirectFrame, _, SlotOrder::Avb | SlotOrder::Abv) => 0.96,
+                (AssemblyMode::DirectFrame, _, SlotOrder::Bva) => 0.84,
+                (AssemblyMode::HalfStitch, true, SlotOrder::Abv | SlotOrder::Avb) => 0.92,
+                (AssemblyMode::HalfStitch, false, SlotOrder::Abv | SlotOrder::Avb) => 0.86,
+                (AssemblyMode::HalfStitch, _, SlotOrder::Bva) => 0.74,
+                (AssemblyMode::Borrowed3d, _, SlotOrder::Avb | SlotOrder::Abv) => 0.68,
+                (AssemblyMode::Borrowed3d, _, SlotOrder::Bva) => 0.56,
             };
-            let pos_bonus = match frame.order {
+            let pos_bonus = match cand.frame.order {
                 SlotOrder::Avb | SlotOrder::Abv => {
-                    0.03 * f64::from(actor_chunk_left) + 0.03 * f64::from(patient_chunk_right)
+                    0.02 * f64::from(actor_chunk_left) + 0.02 * f64::from(patient_chunk_right)
                 }
-                SlotOrder::Bva => 0.03 * f64::from(patient_chunk_right),
+                SlotOrder::Bva => 0.02 * f64::from(patient_chunk_right),
             };
             let f1 = (base_f1 + pos_bonus).min(1.0);
             let f2 = if has_stutter_or_placeholder(&text, step.verb) {
@@ -1540,42 +2333,53 @@ impl<'a> HabitChunkAssembler<'a> {
             } else {
                 (1.0 - 0.25 * seam_overlaps as f64).max(0.2)
             };
-            let f3 = ((1.0 + frame.support as f64).ln() / (1.0 + 64.0_f64).ln()).min(1.0);
+            let f3 = ((1.0 + cand.frame.support as f64).ln() / (1.0 + 64.0_f64).ln()).min(1.0);
             let score = self.head.score([f0, f1, f2, f3]);
-            ranked.push((score, text, frame, borrowed));
+            ranked.push((score, text, cand));
         }
 
         ranked.sort_by(|a, b| {
             b.0.total_cmp(&a.0)
-                .then(b.2.support.cmp(&a.2.support))
-                .then(a.2.witness_room.cmp(&b.2.witness_room))
+                .then(b.2.exact_verb.cmp(&a.2.exact_verb))
+                .then(b.2.frame.support.cmp(&a.2.frame.support))
+                .then(a.2.frame.witness_room.cmp(&b.2.frame.witness_room))
                 .then(a.1.cmp(&b.1))
         });
 
-        // Component 4: Return first candidate passing closed-loop readback verification.
-        for (score, text, frame, borrowed) in ranked {
+        for (score, text, cand) in ranked {
             let Some(loop_attn) =
-                verify_closed_loop(&text, frame, step, self.bank, organ1_target)
+                verify_closed_loop(&text, &cand.frame, step, self.bank, organ1_target)
             else {
                 continue;
             };
-            let mut witness_rooms = vec![frame.witness_room];
+            let mut witness_rooms = Vec::new();
+            if let Some(lr) = cand.left_witness_room {
+                witness_rooms.push(lr);
+            }
+            if !witness_rooms.contains(&cand.frame.witness_room) {
+                witness_rooms.push(cand.frame.witness_room);
+            }
             for ch in &chunks {
                 if !witness_rooms.contains(&ch.witness_room) {
                     witness_rooms.push(ch.witness_room);
                 }
             }
+            let borrowed = cand.mode == AssemblyMode::Borrowed3d;
             return Some(AssembledUtterance {
                 text,
                 frames: vec![UsedFrame {
-                    verb: frame.verb.clone(),
-                    order: frame.order,
-                    pattern: frame.pattern_tag(),
-                    witness_room: frame.witness_room,
-                    witness_text: frame.witness_text.clone(),
-                    support: frame.support,
+                    verb: cand.frame.verb.clone(),
+                    order: cand.frame.order,
+                    pattern: cand.frame.pattern_tag(),
+                    mode: cand.mode,
+                    witness_room: cand.frame.witness_room,
+                    left_witness_room: cand.left_witness_room,
+                    right_witness_room: cand.right_witness_room,
+                    witness_text: cand.frame.witness_text.clone(),
+                    support: cand.frame.support,
                     borrowed,
                     score,
+                    frame: cand.frame,
                 }],
                 chunks,
                 witness_rooms,
@@ -1586,8 +2390,10 @@ impl<'a> HabitChunkAssembler<'a> {
         None
     }
 
-    /// Multi-step closed-loop thought-chain surface assembly with shared-subject elision
-    /// and hippocampus-mined natural clause connectors (zero hardcoded templates).
+    /// Multi-step closed-loop thought-chain surface assembly with:
+    /// - Cross-step same-patient discourse compression (HIPPO-GEN-02)
+    /// - Shared-subject elision & hippocampus-mined natural clause connectors
+    /// - Full closed-loop verification on compressed clauses and full chain.
     pub(crate) fn assemble_chain(
         &self,
         steps: &[StepBinding<'_>],
@@ -1612,7 +2418,6 @@ impl<'a> HabitChunkAssembler<'a> {
             unit3(root_coord)
         };
 
-        // Pick best corpus-mined clause connectors (preferring short interior connectors).
         let same_conn = self
             .bank
             .same_subject_connectors
@@ -1625,6 +2430,28 @@ impl<'a> HabitChunkAssembler<'a> {
             .iter()
             .find(|c| c.interior && c.support >= 1)
             .or_else(|| self.bank.shift_subject_connectors.first());
+        let verb_coord_conn = self
+            .bank
+            .verb_coord_connectors
+            .iter()
+            .find(|c| c.support >= 1)
+            .or(same_conn);
+
+        // Group same-(actor, patient) steps across the chain (preserving first-seen order)
+        // so redundant patient repetitions like "热风/晒干/露珠" + "热风/吹干/露珠" compress cleanly.
+        let mut groups: Vec<Vec<(&StepBinding<'_>, AssembledUtterance)>> = Vec::new();
+        for (step, u) in assembled_steps {
+            if let Some(grp) = groups
+                .iter_mut()
+                .find(|g| g[0].0.actor == step.actor && g[0].0.patient == step.patient)
+            {
+                if !grp.iter().any(|(s, _)| s.verb == step.verb) {
+                    grp.push((step, u));
+                }
+            } else {
+                groups.push(vec![(step, u)]);
+            }
+        }
 
         let mut text = String::new();
         let mut all_frames = Vec::new();
@@ -1633,27 +2460,105 @@ impl<'a> HabitChunkAssembler<'a> {
         let mut prev_surface_subject: Option<&str> = None;
         let mut seen_clauses = BTreeSet::new();
 
-        for (step, u) in assembled_steps {
-            if !seen_clauses.insert(u.text.clone()) {
+        for grp in groups {
+            let (clause_text, surface_subject, grp_frames, grp_chunks, grp_witnesses) =
+                if grp.len() == 1 {
+                    let (step, u) = grp.into_iter().next()?;
+                    let frame = u.frames.first()?;
+                    let subj = match frame.order {
+                        SlotOrder::Avb | SlotOrder::Abv => step.actor,
+                        SlotOrder::Bva => step.patient,
+                    };
+                    (u.text, subj, u.frames, u.chunks, u.witness_rooms)
+                } else {
+                    // Compress multiple verbs sharing the exact same (actor, patient).
+                    let sep_conn = verb_coord_conn?;
+                    let primary_idx = grp
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| {
+                            a.1.resonance_score
+                                .total_cmp(&b.1.resonance_score)
+                                .then(a.1.frames[0].support.cmp(&b.1.frames[0].support))
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    let primary_frame = grp[primary_idx].1.frames[0].frame.clone();
+                    let actor = grp[0].0.actor;
+                    let patient = grp[0].0.patient;
+                    let verbs: Vec<&str> = grp.iter().map(|(s, _)| s.verb).collect();
+                    let merged_verb = verbs.join(&sep_conn.text);
+                    let (compressed_text, _) =
+                        render_with_frame(&primary_frame, actor, &merged_verb, patient);
+
+                    // Verify role-direction fidelity & closed-loop resonance on compressed clause!
+                    let compressed_step = StepBinding {
+                        actor,
+                        verb: &merged_verb,
+                        patient,
+                        target_coord: grp[primary_idx].0.target_coord,
+                        cross_domain_delta: 0.0,
+                        grounded: true,
+                    };
+                    let mut grp_target = [0.0; 3];
+                    for (s, _) in &grp {
+                        let t = self.organ1_binding_target(s);
+                        if norm3(t) > 1e-10 {
+                            grp_target = add3(grp_target, t);
+                        }
+                    }
+                    let grp_target = unit3(grp_target);
+                    let valid_compressed = verify_closed_loop(
+                        &compressed_text,
+                        &primary_frame,
+                        &compressed_step,
+                        self.bank,
+                        grp_target,
+                    )
+                    .is_some()
+                        && compressed_text.matches(actor).count() == 1
+                        && compressed_text.matches(patient).count() == 1
+                        && verbs.iter().all(|v| compressed_text.contains(v));
+
+                    let subj = match primary_frame.order {
+                        SlotOrder::Avb | SlotOrder::Abv => actor,
+                        SlotOrder::Bva => patient,
+                    };
+                    let mut g_frames = Vec::new();
+                    let mut g_chunks = Vec::new();
+                    let mut g_witnesses = vec![sep_conn.witness_room];
+                    for (_, u) in &grp {
+                        g_frames.extend(u.frames.iter().cloned());
+                        g_chunks.extend(u.chunks.iter().cloned());
+                        for &r in &u.witness_rooms {
+                            if !g_witnesses.contains(&r) {
+                                g_witnesses.push(r);
+                            }
+                        }
+                    }
+                    let final_clause = if valid_compressed {
+                        compressed_text
+                    } else {
+                        // Safe fallback: retain highest-resonance single clause if seam fails.
+                        grp[primary_idx].1.text.clone()
+                    };
+                    (final_clause, subj, g_frames, g_chunks, g_witnesses)
+                };
+
+            if !seen_clauses.insert(clause_text.clone()) {
                 continue;
             }
-            let frame = u.frames.first()?;
-            let surface_subject = match frame.order {
-                SlotOrder::Avb | SlotOrder::Abv => step.actor,
-                SlotOrder::Bva => step.patient,
-            };
 
             if text.is_empty() {
-                text.push_str(&u.text);
+                text.push_str(&clause_text);
             } else if prev_surface_subject == Some(surface_subject)
-                && u.text.starts_with(surface_subject)
+                && clause_text.starts_with(surface_subject)
                 && same_conn.is_some_and(|c| c.interior)
             {
                 let conn = same_conn.unwrap();
-                let tail = &u.text[surface_subject.len()..];
+                let tail = &clause_text[surface_subject.len()..];
                 if !tail.is_empty() {
                     text.push_str(&conn.text);
-                    append_glue_dedup(&mut text, "");
                     text.push_str(tail);
                     if !witness_rooms.contains(&conn.witness_room) {
                         witness_rooms.push(conn.witness_room);
@@ -1664,26 +2569,25 @@ impl<'a> HabitChunkAssembler<'a> {
             } else {
                 let conn = shift_conn?;
                 text.push_str(&conn.text);
-                text.push_str(&u.text);
+                text.push_str(&clause_text);
                 if !witness_rooms.contains(&conn.witness_room) {
                     witness_rooms.push(conn.witness_room);
                 }
             }
 
             prev_surface_subject = Some(surface_subject);
-            for r in u.witness_rooms {
+            for r in grp_witnesses {
                 if !witness_rooms.contains(&r) {
                     witness_rooms.push(r);
                 }
             }
-            all_frames.extend(u.frames);
-            all_chunks.extend(u.chunks);
+            all_frames.extend(grp_frames);
+            all_chunks.extend(grp_chunks);
         }
 
         if text.is_empty() || all_frames.is_empty() {
             return None;
         }
-        // Reject chain-level stuttering or placeholders.
         if text
             .chars()
             .any(|c| matches!(c, '{' | '}' | '[' | ']' | '<' | '>'))
@@ -1691,9 +2595,8 @@ impl<'a> HabitChunkAssembler<'a> {
             return None;
         }
 
-        // Chain-level root-topic gravitational field closed-loop verification on assembled clauses.
         let chain_segs: Vec<&str> = text
-            .split(['，', '；', '。', '！', ',', ';'])
+            .split(['，', '；', '。', '！', '、', ',', ';'])
             .filter(|s| !s.is_empty())
             .collect();
         let u_chain = self.bank.project_segments(&chain_segs);
@@ -1793,6 +2696,136 @@ mod tests {
     }
 
     #[test]
+    fn half_chunk_seam_stitch_without_3d_borrowing() {
+        // Deliberately provide ONLY 2-slot half-chunks for "晒干" (NO full 3-slot A+晒干+B sentence!).
+        let mut memory = TextbookMemoryOrgan1::new(0x51a4);
+        for line in [
+            "把衣物晒干了。",
+            "把床单晒干了。",
+            "太阳晒暖了院子。",
+            "货船载着木箱。",
+            "木船载着青菜。",
+        ] {
+            memory.store_lesson_line(line);
+        }
+        let snapshot = MemoryPrefix::capture(&memory);
+        let bank = HippocampalHabitBank::mine(&memory, |_| 0);
+        assert!(snapshot.verify(&memory).is_ok());
+        assert!(
+            !bank.verb_frames.contains_key("晒干"),
+            "test corpus must NOT contain a full 3-slot 晒干 frame"
+        );
+        assert!(
+            bank.right_halves.contains_key("晒干"),
+            "2-slot RightHalfChunk for 晒干 must be mined"
+        );
+        let assembler = HabitChunkAssembler::new(&bank);
+
+        let stitched = assembler
+            .assemble_single(&StepBinding {
+                actor: "太阳",
+                verb: "晒干",
+                patient: "湿布",
+                target_coord: bank.word_coord("晒干").unwrap(),
+                cross_domain_delta: 0.0,
+                grounded: true,
+            })
+            .expect("太阳/晒干/湿布 must stitch via 2-slot half-chunks without 3D borrowing");
+        assert_eq!(stitched.text, "太阳把湿布晒干了");
+        assert_eq!(stitched.frames[0].mode, AssemblyMode::HalfStitch);
+        assert!(!stitched.frames[0].borrowed);
+        assert!(stitched.frames[0].left_witness_room.is_some());
+        assert!(stitched.frames[0].right_witness_room.is_some());
+        assert!(stitched.closed_loop_ok);
+        assert!(stitched
+            .witness_rooms
+            .iter()
+            .all(|&r| r < memory.rooms.len()));
+
+        let boat = assembler
+            .assemble_single(&StepBinding {
+                actor: "小舟",
+                verb: "载着",
+                patient: "渔网",
+                target_coord: bank.word_coord("载着").unwrap(),
+                cross_domain_delta: 0.0,
+                grounded: true,
+            })
+            .expect("小舟/载着/渔网 should still assemble naturally");
+        assert_eq!(boat.text, "小舟载着渔网");
+        assert_eq!(boat.frames[0].mode, AssemblyMode::DirectFrame);
+    }
+
+    #[test]
+    fn chain_same_patient_discourse_compression() {
+        let mut memory = TextbookMemoryOrgan1::new(0x51a5);
+        for line in [
+            "热风把露珠晒干了，把树叶吹动了。",
+            "热风把衣物晒干、吹干了。",
+            "热风把手套烘干了，把纸张烤干了。",
+            "热风把毛巾烘干了，把湿布吹干了。",
+        ] {
+            memory.store_lesson_line(line);
+        }
+        let bank = HippocampalHabitBank::mine(&memory, |_| 0);
+        let assembler = HabitChunkAssembler::new(&bank);
+
+        let steps = [
+            StepBinding {
+                actor: "热风",
+                verb: "晒干",
+                patient: "露珠",
+                target_coord: bank.word_coord("晒干").unwrap(),
+                cross_domain_delta: 0.0,
+                grounded: true,
+            },
+            StepBinding {
+                actor: "热风",
+                verb: "吹干",
+                patient: "露珠",
+                target_coord: bank.word_coord("吹干").unwrap(),
+                cross_domain_delta: 0.0,
+                grounded: true,
+            },
+            StepBinding {
+                actor: "热风",
+                verb: "烘干",
+                patient: "手套",
+                target_coord: bank.word_coord("烘干").unwrap(),
+                cross_domain_delta: 0.0,
+                grounded: true,
+            },
+        ];
+        let root = bank.word_coord("晒干").unwrap();
+        let chain = assembler
+            .assemble_chain(&steps, root)
+            .expect("same-patient chain should compress naturally");
+        assert!(chain.closed_loop_ok);
+        assert!(chain.resonance_score >= CLOSED_LOOP_MIN);
+        assert_eq!(
+            chain.text.matches("热风").count(),
+            1,
+            "actor 热风 must appear once: {}",
+            chain.text
+        );
+        assert_eq!(
+            chain.text.matches("露珠").count(),
+            1,
+            "shared patient 露珠 must not be mechanically repeated: {}",
+            chain.text
+        );
+        assert!(
+            chain.text.contains("晒干")
+                && chain.text.contains("吹干")
+                && chain.text.contains("烘干")
+                && chain.text.contains("手套"),
+            "compressed chain must preserve all steps without losing info: {}",
+            chain.text
+        );
+        assert!(chain.witness_rooms.iter().all(|&r| r < memory.rooms.len()));
+    }
+
+    #[test]
     fn multistep_chain_chunk_stitching_and_dedup() {
         let mut memory = TextbookMemoryOrgan1::new(0x51a1);
         for line in [
@@ -1862,7 +2895,6 @@ mod tests {
         let bank = HippocampalHabitBank::mine(&memory, |_| 0);
         let assembler = HabitChunkAssembler::new(&bank);
 
-        // Cross-domain delta >= 0.55 must strictly block concrete attribute chunk assembly.
         let blocked = assembler.assemble_single(&StepBinding {
             actor: "橘子",
             verb: "剥皮",
@@ -1875,7 +2907,6 @@ mod tests {
         let concrete_score: f64 = blocked.map_or(0.0, |u| u.resonance_score);
         assert_eq!(concrete_score.to_bits(), 0);
 
-        // Alien and absurd triples must 100% abstain (return None).
         for (a, v, b) in [
             ("琼玛", "菲索拉", "格涅鲁"),
             ("玻璃", "凝结", "月光"),
@@ -1901,13 +2932,6 @@ mod tests {
             memory.store_lesson_line(line);
         }
         let bank = HippocampalHabitBank::mine(&memory, |_| 0);
-        assert!(
-            bank.verb_frames.contains_key("晒干"),
-            "missing 晒干 frame; keys={:?}; tags1={:?}; tags2={:?}",
-            bank.verb_frames.keys().collect::<Vec<_>>(),
-            Jieba::new().tag("热风把露珠晒干了", false),
-            Jieba::new().tag("烈日把衣物晒干了", false)
-        );
         let frame = &bank.verb_frames["晒干"][0];
         let step = StepBinding {
             actor: "太阳",
@@ -1918,11 +2942,8 @@ mod tests {
             grounded: true,
         };
         let target = bank.word_coord("晒干").unwrap();
-        // Inverted roles ("露珠把太阳晒干了") must be rejected by verify_closed_loop.
         assert!(verify_closed_loop("露珠把太阳晒干了", frame, &step, &bank, target).is_none());
-        // Stuttered verb must be rejected.
         assert!(verify_closed_loop("太阳把露珠晒干晒干了", frame, &step, &bank, target).is_none());
-        // Correct role order passes.
         assert!(verify_closed_loop("太阳把露珠晒干了", frame, &step, &bank, target).is_some());
     }
 }

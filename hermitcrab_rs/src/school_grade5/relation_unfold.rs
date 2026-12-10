@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::bezier_thought::{at, weights, Point};
 use super::hippo_generator::{
-    self, AssembledUtterance, HabitChunkAssembler, HippocampalHabitBank, StepBinding,
+    self, AssembledUtterance, AssemblyMode, HabitChunkAssembler, HippocampalHabitBank, StepBinding,
 };
 use crate::domain_mining::{
     cohesion::{mine, Graph},
@@ -559,15 +559,18 @@ pub(super) fn audit(frozen: &Grade4Frozen) -> Result<(), Box<dyn std::error::Err
     let habit_bank = HippocampalHabitBank::mine(&corpus.memory, |r| corpus.source(r));
     corpus_prefix.verify(&corpus.memory)?;
     println!(
-        "[HIPPO bank] scanned_rooms={} anchor_chunks={} verb_frames={} (read-only, 0 bits modified)",
+        "[HIPPO bank] scanned_rooms={} anchor_chunks={} left_halves={} right_halves={} verb_frames={} (read-only, 0 bits modified)",
         habit_bank.scanned_rooms,
         habit_bank.anchor_chunk_count(),
+        habit_bank.left_half_count(),
+        habit_bank.right_half_count(),
         habit_bank.verb_frame_count()
     );
     let assembler = HabitChunkAssembler::new(&habit_bank);
 
     let mut counts = [0; 3];
     let mut hippo_counts = [0usize; 2];
+    let mut mode_counts = [0usize; 3]; // [direct_frame, half_stitch, borrowed_3d]
     let mut printed_hippo_unfolds = BTreeSet::<(String, String, String)>::new();
     for (chain, _) in &routes {
         assert_eq!(
@@ -591,6 +594,11 @@ pub(super) fn audit(frozen: &Grade4Frozen) -> Result<(), Box<dyn std::error::Err
             counts[1] += 1;
             hippo_counts[0] += 1;
             hippo_counts[1] += usize::from(utterance.closed_loop_ok);
+            match utterance.frames[0].mode {
+                AssemblyMode::DirectFrame => mode_counts[0] += 1,
+                AssemblyMode::HalfStitch => mode_counts[1] += 1,
+                AssemblyMode::Borrowed3d => mode_counts[2] += 1,
+            }
             let local = register.unfold_associative(chain.endpoint, (0, a), 0.0);
             counts[2] += usize::from(local.candidates.iter().any(|(word, _)| *word == b));
             if counts[1] <= 12 {
@@ -608,14 +616,21 @@ pub(super) fn audit(frozen: &Grade4Frozen) -> Result<(), Box<dyn std::error::Err
                     .first()
                     .map(|c| format!("{}:「{}」#{}", c.anchor, c.text, c.witness_room))
                     .unwrap_or_else(|| "none".into());
+                let lr_rooms = match (f.left_witness_room, f.right_witness_room) {
+                    (Some(l), Some(r)) => format!("L#{l}/R#{r}"),
+                    (None, Some(r)) => format!("R#{r}"),
+                    (Some(l), None) => format!("L#{l}"),
+                    (None, None) => format!("#{}", f.witness_room),
+                };
                 println!(
-                    "[HIPPO unfold] fold={a}/{v}/{b} frame={}({} support={} borrowed={} score={:.3}) witness_room=#{} 「{}」 chunk={} relu2={:.4} assembled=「{}」 closed_loop={}",
+                    "[HIPPO unfold] fold={a}/{v}/{b} mode={} frame={}({} support={} borrowed={} score={:.3}) witness={} 「{}」 chunk={} relu2={:.4} assembled=「{}」 closed_loop={}",
+                    f.mode.label(),
                     f.pattern,
                     f.verb,
                     f.support,
                     f.borrowed,
                     f.score,
-                    f.witness_room,
+                    lr_rooms,
                     f.witness_text,
                     chunk_hint,
                     utterance.resonance_score,
@@ -720,7 +735,7 @@ pub(super) fn audit(frozen: &Grade4Frozen) -> Result<(), Box<dyn std::error::Err
         return Err("relation round-trip lacks real closed binding evidence".into());
     }
     println!(
-        "[REL summary] words={} relations={} closed={} grounded={}/{} associative@5={}/{} max_flipped_bits={max_flipped_bits} overlap=0 hippo_assembled={}/{} hippo_closed_loop={}/{}",
+        "[REL summary] words={} relations={} closed={} grounded={}/{} associative@5={}/{} max_flipped_bits={max_flipped_bits} overlap=0 hippo_assembled={}/{} hippo_closed_loop={}/{} direct_frame={}/{} half_stitch={}/{} borrowed_3d={}/{}",
         register.words.len(),
         before.len(),
         routes.len(),
@@ -731,6 +746,12 @@ pub(super) fn audit(frozen: &Grade4Frozen) -> Result<(), Box<dyn std::error::Err
         hippo_counts[0],
         counts[0],
         hippo_counts[1],
+        counts[0],
+        mode_counts[0],
+        counts[0],
+        mode_counts[1],
+        counts[0],
+        mode_counts[2],
         counts[0]
     );
     Ok(())

@@ -487,3 +487,54 @@ cargo test --release --manifest-path hermitcrab_rs/Cargo.toml school_grade4
   1. 语料直接覆盖稀疏：`RelationRegister` 的 8 个物理复合动词（`晒干/烤干/融化/吹干/烘干/打湿/吹散/照亮`）在 49,812 间课本与常识房中极少出现完整的三槽及物陈述句（如 `吹干/吹散` 0 命中，`晒干/烤干/烘干/打湿` 多为无主句、被动定语或不及物句），导致 `test-grade5` 中的 61 组展开全部触发了器官 1 3D 最近邻借用（`borrowed=true`）；
   2. 3D 借用偏通用动词：因器官 1 全局 3D 空间自由度有限且 `ChunkScoreHead` 奖励高支持度，借用常落到高频 `AVB[|||]` 通用动词架（如 `包括 support=22`、`出现 support=8`、`使用 support=7`），使 `test-grade5` 展开输出偏简洁的 `AVB` 裸句（如 `「太阳晒干衣服」`）而非多样化的 `把/被/了` 体貌变体；
   3. 链式拼装语义冗余：部分闭环路径包含同义近动词对同一受事的连续动作（如 `「热风晒干露珠，吹干露珠，烘干手套」`），当前仅去重完全相同的子句与共享主语，尚未做跨步受事/近义动作的语篇压缩。
+
+### 11.7 PHYS-02 & HIPPO-GEN-02：物理感官施受方向区分 + 海马体双半块真实嵌合实测
+
+- **`PHYS-02` 物理感官双向语法修复与主动源极物理势律**：
+  - **底层重构**（[`hermitcrab_rs/src/self_review/physical_sensory.rs`](../hermitcrab_rs/src/self_review/physical_sensory.rs)、[`hermitcrab_rs/src/self_review/science_corpus.rs`](../hermitcrab_rs/src/self_review/science_corpus.rs)）：
+    1. 将双字感官线索严格拆分为 **静态性质词（`PropertyCue`）** 与 **定向作用/变化动词（`ActionCue`）**（100% 通用形容词/动词，零实体名词，零黑名单介入 `observe()`），支持 Jieba 1+1 拆分复合动词（如 `吹+落 -> 吹落`）结构重组；
+    2. 静态性质词仅在距离 `<= 2` 的紧邻名词上投票且遇对比/转折连接词（`走向/驱散/变成/代替/告别/迎来/脱离` 等）立即阻断，彻底治掉 `"黑暗走向光明"` 把 `光明` 染成 `-0.400` 的串味；
+    3. 定向作用/变化动词严格区分 `把` 字句、`被` 字句、及物 `N1+V+N2`、定语结构（如 `"冰块融化的过程"`）与**无宾语受事变化句**（如 `"冰雪融化"`、`"水分蒸发"`），使 `冰雪` 从误判热源 `+0.429` 彻底纠正为冷态 **`-0.600`**，`水分` 从误判干极 `-0.750` 纠正为湿态 **`+0.867`**；
+    4. 同步取消 `is_target_noun` 对 `"nr"` 的盲筛（修复 `jieba-rs` 将自然词 `"阳光"` 标为 `"nr"` 导致全语料丢失的缺陷），并将只读 `baike_qa_train.json` 预过滤扫描扩至前 `30,000` 条（`existing rooms=41734, extra grade5 windows=8905, baike answers=30000`），自记录 `attested_words = 64,768` 区分真实中性物理受事与未见过的外星词；
+    5. 在 `teach()` 与 `evidence()` 中落地 **主动源极物理势律（Active-Source-Pole Law）**：允许「主动物理源 + 已见证中性受事」训练与严格反对称推理（要求 `(left_d * src_sign >= 0.25) ^ (right_d * src_sign >= 0.25)`、禁止双中性与双同极冲突）。
+  - **透明实测指标（`test-self-review` Release `9.988s`）**：
+    - 梯度校验：`[PHYS gradient] 2.165e-11`（`< 1e-7`）；
+    - 32 词裸考体检：`[PHYS neutral] 32/32 × 4 strict +0.0; attested_words=64768 observed profiles=16 sealed verbs=5`（`[PHYS teach] screened=33 accepted=7 rejected=26`，由 `PHYS-01b` 的 `0` 封存动词跃升为 **`5`** 个）；
+    - 4 轴实测高纯度涌现画像（零自投票噪词、零实体词表硬编码）：
+      - `冷热势 +1`：`酒精灯:+0.714`；`冷热势 -1`：`冰淇淋:-0.667 冰雪:-0.600`；
+      - `水湿势 +1`：`水分:+0.867 土壤:+0.400`；`水湿势 -1`：`皮肤:-0.544`；
+      - `光源势 +1`：`紫外线:+0.895 阳光:+0.889 太阳:+0.742 星星:+0.692 灯泡:+0.500 光线:+0.484`；`光源势 -1`：（空，`光明:-0.400` 彻底清除）；
+      - `施力轻重势 +1`：`寒风:+0.600 狂风:+0.556`；`施力轻重势 -1`：`雪花:-0.600 花瓣:-0.556`；
+    - 13 个目标实体实测 `[PHYS phi]`：`太阳=[0,0,+0.742,0]`、`阳光=[0,0,+0.889,0]`、`花瓣=[0,0,0,-0.556]`，其余 10 词（`大风/雨水/火焰/热风/露珠/冰块/积雪/衣服/湿布/大地`）为 `[0,0,0,0]`；
+    - **`C14b` 逐阶段对照**：`old 8/20 (misses=6, abstain=6)` → `oriented-only 14/20 (misses=0, abstain=6)` → `science / commonsense+Tier2 14/20` → **`+PHYS 16/20 (misses=0, abstain=4, overlap=0)`**！
+      - 新增判对 2 题白盒轨迹：`阳光把大地照亮了`（`✔ 对`，`物理势差：光源势；φ(阳光)=+0.888889, φ(大地)=+0.000000；s=+1.210048`）与 `大地把阳光照亮了`（`✘ 错`，严格 IEEE 反对称 `s=-1.210048`）；
+      - 三大荒谬陷阱（`玻璃/凝结/月光`、`火炉/吹散/衣服`、`水滴/烘干/书页`）正反向 6/6 全部严格拒答 `s=+0.000000`。
+- **`HIPPO-GEN-02` 海马体 2-槽双半块接缝嵌合与跨步同受事语篇压缩**：
+  - **架构升级**（[`hermitcrab_rs/src/school_grade5/hippo_generator.rs`](../hermitcrab_rs/src/school_grade5/hippo_generator.rs)、[`hermitcrab_rs/src/school_grade5/relation_unfold.rs`](../hermitcrab_rs/src/school_grade5/relation_unfold.rs)）：
+    1. 在只读海马体习惯库 `HippocampalHabitBank` 中新增 `LeftHalfChunk`（`A + pre_glue + V`）与 `RightHalfChunk`（`RightOrder::Vb / Bv / PassiveAv`）及句内动词并列衔接符 `verb_coord_connectors`，零硬编码模板，每条均带真实 `witness_room` 与多房复现门控；
+    2. `HabitChunkAssembler::assemble_single` 建立三梯队优先级：`direct_frame`（3-槽直达）→ `half_stitch`（精确动词/同词头动词左右半块接缝嵌合，`borrowed=false`）→ `borrowed_3d`（3D 借用兜底），仍经零 Softmax 4D `ChunkScoreHead`（梯度误差 `3.642e-11`）与 `verify_closed_loop` 严格门控；
+    3. `HabitChunkAssembler::assemble_chain` 落地跨步同主语同受事语篇压缩，合并共享 `(actor, patient)` 的多动词步并做完整角色保真与 `ReLU²` 闭环复核。
+  - **透明实测指标（`test-grade5` Release `3.477s`）**：
+    - 海马体习惯库：`[HIPPO bank] scanned_rooms=49812 anchor_chunks=80422 left_halves=10532 right_halves=5606 verb_frames=913 (read-only, 0 bits modified)`；
+    - 61 组关系展开三梯队真实占比：**`direct_frame=0/61`、`half_stitch=40/61`（65.6%，由基线 `0/61` 跃升至 `40/61`）、`borrowed_3d=21/61`（由 `61/61` 降至 `21/61`）**，`grounded=61/61`、`associative@5=61/61`、`hippo_assembled=61/61`、`hippo_closed_loop=61/61`、`max_flipped_bits=0`、`overlap=0`；
+    - 双半块嵌合实测样例（含真实左右 `witness_room`）：
+      - `火焰/烤干/湿布` → **`「火焰把湿布烤干」`**（`mode=half_stitch`, `ABV[|把||](烤干)`, `witness=L#20019/R#27753 「几只灯泡烤着我的脸 + 把水烤干」`）；
+      - `阳光/烤干/衣服` → **`「阳光把衣服烤干」`**（`mode=half_stitch`, `witness=L#20019/R#27753`）；
+      - `太阳/照亮/大地` → **`「太阳照亮了大地」`**（`mode=half_stitch`, `AVB[||了|](照亮)`, `witness=L#19890/R#3021 「太阳的 + 照亮了中国革命胜利的道路」`）；
+      - `台灯/照亮/书页` → **`「台灯照亮了书页」`**（`mode=half_stitch`, `witness=L#2564/R#3021`）；
+      - `太阳/晒干/衣服` → **`「太阳晒干衣服」`**（`mode=half_stitch`, `AVB[|||](晒)`, `witness=L#3270/R#13123 「太阳晒着晒 + 太阳晒到它住宅的门口」`）；
+    - 多步链跨步同受事压缩实测样例：
+      - `["热风/晒干/露珠", "热风/烘干/手套", "热风/吹干/露珠"]` → **`「热风晒干和吹干露珠，烘干手套」`**（`root_attn=0.6329`，`closed_loop=ok`，`热风`/`露珠` 各仅出现 1 次且零丢步）；
+      - `["热风/吹干/露珠", "热风/晒干/露珠", "热风/烘干/手套"]` → **`「热风吹干和晒干露珠，烘干手套」`**（`root_attn=0.5707`，`closed_loop=ok`）；
+    - 跨域与外星门禁：`[HIPPO guard] 橘子→手机 Δ=1.000 concrete_chunk_score=+0.0 (剥皮/酸甜 blocked); alien/absurd=4/4 abstained`。
+- **全套 6 条 Release 验收命令与零漂移核验**：
+  - `cargo build --release`（退出 0）；
+  - `cargo test --release`（**`83/83`** 通过，`0.36s`，含新增 4 个单测 `patient_change_clause_not_inverted_to_heat_source`、`active_source_pole_law_and_neutral_patient`、`half_chunk_seam_stitch_without_3d_borrowing`、`chain_same_patient_discourse_compression`）；
+  - `test-grade4`（`1.48s`，C14 `13/24`、C14b `8/20`、C16 `16/18`、冻结漂移 `0.0000000000`）；
+  - `test-domain-mining`（`4.357s`，L2-Macro `454` 房 / `3,857` 强边、冻结漂移 `0.0000000000`）；
+  - `test-self-review`（`9.988s`，`C14=14/24`、`C16=18/18`、`C14b=16/20` 0 误判、`Stress +1/+2` 0 写入 0 翻转、冻结漂移 `0.0000000000`）；
+  - `test-grade5`（`3.477s`，`C17=11/12`、`C18a=14/20`、`C18b=12/16`、`C19a=16/16`、`C19b=14/14`、`C19c=15/16`、`REL summary` `half_stitch=40/61`、`max_flipped_bits=0`、冻结漂移 `0.0000000000`）；
+  - 三份封存考卷（`school_grade4/exam.rs`、`school_grade4/causal_exam.rs`、`school_grade5/exam.rs`）`git diff` 严格 **0 字节**，未触碰 C3 封存盲测。
+- **诚实记录的剩余局限**：
+  1. `C14b` 仍诚实拒答 4 题（`大风/吹落/花瓣` 双向、`雨水/打湿/衣服` 双向）：`花瓣` 已自发长出 `施力轻重势 -0.556`、`寒风/狂风` 长出 `+0.600/+0.556`，但 `"大风"` 与 `"雨水"` 在当前 80,639 篇只读语料中命中的独立跨来源定向感官组数分别不足 `3` 组（且 `吹落` 不在当前 33 条物理课示范中），坚持不放宽 `independent >= 3 && sources >= 2` 防幻觉门禁；
+  2. `HIPPO-GEN-02` 仍有 `21/61` 展开落入 `borrowed_3d`（主要为 `融化` 节点）：49,812 间小学课本与常识房中 `融化` 的 33 次出现均为不及物受事变化句（如 `"冰雪融化了"`、`"冰块融化了"`），缺乏及物/把字右半块，因而诚实回落至 3D 借用；此外 `吹干` 借同词头 `"吹"` 的高频课本半块 `"吹过"` 会产出 `"阳光吹干过露珠"`（真实语料体貌遗留），后续需在丰富理科/日常语料后进一步提升精确复合动词右半块覆盖率。

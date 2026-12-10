@@ -210,7 +210,7 @@ impl ScienceCorpus {
         let baike_file = std::fs::File::open(baike_path)?;
         let mut baike_answers = Vec::<(usize, String)>::new();
         for (record, line) in std::io::BufRead::lines(std::io::BufReader::new(baike_file))
-            .take(10_000)
+            .take(30_000)
             .enumerate()
         {
             let line = line?;
