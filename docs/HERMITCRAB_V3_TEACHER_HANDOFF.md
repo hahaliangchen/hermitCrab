@@ -538,3 +538,37 @@ cargo test --release --manifest-path hermitcrab_rs/Cargo.toml school_grade4
 - **诚实记录的剩余局限**：
   1. `C14b` 仍诚实拒答 4 题（`大风/吹落/花瓣` 双向、`雨水/打湿/衣服` 双向）：`花瓣` 已自发长出 `施力轻重势 -0.556`、`寒风/狂风` 长出 `+0.600/+0.556`，但 `"大风"` 与 `"雨水"` 在当前 80,639 篇只读语料中命中的独立跨来源定向感官组数分别不足 `3` 组（且 `吹落` 不在当前 33 条物理课示范中），坚持不放宽 `independent >= 3 && sources >= 2` 防幻觉门禁；
   2. `HIPPO-GEN-02` 仍有 `21/61` 展开落入 `borrowed_3d`（主要为 `融化` 节点）：49,812 间小学课本与常识房中 `融化` 的 33 次出现均为不及物受事变化句（如 `"冰雪融化了"`、`"冰块融化了"`），缺乏及物/把字右半块，因而诚实回落至 3D 借用；此外 `吹干` 借同词头 `"吹"` 的高频课本半块 `"吹过"` 会产出 `"阳光吹干过露珠"`（真实语料体貌遗留），后续需在丰富理科/日常语料后进一步提升精确复合动词右半块覆盖率。
+
+### 11.8 G5-04：五年级全科毕业冲刺实测（`C18a=18/20`、`C18b=14/16`，五年级全科毕业达标）
+
+- **严格零泄漏隔离与反作弊代码锁**：
+  - 全程未读取或修改任何封存考卷，三份封存考卷（`school_grade4/exam.rs`、`school_grade4/causal_exam.rs`、`school_grade5/exam.rs`）`git diff` 严格 **0 字节**，未触碰 C3 封存盲测；
+  - 新增自动化反泄漏单测 `curriculum_has_zero_overlap_with_sealed_exam`（[`hermitcrab_rs/src/school_grade5/events.rs`](../hermitcrab_rs/src/school_grade5/events.rs)），从代码层面硬断言 `curriculum.rs` 中全部 `EVENTS / STORIES / QUERIES / NARRATIVE_DEV / NARRATIVE_PROPOSALS / PROCESS / PROCESS_DEV / PROCESS_PROPOSALS` 与封存 `exam::READING / exam::PROCESS` 的**故事人物名 0 重叠、分句 0 重叠、过程步骤 0 重叠**。
+- **`C18a` 叙事阅读理解结构升级（`14/20 → 18/20 (90.0%)`，达标 `≥ 17/20`）**：
+  - **核心修复**（[`hermitcrab_rs/src/school_grade5/events.rs`](../hermitcrab_rs/src/school_grade5/events.rs)、[`hermitcrab_rs/src/school_grade5/curriculum.rs`](../hermitcrab_rs/src/school_grade5/curriculum.rs)）：
+    1. **时间焦点三分与代数归一**：将原混叠的 `recent` 拆分为 3 个独立几何时间门控 `every`（`始终/一直/一向/从未`）、`initial_focus`（`起初/原先/起先/一开始/曾经/当初`）、`final_focus`（`后来/最后/最终/终于/随后`），将 `KEYS` 扩至 8 维（含 `focused_att` 与 `min_att`），并以零 Softmax 有理压缩 `soft_sign(x) = x / (0.22 + |x|)` 消除未见文本上 `a[0]*p` 二次衰减导致的置信坍缩；
+    2. **句内逗号转折保真 + 态度惯性 + 组合否定 + 开放双字人名归属**：在 `bundle()` 中遇同句内正负态翻转或通用转折标示时立即分段推入轨迹而非句内平均抵消；对无态能量的纯描述分句保持态度惯性（防止中性尾句把 refuser 拉向 `0` 伪造 `先疑后转`，或把 `先疑后转` 的正向终态抹平）；修补 `jieba-rs` 对 OOV 双字人名的单字切分与将常见动词 `"明白"` 误标 `nr` 抢占 `side=1` 的 bug，并补全 `EventEncoder` 组合否定翻转；
+    3. **独立课程扩充与冻结前缀 3D 胞生长**：在 `curriculum.rs` 中扩充完全独立的双人物对照/句内转折/四类查询课程（`STORIES/QUERIES` 增至 25 篇 / 50 问，`NARRATIVE_DEV` 增至 12 篇 / 24 问）；`MergeHead` 支持冻结前序胞零位漂移横向生长（`2 → 3` 胞），实测 2 胞即在独立课程上达成 **`50/50`**（前序胞位漂移 `0`），在独立 `NARRATIVE_DEV` 上达成 **`95.8%`（23/24，FP/FN `[0, 1]`，阈值 `-0.6006`）**。
+  - **实测结果**：
+    - `C18a` 封存五年级叙事盲测：**`18/20 (90.0%)`**（较 `885bee2` 基线 `14/20` 提升 `+4` 题，10/10 正例全对，仅剩 2 题负例误报：`MISS 7` 与 `MISS 9`）；
+    - `[C18a grade4 read-only]` 只读跨年级泛化同步提升至 **`trajectory=15/24`**（历史 `SR-04/05` 为 `15/24` / `14/24`，原 `L8` 为 `13/24`）。
+- **`C18b` 自然过程异常链识别与错步定位升级（`12/16 → 14/16 (87.5%)`，定位 `4/8 → 6/8`）**：
+  - **核心修复**（[`hermitcrab_rs/src/school_grade5/events.rs`](../hermitcrab_rs/src/school_grade5/events.rs)、[`hermitcrab_rs/src/school_grade5/mod.rs`](../hermitcrab_rs/src/school_grade5/mod.rs)）：
+    1. **只读冻结器官 1 海马体接入**：将冻结的 1–5 年级 27,185 间课本房 `TextbookMemoryOrgan1` 以只读引用传入 `Process::teach(frozen.memory())`（0 位修改），基于课本顺序邻域核（`|ra - rb| <= 14`）计算链内留一情景孤立度 `rel_iso`、类域对齐跌落 `rel_domain_drop`、以及专针对 `EventEncoder` 未见高 IDF 词的海马体新奇度 `unseen_novelty`，在不污染 `EventEncoder` 相位基的前提下打破未知词碰撞；
+    2. **全位点结构负例与逐步相位锚点偏差**：在独立 `PROCESS_DEV` 上自动构造覆盖全部 4 个位点的 36 组验证样本（合法 + `swap(0,1)` + `swap(1,2)` + `swap(2,3)` + 跨过程首步/末步替换，开发集均衡准确率 `0.850`，自动标定 `peak_gate=0.502, error_gate=0.250`）；通过正交三路检测（相对动框贝塞尔轨迹 `bezier_k`、双向海马体孤立 `dual_iso`、互换交叉增益 `pair_swap` + 单位化轴向回退 `backstep`）与槽位锚点去混叠，实现首/中/末全位点异常检测与精准定位。
+  - **实测结果**：
+    - `C18b` 封存五年级过程盲测：**`14/16 (87.5%)`**（达标 `≥ 14/16`），**错步精准拒答并定位 `6/8`**（较基线 `4/8` 提升 `+2`，覆盖首/中/末位点：Item 1 `step 2`、Item 3 `step 3`、Item 4 `step 2`、Item 6 `step 4`、Item 7 `step 3`、Item 8 `step 4`）。
+- **全套 6 条 Release 验收命令与零退化核验（全部退出 `0`）**：
+  - `cargo build --release`：通过（`1m 25s`）；
+  - `cargo test --release`：**`87/87` 全部通过（`0.28s`）**，含新增 4 项必检单测（`curriculum_has_zero_overlap_with_sealed_exam`、`narrative_intra_sentence_turn_and_time_focus_separation`、`process_open_organ1_projection_detects_first_and_last_step_corruption`、`narrative_merge_head_growth_freezes_earlier_cells`）；
+  - `test-grade4`（`0.64s`）：`C13` 1–4 年级 `R@3=[5/6, 5/6, 12/12, 11/12]`、`C14=13/24`、`C14b=8/20`、`C16=16/18`，冻结漂移 **`0.0000000000`**；
+  - `test-domain-mining`（`2.126s`）：`L2-Macro 454` 房 / `3,857` 强边，冻结漂移 **`0.0000000000`**；
+  - `test-self-review`（`7.231s`）：`[PHYS gradient] 2.165e-11`、`[PHYS neutral] 32/32 × 4 strict +0.0`（`attested_words=64768, observed profiles=16, sealed verbs=5`）、`C14=14/24`、`C16=18/18`、`C14b=16/20 (misses=0, abstain=4, overlap=0)`、`Stress +1/+2` 0 写入 0 翻转，冻结漂移 **`0.0000000000`**；
+  - `test-grade5`（`3.202s`）：
+    - 全部解析梯度 `< 1e-7`：`Bezier=2.681e-11`、`event/reading=1.253e-10`、`equation=9.914e-12`、`math routing=9.914e-12`、`hippo chunk=3.642e-11`；
+    - 全科成绩：**`C17=11/12 (91.7%)`**、**`C18a=18/20 (90.0%)`**、**`C18b=14/16 (87.5%, loc=6/8)`**、**`C19a=16/16 (100%)`**、**`C19b=14/14 (100%, symbolic=7/7)`**、**`C19c=15/16 (93.8%, novel=3/3)`**；
+    - `HIPPO-GEN-02` / `REL-UNFOLD-01` 零退化：`grounded=61/61`、`associative@5=61/61`、`hippo_assembled=61/61`、`hippo_closed_loop=61/61`、`direct_frame=0/61`、`half_stitch=40/61`、`borrowed_3d=21/61`、`max_flipped_bits=0`、`overlap=0`；
+    - 只读审计与毕业结论：`trajectory_bits` 评分前后逐位一致，原 11 层 / 16 胞 / 7 个 `SO(3)` / 23 个旧物理房 / 27,185 间器官 1 房最大位漂移严格 **`0.0000000000`**，正式触发 **`[Grade 5] course targets met; inherited recall non-regression=true; frozen bit audit passed; 3.202s`**。
+- **诚实记录的剩余局限**：
+  1. `C18a` 仍有 2 题负例误报（`MISS 7`、`MISS 9`，均落入 `先疑后转` 类），说明当双人物叙事中存在更复杂的代词回指或未在通用词库覆盖的隐含转折/拒绝表达时，规则化主语切分与小规模 `EventEncoder` 仍有误归属边界，有待六年级引入更深的跨句共指几何图；
+  2. `C18b` 仍有 2 处未解边界：Item 2 错步（`corrupt location=Some(1)`）虽因器官 1 接入打破了原完全碰撞（`peak 0.272 → 0.340`），但仍低于自动标定门禁 `0.502` 未能拒答；Item 5 合法链因首尾曲率闭合误差较高（`residual=0.414, closure=1.170`）仍被误拒且错步定位停在 `step 4`（应为 `step 3`）。严格遵守零考卷调参纪律，如实保留这两处边界供后续六年级通用科学过程知识库扩充解决。

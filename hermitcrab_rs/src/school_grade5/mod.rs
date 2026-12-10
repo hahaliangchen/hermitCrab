@@ -112,7 +112,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
     frozen.verify_growth(&prefix, true)?;
     relation_unfold::audit(&frozen)?;
     let narrative = Narrative::teach(frozen.review_affect());
-    let process = Process::teach();
+    let process = Process::teach(frozen.memory());
     let equation = EquationSO3::teach();
     let math = MathG5::teach();
     let decimal = DecimalExt::new(frozen.grade5_decimal());
