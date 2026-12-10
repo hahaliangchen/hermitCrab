@@ -1691,7 +1691,7 @@ impl ChunkScoreHead {
 }
 
 /// Central finite-difference verification (`h = 1e-6`, required `< 1e-7`).
-pub(super) fn gradient_error() -> f64 {
+pub(crate) fn gradient_error() -> f64 {
     let h = 1e-6;
     let cases = [
         (

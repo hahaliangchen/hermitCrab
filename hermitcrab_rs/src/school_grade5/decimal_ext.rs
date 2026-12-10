@@ -20,14 +20,14 @@ struct Rings {
     len: usize,
 }
 
-pub(super) struct DecimalExt<'a> {
+pub(crate) struct DecimalExt<'a> {
     turn: [[f64; 3]; 3],
     rays: [Ring; 10],
     _source: &'a DecimalSO3,
 }
 
 impl<'a> DecimalExt<'a> {
-    pub(super) fn new(source: &'a DecimalSO3) -> Self {
+    pub(crate) fn new(source: &'a DecimalSO3) -> Self {
         assert!(source.frozen, "grade five requires the frozen digit ring");
         Self {
             turn: source.step_matrix(),
@@ -181,19 +181,19 @@ impl<'a> DecimalExt<'a> {
         Ok((a, b, scale))
     }
 
-    pub(super) fn add(&self, a: &str, b: &str) -> MathResult<String> {
+    pub(crate) fn add(&self, a: &str, b: &str) -> MathResult<String> {
         let (mut a, b, scale) = self.aligned(a, b)?;
         self.combine(&mut a, &b, false)?;
         self.render(&a, scale)
     }
 
-    pub(super) fn sub(&self, a: &str, b: &str) -> MathResult<String> {
+    pub(crate) fn sub(&self, a: &str, b: &str) -> MathResult<String> {
         let (mut a, b, scale) = self.aligned(a, b)?;
         self.combine(&mut a, &b, true)?;
         self.render(&a, scale)
     }
 
-    pub(super) fn mul(&self, a: &str, b: &str) -> MathResult<String> {
+    pub(crate) fn mul(&self, a: &str, b: &str) -> MathResult<String> {
         let (a, a_scale) = self.parse(a)?;
         let (b, b_scale) = self.parse(b)?;
         let mut product = self.zero();
@@ -207,7 +207,7 @@ impl<'a> DecimalExt<'a> {
         self.render(&product, a_scale + b_scale)
     }
 
-    pub(super) fn div(&self, a: &str, b: &str) -> MathResult<String> {
+    pub(crate) fn div(&self, a: &str, b: &str) -> MathResult<String> {
         let (a, divisor, _) = self.aligned(a, b)?;
         if divisor.len == 0 {
             return Err("division by zero");
@@ -241,7 +241,7 @@ impl<'a> DecimalExt<'a> {
 }
 
 #[cfg(test)]
-pub(super) fn test_ring() -> DecimalSO3 {
+pub(crate) fn test_ring() -> DecimalSO3 {
     let mut ring = DecimalSO3::new([0.0, 0.0, (std::f64::consts::PI / 10.0).tan()]);
     ring.frozen = true;
     ring

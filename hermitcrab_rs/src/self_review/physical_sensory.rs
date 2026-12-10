@@ -14,7 +14,7 @@ use super::homework::Triple;
 use crate::school_grade1::is_cjk;
 
 pub(crate) type Sense = [f64; 4];
-const AXES: [&str; 4] = ["冷热势", "水湿势", "光源势", "施力轻重势"];
+pub(crate) const AXES: [&str; 4] = ["冷热势", "水湿势", "光源势", "施力轻重势"];
 
 /// Post-learning blind audit table ONLY — never referenced inside `observe()`.
 const NEUTRAL_AUDIT_WORDS: [&str; 32] = [
@@ -816,7 +816,15 @@ impl PhysicalSensoryOrgan {
     }
 
     pub(crate) fn is_attested(&self, word: &str) -> bool {
-        self.attested_words.contains(word) || self.profiles.contains_key(word)
+        self.profiles.contains_key(word) || self.attested_words.contains(word)
+    }
+
+    pub(crate) fn profiles_iter(&self) -> impl Iterator<Item = (&str, Sense)> {
+        self.profiles.iter().map(|(k, &v)| (k.as_str(), v))
+    }
+
+    pub(crate) fn verb_weight(&self, verb: &str) -> Option<Sense> {
+        self.verbs.get(verb).copied()
     }
 
     /// Only overlap-screened independent lessons may set verb weights.

@@ -24,6 +24,7 @@ mod school_grade2;
 mod school_grade3;
 mod school_grade4;
 mod school_grade5;
+mod school_grade6;
 mod self_review;
 mod sensory;
 mod sqlite_rag;
@@ -946,6 +947,11 @@ fn main() {
         "test-domain-mining" => match &args[2..] {
             [] => domain_mining::run(),
             _ => Err("usage: hermitcrab_rs test-domain-mining".into()),
+        },
+        "test-grade6" => match &args[2..] {
+            [] => school_grade6::run(false),
+            [flag] if flag == "--curriculum-only" => school_grade6::run(true),
+            _ => Err("usage: hermitcrab_rs test-grade6 [--curriculum-only]".into()),
         },
         "test-grade5" => match &args[2..] {
             [] => school_grade5::run(false),

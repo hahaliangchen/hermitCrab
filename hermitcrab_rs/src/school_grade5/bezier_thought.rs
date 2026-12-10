@@ -2,11 +2,11 @@
 use crate::math3d::dot3;
 use crate::school_grade1::{add3, scale3, sub3};
 
-pub(super) type Point = [f64; 3];
+pub(crate) type Point = [f64; 3];
 const FIT: f64 = 0.055;
 const COMPATIBLE: f64 = 0.19;
 
-pub(super) fn weights(degree: usize, t: f64) -> Vec<f64> {
+pub(crate) fn weights(degree: usize, t: f64) -> Vec<f64> {
     let mut b = vec![1.; degree + 1];
     for n in 1..=degree {
         b[n] = b[n - 1] * t;
@@ -18,7 +18,7 @@ pub(super) fn weights(degree: usize, t: f64) -> Vec<f64> {
     b
 }
 
-pub(super) fn at(q: &[Point], b: &[f64]) -> Point {
+pub(crate) fn at(q: &[Point], b: &[f64]) -> Point {
     q.iter()
         .zip(b)
         .fold([0.; 3], |sum, (&p, &w)| add3(sum, scale3(p, w)))
@@ -84,7 +84,7 @@ impl MovingFrame {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct BezierLawFrame {
+pub(crate) struct BezierLawFrame {
     class: usize,
     control: Vec<Point>,
     residual: f64,
@@ -92,7 +92,7 @@ pub(super) struct BezierLawFrame {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Trace {
+pub(crate) struct Trace {
     pub error: f64,
     pub closure: f64,
     pub step: usize,
@@ -232,7 +232,7 @@ impl BezierLawFrame {
 }
 
 #[derive(Default)]
-pub(super) struct DynamicBezierChain {
+pub(crate) struct DynamicBezierChain {
     frames: Vec<BezierLawFrame>,
     axis: Option<Point>,
     pub raised: Vec<(usize, usize)>,
@@ -340,7 +340,7 @@ const OVERLAP: f64 = 0.12;
 const FULL: (usize, usize) = (0, GRID);
 
 #[derive(Debug)]
-pub(super) struct Intersection {
+pub(crate) struct Intersection {
     pub t: f64,
     pub s: f64,
     pub distance: f64,
@@ -348,7 +348,7 @@ pub(super) struct Intersection {
 }
 
 /// The closest sampled pair need not occur at the same phase.
-pub(super) fn intersection(a: &BezierLawFrame, b: &BezierLawFrame) -> Intersection {
+pub(crate) fn intersection(a: &BezierLawFrame, b: &BezierLawFrame) -> Intersection {
     let sample = |f: &BezierLawFrame| {
         (0..=GRID)
             .map(|i| f.sample(i as f64 / GRID as f64))
@@ -393,12 +393,12 @@ impl BezierLawFrame {
     }
 }
 
-pub(super) fn fit_track(points: &[Point]) -> BezierLawFrame {
+pub(crate) fn fit_track(points: &[Point]) -> BezierLawFrame {
     assert!(points.len() >= 3);
     BezierLawFrame::fit(0, points, 3.min(points.len() - 1))
 }
 
-pub(super) struct Validation {
+pub(crate) struct Validation {
     pub class: usize,
     pub valid: bool,
     pub points: Vec<Point>,
@@ -417,7 +417,7 @@ struct WorkingFrame {
 struct Verified<'a>(&'a WorkingFrame);
 
 type Metric = (usize, f64);
-pub(super) type Gate = fn(Trace) -> bool;
+pub(crate) type Gate = fn(Trace) -> bool;
 
 fn distill_overlap(a: Verified<'_>, b: Verified<'_>, id: usize) -> Option<WorkingFrame> {
     let (a, b) = (a.0, b.0);
@@ -470,7 +470,7 @@ fn distill_overlap(a: Verified<'_>, b: Verified<'_>, id: usize) -> Option<Workin
 }
 
 #[derive(Default)]
-pub(super) struct DistilledBeam {
+pub(crate) struct DistilledBeam {
     active: Vec<WorkingFrame>,
     axis: Option<Point>,
 }
@@ -706,7 +706,7 @@ impl DistilledBeam {
 }
 
 impl DynamicBezierChain {
-    pub(super) fn distill_rounds(
+    pub(crate) fn distill_rounds(
         &self,
         label: &str,
         rows: &[Validation],
@@ -759,7 +759,7 @@ impl DynamicBezierChain {
 }
 
 /// Local candidate trajectory penalty. Fit a provisional 3D law without publishing it.
-pub(super) fn path_bend(points: &[Point]) -> f64 {
+pub(crate) fn path_bend(points: &[Point]) -> f64 {
     if points.len() < 3 {
         return 0.;
     }
@@ -767,7 +767,7 @@ pub(super) fn path_bend(points: &[Point]) -> f64 {
     BezierLawFrame::fit(0, &frame.displacement, 2).residual
 }
 
-pub(super) fn gradient_error() -> f64 {
+pub(crate) fn gradient_error() -> f64 {
     let mut worst = 0.0_f64;
     for n in 2..=4 {
         let q = (0..=n)

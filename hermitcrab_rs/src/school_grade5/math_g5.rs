@@ -583,7 +583,7 @@ fn trim_beam(routes: &mut Vec<Route<'_>>, trace: bool) {
     });
 }
 
-pub(super) struct MathG5 {
+pub(crate) struct MathG5 {
     plan: Lexicon,
     first: Lexicon,
     next: Lexicon,
@@ -598,7 +598,7 @@ pub(super) struct MathG5 {
 }
 
 impl MathG5 {
-    pub(super) fn teach() -> Self {
+    pub(crate) fn teach() -> Self {
         let mut room = Self {
             plan: Lexicon::default(),
             first: Lexicon::default(),
@@ -668,7 +668,26 @@ impl MathG5 {
         room
     }
 
-    pub(super) fn gradient_error() -> f64 {
+    pub(crate) fn bits(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for lex in [
+            &self.plan,
+            &self.first,
+            &self.next,
+            &self.change,
+            &self.order,
+            &self.division_role,
+            &self.height,
+        ] {
+            out.extend(lex.bits());
+        }
+        for lex in &self.cascade {
+            out.extend(lex.bits());
+        }
+        out
+    }
+
+    pub(crate) fn gradient_error() -> f64 {
         Lexicon::gradient_error()
     }
 
@@ -861,7 +880,7 @@ impl MathG5 {
             .0
     }
 
-    pub(super) fn solve(&self, dec: &DecimalExt<'_>, eq: &EquationSO3, text: &str) -> Answer {
+    pub(crate) fn solve(&self, dec: &DecimalExt<'_>, eq: &EquationSO3, text: &str) -> Answer {
         if let Some(answer) = eq.try_solve(dec, text) {
             return answer;
         }

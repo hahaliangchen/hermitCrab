@@ -1,13 +1,13 @@
 //! Fifth-grade branch over the frozen grade-four graduate.
-mod bezier_thought;
+pub(crate) mod bezier_thought;
 mod curriculum;
-mod decimal_ext;
-mod equation_so3;
-mod events;
+pub(crate) mod decimal_ext;
+pub(crate) mod equation_so3;
+pub(crate) mod events;
 mod exam;
-mod hippo_generator;
-mod math_g5;
-mod relation_unfold;
+pub(crate) mod hippo_generator;
+pub(crate) mod math_g5;
+pub(crate) mod relation_unfold;
 
 use std::error::Error;
 use std::fs;

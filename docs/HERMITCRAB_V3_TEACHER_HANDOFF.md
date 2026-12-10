@@ -572,3 +572,62 @@ cargo test --release --manifest-path hermitcrab_rs/Cargo.toml school_grade4
 - **诚实记录的剩余局限**：
   1. `C18a` 仍有 2 题负例误报（`MISS 7`、`MISS 9`，均落入 `先疑后转` 类），说明当双人物叙事中存在更复杂的代词回指或未在通用词库覆盖的隐含转折/拒绝表达时，规则化主语切分与小规模 `EventEncoder` 仍有误归属边界，有待六年级引入更深的跨句共指几何图；
   2. `C18b` 仍有 2 处未解边界：Item 2 错步（`corrupt location=Some(1)`）虽因器官 1 接入打破了原完全碰撞（`peak 0.272 → 0.340`），但仍低于自动标定门禁 `0.502` 未能拒答；Item 5 合法链因首尾曲率闭合误差较高（`residual=0.414, closure=1.170`）仍被误拒且错步定位停在 `step 4`（应为 `step 3`）。严格遵守零考卷调参纪律，如实保留这两处边界供后续六年级通用科学过程知识库扩充解决。
+
+## 12. 六年级开学与冲刺实测记录
+
+### 12.1 G6-01：六年级开学建制、只追加海马体与首轮摸底实测
+
+- **严格冻结边界与反泄漏代码锁**：
+  - 绝对冻结零改动核验：`school_grade4/causal_rooms.rs`、`school_grade4/exam.rs`、`school_grade4/causal_exam.rs`、`school_grade5/exam.rs` 四份文件 `git diff` 严格 **0 字节**，保留四年级全部历史错题记忆 1 比特不动，未触碰 C3 封存盲测；
+  - 五年级模块改动仅限于放开 `pub(crate)` 只读可见性与补充只读位快照导出 `bits()` / `profiles_iter()` / `verb_weight()`，1–5 年级任何既有训练/推理行为 0 变更；
+  - 新增自动化反泄漏单测 `g6_curriculum_has_zero_overlap_with_sealed_exam`（[`hermitcrab_rs/src/school_grade6/mod.rs`](../hermitcrab_rs/src/school_grade6/mod.rs)），从代码层面硬断言 `school_grade6/curriculum.rs` 中全部 `MISCONCEPTION_DEMO / RATIO_DEMO / MATH_G6_DEMO / SUBTEXT_EVENTS / SUBTEXT_STORIES` 与封存 `school_grade6/exam.rs` 的人物名、整句、题干、物理谬误三元组及事件短语 **严格 0 重叠**。
+- **六年级 6 本官方原生文字层课本只追加接入与 `C20` 课本精排（`12/12`，达标 `≥ 11/12`）**：
+  - 全部 6 本官方原生文字层 PDF 均下载自 `TapXWorld/ChinaTextbook` commit `e2b3f62213c77bb8c33c5be355f97625ea1b8b61`（未提交 `data/`），均经 `pdftotext` 提取与 `.source` 溯源且原生汉字数均远超 `1,000` 门禁：
+    1. `yw_g6_1`（统编版《语文六年级上册》）：**`43,273` 汉字**，`+1,777` 间房（`27,185..28,962`）；`C20` coarse/local `R@3 = 2/2 / 2/2`；
+    2. `yw_g6_2`（统编版《语文六年级下册》）：**`43,375` 汉字**，`+1,812` 间房（`28,962..30,774`）；`C20` coarse/local `R@3 = 2/2 / 2/2`；
+    3. `math_g6_1`（人教版《数学六年级上册》）：**`24,268` 汉字**，`+1,900` 间房（`30,774..32,674`）；`C20` coarse/local `R@3 = 2/2 / 2/2`；
+    4. `math_g6_2`（人教版《数学六年级下册》）：**`27,753` 汉字**，`+1,992` 间房（`32,674..34,666`）；`C20` coarse/local `R@3 = 1/2 / 2/2`；
+    5. `sci_g6_1`（人教鄂教版《科学六年级上册》）：**`11,122` 汉字**，`+742` 间房（`34,666..35,408`）；`C20` coarse/local `R@3 = 2/2 / 2/2`；
+    6. `sci_g6_2`（人教鄂教版《科学六年级下册》）：**`11,659` 汉字**，`+732` 间房（`35,408..36,140`）；`C20` coarse/local `R@3 = 2/2 / 2/2`；
+  - 器官 1 规模由 `27,185` 间房只追加生长至 **`36,140` 间房**（`+8,955` 间六年级新房，合计 `161,450` 原生汉字）；前 `27,185` 间旧房及其倒排前缀逐位一致（`0` 位漂移），1–5 年级复习 `Retake R@3` 严格保真（`[5, 5, 12, 9] -> [5, 5, 12, 9]; retained=true`）；`C20` 总计 **`coarse R@3 = 11/12`、`local R@3 = 12/12 (100.0%)`**。
+- **新建六年级四大模块实测与解析梯度门禁（全部 `< 1e-10`）**：
+  - 中心有限差分梯度校验（`h = 1e-6`，要求 `< 1e-7`）：
+    - `[G6 gradient misconception] 4.225e-11`
+    - `[G6 gradient ratio_so3] 9.914e-12`
+    - `[G6 gradient math_g6] 9.914e-12`
+    - `[G6 gradient subtext] 1.491e-11`
+  - **`C21` `MisconceptionGuard` 物理自省辨错与只读「谬误隔离本」**（[`hermitcrab_rs/src/school_grade6/misconception.rs`](../hermitcrab_rs/src/school_grade6/misconception.rs)）：
+    - 零手工规则、零修改四年级冻结 `ELEMENTARY_PHYSICS`（18 条原始记录 0 比特改动），基于 4 维物理感官主动源极（`冷热势 / 水湿势 / 光源势 / 施力轻重势`）自发挖掘复合动词多轴前置条件（例如 `吹干/吹落: 施力+0.91 (support=56)`、`晒干: 光源+0.79 (support=19)`、`照亮: 光源+0.98 (support=62)`、`烘干: 冷热+0.56 (support=4)`、`打湿: 水湿+0.53 (support=50)`）；
+    - 自省扫描四年级 18 条历史记录，共将 **`7/18`** 条隔离记入只读 `ErrataLog`：
+      1. **`「阳光/吹干/露珠」`** → `缺少施力轻重势 (required_sign=+1, actual=+0.000, actor_phi=[+0.00,+0.00,+0.89,+0.00])`（历史核心错题自然检出 ✔）；
+      2. **`「热风/晒干/露珠」`** → `缺少光源势 (required_sign=+1, actual=+0.000, actor_phi=[+0.00,+0.00,+0.00,+0.61])`（历史核心错题自然检出 ✔）；
+      3. `「火焰/融化/冰块」`、`「火焰/融化/积雪」`、`「火焰/烤干/湿布」` → `无有效物理主动源`（因 `'火'` 多义词率高导致 `火焰` 剖面为 `[0,0,0,0]` 而误隔离，见局限）；
+      4. `「清水/扑灭/火焰」` → `缺少冷热势`（`actor_phi=[+0.00,+0.75,+0.00,+0.00]`，`扑灭` 仅受限于冷热物理子空间）；
+      5. `「小猫/抓住/老鼠」` → `无有效物理主动源`（非物理主动源生物动作）；
+    - 拦截海马体误拼演示：`太阳/晒干/衣服 → 「太阳晒干了衣服」`、`热风/吹干/露珠 → 「热风吹干露珠」`、`太阳/照亮/大地 → 「太阳照亮了大地」`、`大风/吹落/树叶 → 「大风吹落树叶」` 正常通过并附带真实 `witness_rooms`；而 `阳光/吹干/露珠`（缺 `施力轻重势`）与 `热风/晒干/露珠`（缺 `光源势`）均被精确拦下拒绝拼句；
+    - 封存 `C21` 首轮摸底成绩：**`strict = 9/16 (56.3%)`、`binary = 11/16 (68.8%)`、`traps_rejected = 4/4 (100%)`**（`火炉/吹散/衣服` 报缺 `施力轻重势`、`水滴/烘干/书页` 报缺 `冷热势`、`玻璃/凝结/月光` 报无有效物理主动源、`琼玛/菲索拉/格涅鲁` 报未见证外星词）。
+  - **`C22a` `RatioSO3`（分数乘除、最简比与解比例）**（[`hermitcrab_rs/src/school_grade6/ratio_so3.rs`](../hermitcrab_rs/src/school_grade6/ratio_so3.rs)）：
+    - 全链路经 `DecimalSO3`（十进制几何算盘）与 `CakeFractionSO3` 整数缩放/最大公约数/正算 + 逆验闭环实现，零原生浮点算术捷径；
+    - 封存 `C22a` 首轮成绩：**`16/16 (100.0%)`，`symbolic = 8/8 (100.0%)`**（达标 `≥ 15/16` 且 `8/8`）。
+  - **`C22b` `MathG6`（圆周率、圆面积与百分数增减多步综合）**（[`hermitcrab_rs/src/school_grade6/math_g6.rs`](../hermitcrab_rs/src/school_grade6/math_g6.rs)）：
+    - 复用只读 `DecimalSO3` 与 `RatioSO3` 算盘引擎，采用零 Softmax 可微特征打分路由（梯度 `9.914e-12`），全过程经算盘正算 + 逆验闭环；
+    - 封存 `C22b` 首轮成绩：**`16/16 (100.0%)`，`zero_shot_composites = 4/4 (100.0%)`**（达标 `≥ 14/16`）。
+  - **`C23` `SubtextDualTrack`（潜台词双轨贝塞尔理解 + 只读海马体短句解释）**（[`hermitcrab_rs/src/school_grade6/subtext.rs`](../hermitcrab_rs/src/school_grade6/subtext.rs)）：
+    - 复用五年级 `BezierLawFrame`（3D 动框贝塞尔轨道）与冻结器官 3 `PureSensoryOrgan3::get_polarity`，以表层语句轨与语境事实轨的 3D 方向余弦 `cos`、轨迹距离 `dist` 及极性差分离 `Literal / Contrast / ActionImplied` 三态，并从只读 `36,140` 间器官 1 海马体检索短句见证（如 `#1 「给同桌听」(room=5269)`、`#4 「这种懊恼终于」(room=13630)`、`#8 「照顾我」(room=28113)`）；
+    - 封存 `C23` 首轮摸底成绩：**`16/20 (80.0%)`，`mode_detect = 8/10`**（距 `17/20` 目标线仅差 1 篇 2 问，严格零泄漏零调参如实记录）。
+- **规格第六节全部 7 条 Release 验收命令逐条实测（均退出 `0`）**：
+  1. `cargo build --release --manifest-path hermitcrab_rs/Cargo.toml`：退出 `0`；
+  2. `cargo test --release --manifest-path hermitcrab_rs/Cargo.toml`：**`92/92` 全部通过（`0.38s`）**（原有 87 项 + 新增 5 项六年级单测：`g6_curriculum_has_zero_overlap_with_sealed_exam`、`grade6_append_only_preserves_grade1_to_5_prefix_bits`、`misconception_guard_catches_historical_errata_without_mutating_grade4`、`ratio_so3_closure_and_zero_native_shortcut`、`subtext_dual_track_separates_literal_irony_and_action_implication`）；
+  3. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade4`：退出 `0`（`1.65s`，`C14=13/24`、`C14b=8/20`、`C16=16/18`，冻结位漂移 `0.0000000000`）；
+  4. `./hermitcrab_rs/target/release/hermitcrab_rs test-domain-mining`：退出 `0`（冻结位漂移 `0.0000000000`）；
+  5. `./hermitcrab_rs/target/release/hermitcrab_rs test-self-review`：退出 `0`（`12.598s`，`C14=14/24`、`C16=18/18`、`C14b=16/20` 0 误判、`Stress +1/+2` 0 写入 0 翻转，冻结位漂移 `0.0000000000`）；
+  6. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade5`：退出 `0`（`7.023s`，`[Grade 5] course targets met; inherited recall non-regression=true; frozen bit audit passed`，`C17=11/12`、`C18a=18/20`、`C18b=14/16`、`C19a=16/16`、`C19b=14/14`、`C19c=15/16`，冻结位漂移 `0.0000000000`）；
+  7. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade6`（并实测 `--curriculum-only` 退出 `0`）：退出 `0`（`5.1s`，`G1-5 frozen drift=0.0000000000`，`Organ 1: 27,185 -> 36,140`，`C20=12/12`、`C21=9/16`、`C22a=16/16`、`C22b=16/16`、`C23=16/20`）。
+- **诚实记录的首轮摸底剩余局限（供 `G6-02` 攻坚）**：
+  1. `C21`（`9/16`，目标 `≥ 13/16`）暴露 3 类纯粹的语料统计与语义分解问题：
+     - 高多义单字实体画像缺失：`'火'`（`火焰/炭火`）、`'日'`（`烈日`）、`'电'`（`手电筒`）在小学课本中大量出现在非物理复合词（如 `火车/伙伴/日子/节日/电话/电脑`），导致其单字纯度低于统计门禁、实体剖面归零，从而在历史自省中误隔离 `火焰/烤干/湿布` 与 `火焰/融化/冰块`，并在封存卷漏判 `烈日/晒干/稻谷`、`手电筒/照亮/走廊`、`炭火/烤干/木柴` 及其反序题；
+     - 语料隐喻串轴：真实语料中存在 `"烈日把大地烤干"` 等比喻用法，使 `烤干`（`support=7`）同时累积了 `冷热:+0.47` 与 `光源:+0.39` 双轴需求，导致 `灯光/烤干/布鞋` 与 `阳光/烤干/衣服` 沿次轴 `光源势` 漏检；
+     - 不及物复合动词覆盖不足：`淋湿` 在当前课本与百科只读语料中极少以三槽及物句出现（`support=0`），使 `暴雨/淋湿/操场` 拒答。
+  2. `C23`（`16/20`，`mode_detect=8/10`，目标 `≥ 17/20`）有 2 篇（4 问）失手：
+     - `#2 周岚`：语境行为句 `"开始绘制分工表"` 属中性实务短语，被语境向量错估为负向（`cos=-0.970`），导致 `Literal` 误判为 `Contrast`；
+     - `#5 韩雪`：冻结器官 3 对委屈动作描写（如叹气、独自擦拭）的极性覆盖稀疏，使表层轨与语境轨余弦仍偏正（`cos=+0.728`），导致 `Contrast` 漏判为 `Literal`。后续 `G6-02` 需在零考卷泄漏前提下增强多字实体共现消歧、行为动作情绪线索与双轨贝塞尔分离度。

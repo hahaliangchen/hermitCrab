@@ -464,7 +464,7 @@ fn resonance(a: Point, b: Point) -> f64 {
     }
 }
 
-pub(super) struct Narrative<'a> {
+pub(crate) struct Narrative<'a> {
     encoder: EventEncoder,
     affect: &'a PureSensoryOrgan3,
     tagger: Jieba,
@@ -1032,7 +1032,7 @@ fn room_profile_sim(a: &[(usize, f64)], b: &[(usize, f64)], window: usize) -> f6
     (dot / (na * nb)).clamp(0., 1.).powi(2)
 }
 
-pub(super) struct Process<'a> {
+pub(crate) struct Process<'a> {
     encoder: EventEncoder,
     memory: &'a TextbookMemoryOrgan1,
     pub chain: DynamicBezierChain,
@@ -1657,7 +1657,7 @@ impl<'a> Process<'a> {
     }
 }
 
-pub(super) fn gradient_error() -> f64 {
+pub(crate) fn gradient_error() -> f64 {
     let mut m = EventEncoder::default();
     let text = "河面凝成薄冰";
     let target = [0.2, -0.1, 0.7];

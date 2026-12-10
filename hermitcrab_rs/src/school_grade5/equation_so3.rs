@@ -21,7 +21,7 @@ struct Cell {
 }
 
 #[derive(Default)]
-pub(super) struct Lexicon(BTreeMap<String, Cell>);
+pub(crate) struct Lexicon(BTreeMap<String, Cell>);
 
 impl Lexicon {
     fn features(text: &str) -> BTreeSet<String> {
@@ -47,7 +47,7 @@ impl Lexicon {
         (0.5 * dot3(delta, delta), delta)
     }
 
-    pub(super) fn teach(&mut self, text: &str, label: usize) {
+    pub(crate) fn teach(&mut self, text: &str, label: usize) {
         for feature in Self::features(text) {
             let cell = self.0.entry(feature).or_default();
             cell.visits += 1;
@@ -59,7 +59,7 @@ impl Lexicon {
         }
     }
 
-    pub(super) fn scores(&self, text: &str) -> [f64; 4] {
+    pub(crate) fn scores(&self, text: &str) -> [f64; 4] {
         let mut evidence = [0.0; 4];
         for feature in Self::features(text) {
             if let Some(cell) = self.0.get(&feature) {
@@ -74,14 +74,21 @@ impl Lexicon {
         evidence
     }
 
-    pub(super) fn best(scores: [f64; 4], classes: usize) -> Option<usize> {
+    pub(crate) fn best(scores: [f64; 4], classes: usize) -> Option<usize> {
         let mut labels = [0, 1, 2, 3];
         labels[..classes].sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
         let (first, second) = (scores[labels[0]], scores[labels[1]]);
         (first > 0.15 && first > second * 1.08).then_some(labels[0])
     }
 
-    pub(super) fn gradient_error() -> f64 {
+    pub(crate) fn bits(&self) -> Vec<u64> {
+        self.0
+            .values()
+            .flat_map(|cell| cell.axis.iter().map(|x| x.to_bits()))
+            .collect()
+    }
+
+    pub(crate) fn gradient_error() -> f64 {
         let eps = 1e-5;
         let axis = [0.17, -0.23, 0.31];
         let mut error: f64 = 0.0;
@@ -113,7 +120,7 @@ struct Equation<'a> {
     sign: Sign,
 }
 
-pub(super) struct EquationSO3 {
+pub(crate) struct EquationSO3 {
     roles: Lexicon,
 }
 
@@ -123,7 +130,7 @@ const MINUS: usize = 2;
 const EQUAL: usize = 3;
 
 impl EquationSO3 {
-    pub(super) fn teach() -> Self {
+    pub(crate) fn teach() -> Self {
         let mut roles = Lexicon::default();
         // Slot-aligned demonstrations of multiplicative, offset and equality roles.
         for (text, label) in [
@@ -178,7 +185,11 @@ impl EquationSO3 {
         Self { roles }
     }
 
-    pub(super) fn gradient_error() -> f64 {
+    pub(crate) fn bits(&self) -> Vec<u64> {
+        self.roles.bits()
+    }
+
+    pub(crate) fn gradient_error() -> f64 {
         Lexicon::gradient_error()
     }
 
@@ -268,7 +279,7 @@ impl EquationSO3 {
         Ok(x)
     }
 
-    pub(super) fn try_solve(
+    pub(crate) fn try_solve(
         &self,
         dec: &DecimalExt<'_>,
         text: &str,
@@ -295,7 +306,7 @@ impl EquationSO3 {
         self.chinese(text).map(|eq| Self::close(dec, eq))
     }
 
-    pub(super) fn solve(&self, dec: &DecimalExt<'_>, text: &str) -> Result<String, &'static str> {
+    pub(crate) fn solve(&self, dec: &DecimalExt<'_>, text: &str) -> Result<String, &'static str> {
         self.try_solve(dec, text)
             .ok_or("could not identify equation roles")?
     }
