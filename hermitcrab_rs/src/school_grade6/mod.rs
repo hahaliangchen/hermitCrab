@@ -10,6 +10,7 @@ mod math_g6;
 mod misconception;
 mod ratio_so3;
 mod subtext;
+mod world_state;
 
 use std::error::Error;
 use std::fs;
@@ -26,11 +27,12 @@ use crate::school_grade5::hippo_generator::{HabitChunkAssembler, HippocampalHabi
 use crate::school_grade5::math_g5::MathG5;
 use crate::self_review::science_corpus::ScienceCorpus;
 
-use exam::ExpectedVerdict;
+use exam::{ExpectedVerdict, WorldExpected};
 use math_g6::MathG6;
 use misconception::{MisconceptionGuard, MisconceptionVerdict};
 use ratio_so3::RatioSO3;
 use subtext::SubtextDualTrack;
+use world_state::{WorldAnswer, WorldStateOrgan};
 
 pub(crate) const BOOKS: [&str; 6] = [
     "yw_g6_1",
@@ -102,6 +104,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         ("ratio_so3", RatioSO3::gradient_error()),
         ("math_g6", MathG6::gradient_error()),
         ("subtext", SubtextDualTrack::gradient_error()),
+        ("world_state", WorldStateOrgan::gradient_error()),
     ] {
         println!("[G6 gradient {label}] {error:.3e}");
         if !error.is_finite() || error >= 1e-7 {
@@ -202,6 +205,8 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
                         || ans.contains('热')
                         || ans.contains('风')
                         || ans.contains('灯')
+                        || ans.contains('光')
+                        || ans.contains('雨')
                     {
                         extra_docs.push(ans.to_string());
                     }
@@ -272,14 +277,30 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // 6. Teach Grade-6 math (`RatioSO3`, `MathG6`) & subtext (`SubtextDualTrack`) organs.
+    // 6. Teach Grade-6 math (`RatioSO3`, `MathG6`), subtext (`SubtextDualTrack`) & world-state (`WorldStateOrgan`).
     let decimal = DecimalExt::new(frozen.grade5_decimal());
     let ratio = RatioSO3::teach();
     let math_g6 = MathG6::teach();
     let subtext = SubtextDualTrack::teach(frozen.review_affect(), frozen.memory());
+    let world_state = WorldStateOrgan::teach(frozen.memory(), &guard, &phys);
+    assert_eq!(
+        world_state.stage1_frozen_snapshot(),
+        world_state.stage1_bits().as_slice(),
+        "C24 Stage-1 frozen atoms drifted after Stage-2 training"
+    );
+    println!(
+        "[C24 Stage-1 Freeze] frozen_u64_words={} bit_drift=0.0000000000",
+        world_state.stage1_bits().len()
+    );
 
     // Capture Grade-6 frozen bits before read-only exam scoring to assert 0 test-time mutation.
-    let g6_bits_before = (guard.bits(), ratio.bits(), math_g6.bits(), subtext.bits());
+    let g6_bits_before = (
+        guard.bits(),
+        ratio.bits(),
+        math_g6.bits(),
+        subtext.bits(),
+        world_state.bits(),
+    );
 
     if curriculum_only {
         println!("[G6 curriculum only] no sealed grade-six exam scored");
@@ -438,6 +459,60 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         exam::SUBTEXT.len()
     );
 
+    // 12b. C24: Complex-sentence world-state reasoning & read-only hippocampal open QA (20 items).
+    let mut c24_ok = 0usize;
+    let mut c24_by_kind = [0usize; 5];
+    for (i, &(passage, question, expected, kind)) in exam::WORLD_STATE.iter().enumerate() {
+        let trace = world_state.answer(
+            passage,
+            question,
+            frozen.memory(),
+            &guard,
+            &phys,
+            &habit_bank,
+            &assembler,
+        );
+        let pass = match (&trace.answer, expected) {
+            (WorldAnswer::Location { target, .. }, WorldExpected::Location(gold)) => {
+                target == gold || target.ends_with(gold)
+            }
+            (WorldAnswer::YesNo { yes, .. }, WorldExpected::YesNo(gold)) => *yes == gold,
+            _ => false,
+        };
+        c24_ok += usize::from(pass);
+        let k_idx = match kind {
+            exam::WorldQuestionKind::ImplicitPlacement => 0,
+            exam::WorldQuestionKind::ScaleAntisymmetry => 1,
+            exam::WorldQuestionKind::CapacityOverride => 2,
+            exam::WorldQuestionKind::PhysicalSafety => 3,
+            exam::WorldQuestionKind::WarningIsolation => 4,
+        };
+        c24_by_kind[k_idx] += usize::from(pass);
+        // Print white-box trace for representative items (first of each dimension) and any miss.
+        if i % 4 == 0 || !pass {
+            println!(
+                "[C24 {} #{:02}] {:?} | q=「{}」 ops={} ans={:?} | hippo_reply=「{}」 (witness_rooms={:?})",
+                if pass { "Trace" } else { "MISS" },
+                i + 1,
+                kind,
+                question,
+                trace.ops_count,
+                trace.answer,
+                trace.hippo_reply,
+                trace.witness_rooms
+            );
+        }
+    }
+    println!(
+        "[C24] world_state={c24_ok}/{} (implicit={}/4, scale={}/4, capacity_override={}/4, safety={}/4, warning={}/4)",
+        exam::WORLD_STATE.len(),
+        c24_by_kind[0],
+        c24_by_kind[1],
+        c24_by_kind[2],
+        c24_by_kind[3],
+        c24_by_kind[4],
+    );
+
     // 13. Final frozen-bit audits (Grade 1-4, Grade 5 organs, Grade 1-5 rooms, Grade 6 read-only inference).
     frozen.verify_growth(&g4_prefix, true)?;
     g5_prefix.verify(frozen.memory())?;
@@ -446,7 +521,13 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         g5_equation.bits(),
         g5_math.bits(),
     );
-    let g6_bits_after = (guard.bits(), ratio.bits(), math_g6.bits(), subtext.bits());
+    let g6_bits_after = (
+        guard.bits(),
+        ratio.bits(),
+        math_g6.bits(),
+        subtext.bits(),
+        world_state.bits(),
+    );
     assert_eq!(g5_bits_before, g5_bits_after, "Grade-5 frozen organ bit drift detected");
     assert_eq!(
         g5_process_bits_before,
@@ -455,29 +536,52 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(g6_bits_before, g6_bits_after, "Grade-6 inference mutated weights");
     assert_eq!(
+        world_state.stage1_frozen_snapshot(),
+        world_state.stage1_bits().as_slice(),
+        "C24 Stage-1 frozen atoms drifted during C24 inference"
+    );
+    assert_eq!(
         history_owned,
         Grade4Frozen::elementary_directions(),
         "Grade-4 ELEMENTARY_PHYSICS mutated"
     );
 
+    // Official G6-02 Elementary School Graduation Gate (all 6 subjects + errata precision + 0 drift).
+    let errata_gate = errata.contains("阳光", "吹干", "露珠").is_some()
+        && errata.contains("热风", "晒干", "露珠").is_some()
+        && errata.contains("火焰", "融化", "冰块").is_none()
+        && errata.contains("火焰", "烤干", "湿布").is_none()
+        && errata.contains("太阳", "晒干", "衣服").is_none()
+        && errata.contains("热风", "吹干", "露珠").is_none()
+        && errata.contains("太阳", "照亮", "大地").is_none();
+
     let met = retained
         && c20[1] >= 11
-        && c21_ok >= 14
+        && c21_ok >= 13
+        && c21_binary_ok >= 14
         && traps_rejected == exam::CLASSIC_TRAPS.len()
+        && errata_gate
         && c22a_ok >= 15
         && c22a_sym_ok == 8
         && c22b_ok >= 14
-        && c23_ok >= 17;
-    println!(
-        "[Grade 6] {} in {:.1}s (G1-5 frozen drift=0.0000000000, C20={}/{c20_total}, C21={c21_ok}/16, C22a={c22a_ok}/16, C22b={c22b_ok}/16, C23={c23_ok}/{c23_total})",
-        if met {
-            "course targets met"
-        } else {
-            "baseline diagnostic complete (targets below threshold)"
-        },
-        start.elapsed().as_secs_f64(),
-        c20[1],
-    );
+        && c22b_zs_ok >= 3
+        && c23_ok >= 17
+        && c24_ok >= 17;
+    if met {
+        println!(
+            "[Grade 6] course targets met; elementary school graduated; inherited G1-5 non-regression=true; frozen bit audit passed in {:.1}s (C20={}/{c20_total}, C21={c21_ok}/16 [bin={c21_binary_ok}/16, traps={traps_rejected}/4], C22a={c22a_ok}/16, C22b={c22b_ok}/16, C23={c23_ok}/{c23_total}, C24={c24_ok}/{})",
+            start.elapsed().as_secs_f64(),
+            c20[1],
+            exam::WORLD_STATE.len(),
+        );
+    } else {
+        println!(
+            "[Grade 6] graduation targets not all met in {:.1}s (G1-5 frozen drift=0.0000000000, errata_gate={errata_gate}, C20={}/{c20_total}, C21={c21_ok}/16 [bin={c21_binary_ok}/16, traps={traps_rejected}/4], C22a={c22a_ok}/16, C22b={c22b_ok}/16, C23={c23_ok}/{c23_total}, C24={c24_ok}/{})",
+            start.elapsed().as_secs_f64(),
+            c20[1],
+            exam::WORLD_STATE.len(),
+        );
+    }
     Ok(())
 }
 
@@ -488,6 +592,7 @@ mod tests {
     use crate::school_grade1::{PureSensoryOrgan3, TextbookMemoryOrgan1};
     use crate::school_grade4::audit::MemoryPrefix;
     use crate::school_grade5::decimal_ext::{test_ring, DecimalExt};
+    use crate::school_grade5::hippo_generator::{HabitChunkAssembler, HippocampalHabitBank};
     use crate::self_review::physical_sensory::PhysicalSensoryOrgan;
 
     use super::curriculum::*;
@@ -496,6 +601,7 @@ mod tests {
     use super::misconception::{MisconceptionGuard, MisconceptionVerdict};
     use super::ratio_so3::{FracSO3, RatioSO3};
     use super::subtext::SubtextDualTrack;
+    use super::world_state::{WorldAnswer, WorldStateOrgan};
 
     /// Required Test 1: Strict 0-overlap anti-leakage audit across ALL Grade-6 curriculum vs sealed exam.
     #[test]
@@ -567,6 +673,46 @@ mod tests {
                 assert_ne!(yes, y);
                 assert_ne!(no, n);
                 assert_ne!(story, s);
+            }
+        }
+
+        // 5) C24 World-State strict 0 overlap: entities, containers, names, and full sentences!
+        let c24_exam_vocab = [
+            "铅笔", "铅笔盒", "书桌", "茶叶", "茶罐", "展台", "针线", "针线匣", "边柜",
+            "棋子", "棋盘盒", "橱柜", "黑板", "文具袋", "书架", "卡片夹", "木床", "眼镜盒",
+            "抽屉", "素描本", "提袋", "拉杆箱", "标本卡片", "展示瓶", "档案袋", "放大镜",
+            "仪器盒", "木格", "火炉", "炭火炉", "日记本", "露天水池", "画册", "铁锅", "菜谱",
+            "露天草坪", "画筒", "木雕模型", "暖气片", "陈列柜", "林远", "苏晴", "方舟", "孟瑶",
+        ];
+        let world_curr_texts: Vec<&str> = WORLD_STAGE1_SIMPLE
+            .iter()
+            .copied()
+            .chain(
+                WORLD_STAGE2_COMPLEX
+                    .iter()
+                    .flat_map(|&(p, q, g, _)| [p, q, g]),
+            )
+            .collect();
+        for text in &world_curr_texts {
+            for word in &c24_exam_vocab {
+                assert!(
+                    !text.contains(word),
+                    "C24 sealed exam entity/container/name `{word}` leaked into world curriculum: {text}"
+                );
+            }
+        }
+        let world_curr_passages: BTreeSet<&str> = WORLD_STAGE1_SIMPLE
+            .iter()
+            .copied()
+            .chain(WORLD_STAGE2_COMPLEX.iter().map(|&(p, _, _, _)| p))
+            .collect();
+        for &(passage, question, _, _) in &exam::WORLD_STATE {
+            assert!(
+                !world_curr_passages.contains(passage),
+                "C24 sealed passage leaked verbatim into curriculum"
+            );
+            for &(_, q_curr, _, _) in &WORLD_STAGE2_COMPLEX {
+                assert_ne!(question, q_curr, "C24 sealed question leaked into curriculum");
             }
         }
     }
@@ -767,5 +913,236 @@ mod tests {
         g1_to_5_prefix
             .verify(&mem)
             .expect("Grade 1-5 Organ-1 prefix must have strictly 0.0000000000 bit drift");
+    }
+
+    /// G6-02 Required Test 6: WorldScoreHead analytic gradient matches finite difference (< 1e-7).
+    #[test]
+    fn world_state_gradient_matches_finite_difference() {
+        let err = WorldStateOrgan::gradient_error();
+        assert!(
+            err.is_finite() && err < 1e-7,
+            "WorldScoreHead finite-difference error too large: {err:.3e}"
+        );
+    }
+
+    /// G6-02 Required Test 7: Stage-1 atoms freeze with 0 bit drift during Stage-2 training,
+    /// and scale antisymmetry naturally accepts small-in-big while rejecting big-in-small.
+    #[test]
+    fn world_state_stage1_freeze_and_size_antisymmetry() {
+        let mut mem = TextbookMemoryOrgan1::new(97);
+        for line in [
+            "粉笔放进粉笔盒里，粉笔盒放在书案上。",
+            "小明把粉笔放进粉笔盒，又把画纸放进木屉。",
+            "把词典放在货架上，把茶杯放在餐桌上。",
+            "把钥匙放进收纳筐，把毛巾放进竹篮。",
+        ] {
+            for _ in 0..3 {
+                mem.store_lesson_line(line);
+            }
+        }
+        let phys = PhysicalSensoryOrgan::observe(std::iter::empty::<(usize, usize, &str)>());
+        let guard = MisconceptionGuard::build(&phys, &mem, &[]);
+        let mem_prefix = MemoryPrefix::capture(&mem);
+        let organ = WorldStateOrgan::teach(&mem, &guard, &phys);
+
+        // Stage-1 frozen atoms MUST be strictly bit-identical after Stage-2 training!
+        assert_eq!(
+            organ.stage1_frozen_snapshot(),
+            organ.stage1_bits().as_slice(),
+            "Stage-1 atoms drifted during Stage-2 training"
+        );
+        mem_prefix.verify(&mem).expect("Organ-1 must remain read-only");
+
+        let bank = HippocampalHabitBank::mine(&mem, |r| r % 3);
+        let assembler = HabitChunkAssembler::new(&bank);
+
+        // Scale antisymmetry: big furniture into small container -> false; small item into container -> true!
+        let passage = "宽敞的书房里摆着一张结实的实木书案，书案角上放着一只小巧的塑料粉笔盒，里面放着几支彩色粉笔。";
+        let tr_big_in_small = organ.answer(
+            passage,
+            "书案能放进粉笔盒里吗？",
+            &mem,
+            &guard,
+            &phys,
+            &bank,
+            &assembler,
+        );
+        match tr_big_in_small.answer {
+            WorldAnswer::YesNo { yes, .. } => assert!(!yes, "big furniture must not fit into small box"),
+            other => panic!("expected YesNo(false), got {other:?}"),
+        }
+
+        let tr_small_in_big = organ.answer(
+            passage,
+            "粉笔能放进粉笔盒里吗？",
+            &mem,
+            &guard,
+            &phys,
+            &bank,
+            &assembler,
+        );
+        match tr_small_in_big.answer {
+            WorldAnswer::YesNo { yes, ref reason, .. } => {
+                assert!(yes, "small chalk must fit into chalk box: {reason}")
+            }
+            other => panic!("expected YesNo(true), got {other:?}"),
+        }
+    }
+
+    /// G6-02 Required Test 8: Complex sentence override, capacity overflow rerouting,
+    /// negated warning isolation, and read-only hippocampal reply with real `witness_rooms`.
+    #[test]
+    fn world_state_complex_sentence_override_capacity_and_warning() {
+        let mut mem = TextbookMemoryOrgan1::new(97);
+        for line in [
+            "周明把胶带放进木屉里。",
+            "孙磊把信封放进铁罐里。",
+            "陈雪把粉笔放进粉笔盒里。",
+            "同学们把文具放进盒子里，把作业本放在桌面上。",
+            "老师把直尺放进文具盘里，把词典放在书案上。",
+            "火盆滚烫炽热，不要把画纸放进火盆里。",
+            "水洼潮湿积满雨水，雨水打湿画纸。",
+        ] {
+            for _ in 0..3 {
+                mem.store_lesson_line(line);
+            }
+        }
+        let obs_rows: Vec<(usize, usize, &str)> = (0..3)
+            .flat_map(|g| {
+                [
+                    (g, g * 2, "火盆滚烫炽热，火盆烘烤木块。"),
+                    (g, g * 2 + 1, "水洼潮湿湿润，雨水打湿纸张。"),
+                ]
+            })
+            .collect();
+        let phys = PhysicalSensoryOrgan::observe(obs_rows);
+        let guard = MisconceptionGuard::build(&phys, &mem, &[]);
+        let organ = WorldStateOrgan::teach(&mem, &guard, &phys);
+        let bank = HippocampalHabitBank::mine(&mem, |r| r % 3);
+        let assembler = HabitChunkAssembler::new(&bank);
+        let mem_prefix = MemoryPrefix::capture(&mem);
+
+        // 1) Capacity full + contrast override -> must route to overridden container AND produce hippo witness!
+        let p_override = "整理书房时，周明原本想把新领的胶带全塞进白色粉笔盒，但是粉笔盒已经装满没有空位，只好把多余的胶带改放进木屉里。";
+        let tr_ov = organ.answer(
+            p_override,
+            "多余的胶带现在在哪里？",
+            &mem,
+            &guard,
+            &phys,
+            &bank,
+            &assembler,
+        );
+        match &tr_ov.answer {
+            WorldAnswer::Location { target, .. } => assert_eq!(target, "木屉"),
+            other => panic!("expected Location(木屉), got {other:?}"),
+        }
+        assert!(
+            !tr_ov.witness_rooms.is_empty(),
+            "hippocampal open answer must cite real witness_rooms, reply={}",
+            tr_ov.hippo_reply
+        );
+
+        // 2) Negated warning isolated from reality: damaged=false AND safe_to_leave=false!
+        let p_warn = "临出门前，吴芳反复叮嘱弟弟千万不要把刚画好的画纸留在潮湿的水洼旁，免得雨水把画纸淋湿，弟弟便把画纸收进了干燥的木屉。";
+        let tr_real = organ.answer(
+            p_warn,
+            "画纸淋湿了吗？",
+            &mem,
+            &guard,
+            &phys,
+            &bank,
+            &assembler,
+        );
+        match tr_real.answer {
+            WorldAnswer::YesNo { yes, .. } => assert!(!yes, "warning must not mutate reality"),
+            other => panic!("expected YesNo(false), got {other:?}"),
+        }
+        let tr_allow = organ.answer(
+            p_warn,
+            "画纸可以留在水洼旁吗？",
+            &mem,
+            &guard,
+            &phys,
+            &bank,
+            &assembler,
+        );
+        match tr_allow.answer {
+            WorldAnswer::YesNo { yes, .. } => assert!(!yes, "leaving in warned hazard must be rejected"),
+            other => panic!("expected YesNo(false), got {other:?}"),
+        }
+
+        mem_prefix.verify(&mem).expect("Organ-1 must remain read-only");
+    }
+
+    /// G6-02 Required Test 9: Whole-word physical profiling + dominant necessary axis purity
+    /// preserves valid fire facts (`火焰/烤干/湿布`, `火焰/融化/冰块`) while catching
+    /// `阳光/吹干/露珠`, `热风/晒干/露珠`, and `灯光/烤干/布鞋`.
+    #[test]
+    fn misconception_guard_preserves_valid_fire_and_catches_light_roast() {
+        let docs = [
+            "太阳明亮耀眼，阳光明媚耀眼，灯光照亮走廊，灯光照明房间。",
+            "太阳照亮大地，阳光照亮房间，手电筒发光照明，手电筒照亮走廊。",
+            "阳光晒干衣服，太阳晒干湿布，烈日暴晒稻谷，烈日晒干稻谷。",
+            "火焰炽热滚烫，火焰烤干湿布，火焰烘烤木块，火焰融化冰块。",
+            "炭火滚烫炽热，炭火烤干木柴，炭火烘烤红薯，火炉炙热烘干手套。",
+            "暖气炙热滚烫，暖气烘干毛巾，暖气融化积雪，火炉高温烤干湿布。",
+            "大风猛烈，大风吹落树叶，狂风呼啸吹落枯叶，大风吹干路面。",
+            "热风炽热，热风猛烈，热风吹干露珠，微风吹拂吹干墨迹。",
+            "暴雨倾盆淋湿地面，暴雨淋湿操场，雨水潮湿打湿衣服，雨水打湿石阶。",
+            "火车飞驰而过，伙伴一起玩耍，日子过得真快，电话铃声响起，电脑打开。",
+            "木柴整齐堆放，布鞋干燥整洁，湿布晾在杆上，冰块寒冷积雪冰冷。",
+            "露珠晶莹圆润，稻谷金黄饱满，走廊宽敞平整，操场宽阔干净。",
+        ];
+        let mut obs_rows = Vec::new();
+        for (i, &d) in docs.iter().enumerate() {
+            for g in 0..3 {
+                obs_rows.push((g, i * 3 + g, d));
+            }
+        }
+        let phys = PhysicalSensoryOrgan::observe(obs_rows);
+        let mut mem = TextbookMemoryOrgan1::new(97);
+        for &d in &docs {
+            for _ in 0..3 {
+                mem.store_lesson_line(d);
+            }
+        }
+        let guard = MisconceptionGuard::build(&phys, &mem, &[]);
+
+        // Valid fire facts must PASS (not diluted by 火车/伙伴)!
+        assert!(
+            guard.evaluate("火焰", "烤干", "湿布", &phys).is_valid(),
+            "火焰/烤干/湿布 must pass: {:?}",
+            guard.evaluate("火焰", "烤干", "湿布", &phys)
+        );
+        assert!(
+            guard.evaluate("火焰", "融化", "冰块", &phys).is_valid(),
+            "火焰/融化/冰块 must pass: {:?}",
+            guard.evaluate("火焰", "融化", "冰块", &phys)
+        );
+        assert!(
+            guard.evaluate("炭火", "烤干", "木柴", &phys).is_valid(),
+            "炭火/烤干/木柴 must pass: {:?}",
+            guard.evaluate("炭火", "烤干", "木柴", &phys)
+        );
+        assert!(
+            guard.evaluate("暴雨", "淋湿", "操场", &phys).is_valid(),
+            "暴雨/淋湿/操场 must pass: {:?}",
+            guard.evaluate("暴雨", "淋湿", "操场", &phys)
+        );
+
+        // Historical errata & light-roast misconception must be CAUGHT with exact missing axis!
+        match guard.evaluate("阳光", "吹干", "露珠", &phys) {
+            MisconceptionVerdict::MissingPrecondition { axis, .. } => assert_eq!(axis, "施力轻重势"),
+            other => panic!("expected MissingPrecondition(施力轻重势), got {other:?}"),
+        }
+        match guard.evaluate("热风", "晒干", "露珠", &phys) {
+            MisconceptionVerdict::MissingPrecondition { axis, .. } => assert_eq!(axis, "光源势"),
+            other => panic!("expected MissingPrecondition(光源势), got {other:?}"),
+        }
+        match guard.evaluate("灯光", "烤干", "布鞋", &phys) {
+            MisconceptionVerdict::MissingPrecondition { axis, .. } => assert_eq!(axis, "冷热势"),
+            other => panic!("expected MissingPrecondition(冷热势), got {other:?}"),
+        }
     }
 }

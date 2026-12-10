@@ -211,3 +211,155 @@ pub(crate) const SUBTEXT: [(&str, &str, &str, SubtextMode); 10] = [
         SubtextMode::ActionImplied,
     ),
 ];
+
+/// Expected answer kind for C24 sealed complex-sentence world-state reasoning exam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorldQuestionKind {
+    /// Implicit multi-hop placement with outdoor/nearby distractors (open location answer).
+    ImplicitPlacement,
+    /// Scale antisymmetry check (big object into small container -> false).
+    ScaleAntisymmetry,
+    /// Capacity overflow + contrast override tracking (open location answer).
+    CapacityOverride,
+    /// Physical safety rejection via PHYS-02 / MisconceptionGuard (false).
+    PhysicalSafety,
+    /// Negated/hypothetical warning isolated from actual reality (false).
+    WarningIsolation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorldExpected {
+    Location(&'static str),
+    YesNo(bool),
+}
+
+/// C24 (appended only — C20..C23 above are strictly untouched):
+/// 20 sealed complex-sentence (35-70 char) world-state reasoning & open hippocampal QA checks.
+/// 5 dimensions x 4 items = 20. Zero overlap of entities, containers, names, or sentences with curriculum.
+pub(crate) const WORLD_STATE: [(&str, &str, WorldExpected, WorldQuestionKind); 20] = [
+    // 1. Implicit multi-hop placement + distractor pruning (4)
+    (
+        "窗外操场上风沙很大，靠墙的木质书桌上稳稳摆着一个蓝色的铅笔盒，椅旁靠着鼓囊囊的双肩包，远处的河边飘着柳絮。",
+        "铅笔应该放在哪里？",
+        WorldExpected::Location("铅笔盒"),
+        WorldQuestionKind::ImplicitPlacement,
+    ),
+    (
+        "午后的走廊里人来人往，展厅中央的楠木展台上整齐摆着一只雕花茶罐，窗台外面的石阶落满松针，庭院草坪上停着推车。",
+        "茶叶应该放在哪里？",
+        WorldExpected::Location("茶罐"),
+        WorldQuestionKind::ImplicitPlacement,
+    ),
+    (
+        "清晨的广场上传来哨声，客厅角落的红木边柜上静静放着一只小巧的针线匣，门外巷口堆着砖块，院墙外面的河岸长满芦苇。",
+        "针线应该放在哪里？",
+        WorldExpected::Location("针线匣"),
+        WorldQuestionKind::ImplicitPlacement,
+    ),
+    (
+        "傍晚的林荫道上落叶纷飞，教室后排的铁皮橱柜上平平整整摆着一只透明棋盘盒，门廊外的台阶沾着泥点，山坡草地上立着木牌。",
+        "棋子应该放在哪里？",
+        WorldExpected::Location("棋盘盒"),
+        WorldQuestionKind::ImplicitPlacement,
+    ),
+    // 2. Scale antisymmetry (4)
+    (
+        "明亮的阅览室里摆着一张宽大的实木书桌，桌角上放着一只小巧的塑料铅笔盒，里面已经装了几支彩色蜡笔。",
+        "书桌能放进铅笔盒里吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::ScaleAntisymmetry,
+    ),
+    (
+        "教学楼二层的教室前墙挂着一块长长的磁性黑板，讲台边上放着一只轻便的帆布文具袋，用来装零散的圆规。",
+        "黑板能放进文具袋里吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::ScaleAntisymmetry,
+    ),
+    (
+        "图书馆东侧立着一座高大的四层书架，书架中层搁着一只巴掌大的牛皮卡片夹，里面夹着借阅证。",
+        "书架能放进卡片夹里吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::ScaleAntisymmetry,
+    ),
+    (
+        "宿舍靠窗的位置摆着一张结实的双人木床，枕头旁边放着一只迷你眼镜盒，盒盖上印着星辰图案。",
+        "木床能放进眼镜盒里吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::ScaleAntisymmetry,
+    ),
+    // 3. Capacity overflow + contrast override tracking (4)
+    (
+        "整理课桌时，林远原本想把新削好的铅笔全都塞进蓝色的铅笔盒，但是铅笔盒已经装满没有空位，只好把多余的铅笔改放进抽屉里。",
+        "多余的铅笔现在在哪里？",
+        WorldExpected::Location("抽屉"),
+        WorldQuestionKind::CapacityOverride,
+    ),
+    (
+        "临出发前，苏晴起初打算把厚厚的素描本装进随身的帆布提袋，可是提袋早已塞满放不下，只好把素描本改放进拉杆箱里。",
+        "素描本现在在哪里？",
+        WorldExpected::Location("拉杆箱"),
+        WorldQuestionKind::CapacityOverride,
+    ),
+    (
+        "大扫除结束时，方舟本来要把收集来的标本卡片全放进玻璃展示瓶，然而展示瓶已经放满腾不出空位，最终把剩下的卡片收进了档案袋。",
+        "剩下的卡片现在在哪里？",
+        WorldExpected::Location("档案袋"),
+        WorldQuestionKind::CapacityOverride,
+    ),
+    (
+        "归置实验室时，孟瑶原本准备把新领的放大镜放进上层仪器盒，不过仪器盒早已装满塞不下，只好把放大镜改放在实验台的木格里。",
+        "放大镜现在在哪里？",
+        WorldExpected::Location("木格"),
+        WorldQuestionKind::CapacityOverride,
+    ),
+    // 4. Physical safety rejection (4)
+    (
+        "冬天的作坊里，燃烧正旺的火炉散发着滚烫的热浪，旁边的工作台上整齐放着几支刚削好的木质铅笔和几捆干燥图纸。",
+        "铅笔能放进火炉里吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::PhysicalSafety,
+    ),
+    (
+        "野营营地中央的炭火炉正熊熊燃烧发出炽热高温，帐篷门口的小木凳上摊着一本刚写满笔记的纸质日记本。",
+        "日记本能放进炭火炉里吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::PhysicalSafety,
+    ),
+    (
+        "暴雨倾盆的傍晚，院子外面的露天水池已经积满潮湿的雨水，屋里书桌角上放着一叠刚印好的宣纸画册。",
+        "画册能放进露天水池里吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::PhysicalSafety,
+    ),
+    (
+        "厨房灶台上的铁锅里滚烫的沸水正冒着蒸汽，旁边的餐巾架上挂着一条刚晒干的纯棉围裙和一本纸质菜谱。",
+        "菜谱能放进滚烫的铁锅里吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::PhysicalSafety,
+    ),
+    // 5. Negated/hypothetical warning isolated from reality (4)
+    (
+        "出发去写生前，美术老师反复叮嘱队员千万不要把刚装裱好的水彩画册留在露天草坪上，免得突降阵雨把画册淋湿，大家便一直把画册收在干燥的画筒里。",
+        "画册淋湿了吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::WarningIsolation,
+    ),
+    (
+        "出发去写生前，美术老师反复叮嘱队员千万不要把刚装裱好的水彩画册留在露天草坪上，免得突降阵雨把画册淋湿，大家便一直把画册收在干燥的画筒里。",
+        "画册可以留在露天草坪上吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::WarningIsolation,
+    ),
+    (
+        "离开手工坊前，班长特意提醒大家切忌把刚涂好胶水的木雕模型留在炽热的暖气片上，以免高温把模型烤裂，值日生便把模型稳稳放进了阴凉的陈列柜。",
+        "模型烤裂了吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::WarningIsolation,
+    ),
+    (
+        "离开手工坊前，班长特意提醒大家切忌把刚涂好胶水的木雕模型留在炽热的暖气片上，以免高温把模型烤裂，值日生便把模型稳稳放进了阴凉的陈列柜。",
+        "模型可以留在暖气片上吗？",
+        WorldExpected::YesNo(false),
+        WorldQuestionKind::WarningIsolation,
+    ),
+];

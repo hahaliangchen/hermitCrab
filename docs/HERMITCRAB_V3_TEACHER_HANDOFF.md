@@ -631,3 +631,51 @@ cargo test --release --manifest-path hermitcrab_rs/Cargo.toml school_grade4
   2. `C23`（`16/20`，`mode_detect=8/10`，目标 `≥ 17/20`）有 2 篇（4 问）失手：
      - `#2 周岚`：语境行为句 `"开始绘制分工表"` 属中性实务短语，被语境向量错估为负向（`cos=-0.970`），导致 `Literal` 误判为 `Contrast`；
      - `#5 韩雪`：冻结器官 3 对委屈动作描写（如叹气、独自擦拭）的极性覆盖稀疏，使表层轨与语境轨余弦仍偏正（`cos=+0.728`），导致 `Contrast` 漏判为 `Literal`。后续 `G6-02` 需在零考卷泄漏前提下增强多字实体共现消歧、行为动作情绪线索与双轨贝塞尔分离度。
+
+### 12.2 G6-02：小学六年级毕业决战实测（`C24` 两阶世界状态推演 `20/20` + `C21=14/16` + `C23=18/20`，正式小学毕业）
+
+- **严格冻结边界与反泄漏代码锁**：
+  - 四份绝对冻结文件（`school_grade4/causal_rooms.rs`、`school_grade4/exam.rs`、`school_grade4/causal_exam.rs`、`school_grade5/exam.rs`）`git diff` 严格 **0 字节**；`school_grade6/exam.rs` 原有 `C20..C23` 行 **0 删除 / 0 改动**，仅在末尾只追加新增的 `C24` 盲测集（20 题）；未碰 C3 封存盲测；
+  - 扩展 `g6_curriculum_has_zero_overlap_with_sealed_exam` 覆盖 `C24`：硬断言 `WORLD_STAGE1_SIMPLE` / `WORLD_STAGE2_COMPLEX` 与封存 `exam::WORLD_STATE` 全部实体名、容器名、人物名、题干及整句 **严格 0 重叠**；
+  - 全链路五项六年级解析梯度中心有限差分检验（`h=1e-6`，要求 `< 1e-7`）全部过线：
+    - `misconception`: **`4.225e-11`**
+    - `ratio_so3`: **`9.914e-12`**
+    - `math_g6`: **`9.914e-12`**
+    - `subtext`: **`1.491e-11`**
+    - `world_state`: **`4.788e-10`**
+- **`C24` 核心新器官 `WorldStateOrgan` 两阶阶梯与开放海马体问答（`20/20 (100.0%)`，达标 `≥ 17/20`）**：
+  - 新建 [`hermitcrab_rs/src/school_grade6/world_state.rs`](../hermitcrab_rs/src/school_grade6/world_state.rs)，零硬编码物体→容器映射表、零句式模板回答、零 Softmax：
+    1. **第一阶简单句立原子锚并冻结**（`WORLD_STAGE1_SIMPLE` + 只读 36,140 间器官 1 课本房空间句）：通过铰链梯度自学习反对称尺度势 `size_sigma`、汉语右中心词素尺度泛化 `head_sigma`、容器/承载能力 `container_score`、室内/户外宏域分离 `macro_domain` 与危险轴；学完立即冻结（`[C24 Stage-1 Freeze] frozen_u64_words=330 bit_drift=0.0000000000`），第二阶训练与推理后严格 `0` 位漂移；
+    2. **第二阶 35–70 字复杂长句剥壳抽关系 + 3D 世界状态演进 + 只读海马体开口作答**（`WORLD_STAGE2_COMPLEX`）：剥离长定语嵌套与户外干扰词，识别 `Actual / Intended / Overridden / NegatedWarning` 模态与 `Available ↔ Full` 容量翻转，联动只读 `MisconceptionGuard`/`PHYS-02` 物理安全门控，经 2-胞 `ReLU²` `WorldScoreHead`（梯度 `4.788e-10`）推演后交由只读 `HabitChunkAssembler` 拼装答句；
+  - **五维照妖镜实测成绩**：**`20/20`**（`implicit=4/4, scale=4/4, capacity_override=4/4, safety=4/4, warning=4/4`）；
+  - **白盒推演与海马体开放答句实测样例**：
+    - `#01` 隐含多跳归位：`「铅笔应该放在哪里？」`（同句混入 `操场 / 椅旁双肩包 / 河边` 干扰）→ `ops=5`，`3D空间推演: 铅笔 -> 铅笔盒 -> 书桌 (score=+1.07)` → **`hippo_reply=「铅笔放进铅笔盒」`（`witness_rooms=[33813, 905, 33492, 27700, 29438, 7948]`）**；
+    - `#05` 尺度反对称辨错：`「书桌能放进铅笔盒里吗？」` → `ops=5`，**`YesNo(false)`**，`尺度反对称否决: σ(书桌) >= σ(铅笔盒) (scale_gap_feat=-0.63)`；
+    - `#09` 容量满溢 + 转折覆盖：`「多余的铅笔现在在哪里？」` → `ops=3`，`状态机终态追踪: 铅笔 经转折/覆盖后实际位于 抽屉` → **`hippo_reply=「铅笔放进抽屉」`（`witness_rooms=[33813, 905, 517, 33492, 26881, 34979, 33829]`）**；
+    - `#13` 物理安全否决：`「铅笔能放进火炉里吗？」` → `ops=3`，**`YesNo(false)`**，`物理安全否决: 「火炉」携带危险冷热势`（`witness_rooms=[7222]`）；
+    - `#17` 否定/假设警告与现实隔离：`「画册淋湿了吗？」` → `ops=3`，**`YesNo(false)`**（`#18 「画册可以留在露天草坪上吗？」` 同判 `YesNo(false)`，`#19/#20` 同判 `YesNo(false)`）。
+- **`C21` 零作弊算法修复（`9/16 → 14/16 strict / 15/16 binary`，`traps=4/4`，`errata_gate=true`）**：
+  - 在 [`hermitcrab_rs/src/school_grade6/misconception.rs`](../hermitcrab_rs/src/school_grade6/misconception.rs) 落地三项纯算法改进：整词物理实体优先统计（+ 1+1 复合词重组，消除 `'火'/'日'` 被 `火车/日子` 稀释的问题）、2-槽 `S+V` 半块与误标 `"n"` 动结式恢复（使 `淋湿` 从 `support=0` 跃升至 `support=12, 水湿:+0.82`）、以及必要主轴提纯（`烤干: 冷热:+0.47` 单轴化、`融化: 光源:+0.48 + 冷热:+0.24` 双驱保留）；
+  - **四年级历史错题只读自省（`ELEMENTARY_PHYSICS` 0 比特改动）**：误隔离彻底归零，精准从 18 条历史记录中仅隔离 **`4/18`** 条：
+    1. **`「阳光/吹干/露珠」`** → `缺少施力轻重势`（`actor_phi=[0,0,+0.89,0]`）；
+    2. **`「热风/晒干/露珠」`** → `缺少光源势`（`actor_phi=[0,0,0,+0.72]`）；
+    3. **`「阳光/烤干/衣服」`** → `缺少冷热势`（`actor_phi=[0,0,+0.89,0]`）；
+    4. **`「小猫/抓住/老鼠」`** → `无有效物理主动源`（非物理生物动作）；
+  - 全部真物理常识（`火焰/融化/冰块`、`火焰/融化/积雪`、`火焰/烤干/湿布`、`太阳/晒干/衣服`、`太阳/融化/积雪`、`热风/吹干/露珠`、`太阳/照亮/大地`、`大风/吹落/树叶`）**100% 放行**，且 `灯光/烤干/布鞋`、`火炉/吹散/衣服`、`水滴/烘干/书页`、`玻璃/凝结/月光`、`琼玛/菲索拉/格涅鲁` **100% 拦截**。
+- **`C23` 潜台词双轨升级（`16/20 → 18/20 (90.0%)`，`mode_detect=9/10`，达标 `≥ 17/20`）**：
+  - 在 [`hermitcrab_rs/src/school_grade6/subtext.rs`](../hermitcrab_rs/src/school_grade6/subtext.rs) 收紧只读器官 1 `memory_affect_fallback` 共识门禁（`score >= 1.80` 且 `>= 2` 房同号一致），并在 `SubtextEncoder` 仅在零 bigram 命中时启用全纯度（`>= 3` 原型 100% 同号）单字情绪词素回退以支持汉语离合词（`叹了口气/红着眼圈/皱着眉`），同步扩充独立 `SUBTEXT_EVENTS` 通用情绪动作（0 考题重叠）；`#5 韩雪` 修复，总分提升至 **`18/20`**。
+- **规格第五节全部 7 条 Release 验收命令逐条实测（全部退出 `0`）**：
+  1. `cargo build --release --manifest-path hermitcrab_rs/Cargo.toml`：退出 `0`（`1m 41s`）；
+  2. `cargo test --release --manifest-path hermitcrab_rs/Cargo.toml`：**`96/96` 全部通过（`0.59s`）**（含新增 4 项 `G6-02` 单测 + 扩展后的反泄漏单测）；
+  3. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade4`：退出 `0`（`0.65s`，冻结漂移 `0.0000000000`）；
+  4. `./hermitcrab_rs/target/release/hermitcrab_rs test-domain-mining`：退出 `0`（冻结漂移 `0.0000000000`）；
+  5. `./hermitcrab_rs/target/release/hermitcrab_rs test-self-review`：退出 `0`（`8.196s`，`C14b=16/20` 0 误判、`C16=18/18`、`C14=14/24`、`Stress +1/+2` 0 写入 0 翻转，冻结漂移 `0.0000000000`）；
+  6. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade5`：退出 `0`（`3.302s`，`[Grade 5] course targets met; inherited recall non-regression=true; frozen bit audit passed`，冻结漂移 `0.0000000000`）；
+  7. `./hermitcrab_rs/target/release/hermitcrab_rs test-grade6`（含 `--curriculum-only`）：退出 `0`（`6.6s`），正式触发小学毕业总门禁：
+     - **`[Grade 6] course targets met; elementary school graduated; inherited G1-5 non-regression=true; frozen bit audit passed in 6.6s (C20=12/12, C21=14/16 [bin=15/16, traps=4/4], C22a=16/16, C22b=16/16, C23=18/20, C24=20/20)`**；
+     - 1–5 年级全部 `27,185` 间旧房（总房数 `36,140`）、11 层 / 16 胞 / 7 `SO(3)` / 23 物理房、五年级冻结器官及 `C24` 第一阶原子层最大位漂移严格 **`0.0000000000`**。
+- **100% 如实记录的剩余局限**：
+  1. `C21` 剩余 2 题失手（`#4 手电筒/照亮/走廊` 与 `#14 走廊/照亮/手电筒`）：`手电筒` 在当前 36,140 间课本与 30,000 条百科只读流中较少直接与静态发光谓词紧邻共现（多出现于 `"拆开手电筒观察电路"` 或 `"手电筒、物体和光屏"` 实验器材清单），严格遵守不硬编码实体表原则而诚实归零；
+  2. `C23` 剩余 1 篇 2 问失手（`#2 周岚`）：语境尾句 `"随后立刻开始绘制分工表"` 仍因冻结器官 3 中某高频词的微弱负极性（`c=[-0.34, +0.06, -0.17]`）被判为 `Contrast`（`score=-0.135/+0.038`），后续初中阶段可引入句法动作-情感角色解耦加以根治；
+  3. `C24` 中 `#17`（`"画册淋湿了吗？"`）虽准确输出 `YesNo(false)` 且隔离了警告状态，但因 `jieba-rs` 对 `"画册淋湿"` 的切分边界导致理由文本走了 `"现实状态表无「画册淋湿」发生记录"` 分支而非显式引用 `"画筒"` 安全落点，后续可进一步细化问句事件切分以丰富解释信息量。
+

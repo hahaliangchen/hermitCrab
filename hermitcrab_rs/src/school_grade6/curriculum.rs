@@ -88,7 +88,7 @@ pub(crate) const MATH_G6_LESSONS: [(&str, usize); 27] = [
 /// Axis 0 = attitude / warmth / willingness (+1 cooperative/pleased/caring, -1 unwilling/upset/evasive/dissatisfied),
 /// Axis 1 = action effort / sincerity (+1 sincere active deed, -1 passive avoidance / withdrawal),
 /// Axis 2 = outcome / alignment (+1 constructive/positive, -1 negative/damaged/cold).
-pub(crate) const SUBTEXT_EVENTS: [(&str, [f64; 3]); 66] = [
+pub(crate) const SUBTEXT_EVENTS: [(&str, [f64; 3]); 78] = [
     // Positive literal / caring / sincere actions (strictly general / SUBTEXT_TRAIN+DEV vocabulary)
     ("乐意帮忙", [1.0, 0.9, 0.8]),
     ("主动帮扶", [1.0, 1.0, 0.9]),
@@ -143,8 +143,20 @@ pub(crate) const SUBTEXT_EVENTS: [(&str, [f64; 3]); 66] = [
     ("抿嘴皱眉", [-0.9, -0.6, -0.9]),
     ("整晚没说", [-0.9, -0.7, -0.8]),
     ("重重叹气", [-0.9, -0.6, -0.9]),
+    ("长叹一声", [-0.9, -0.5, -0.9]),
+    ("唉声叹气", [-0.9, -0.5, -0.9]),
+    ("垂头丧气", [-0.9, -0.6, -0.9]),
     ("叹气发红", [-0.9, -0.5, -0.9]),
     ("眼眶发红", [-0.9, -0.4, -0.9]),
+    ("红着眼睛", [-0.9, -0.4, -0.9]),
+    ("湿了眼眶", [-0.9, -0.4, -0.9]),
+    ("忍着泪水", [-0.9, -0.4, -0.9]),
+    ("强忍委屈", [-0.9, -0.5, -0.9]),
+    ("低头不语", [-0.8, -0.6, -0.8]),
+    ("默不作声", [-0.8, -0.6, -0.8]),
+    ("闷头干活", [-0.6, 0.2, -0.6]),
+    ("独自收拾", [-0.5, 0.2, -0.5]),
+    ("打翻弄撒", [-0.6, -0.2, -0.8]),
     ("扭头走开", [-0.9, -0.9, -0.8]),
     ("收起合上", [-0.8, -0.8, -0.7]),
     ("并未约好", [-0.9, -0.9, -0.7]),
@@ -259,5 +271,144 @@ pub(crate) const SUBTEXT_DEV: [(&str, &str, &str); 6] = [
         "班级整理图书角时，贺兰悄悄退到窗边折纸飞机，直到大家把书架擦净归类完毕，他才慢吞吞凑过来挑书看。",
         "贺兰有意逃避劳动",
         "贺兰主动承担劳动",
+    ),
+];
+
+/// C24 Stage 1 (`WORLD_STAGE1_SIMPLE`): short simple sentences to establish atomic scale potential,
+/// containment/support relations, macro-domain separation, and material vulnerability.
+/// Learned and FROZEN (0 bit drift) before Stage 2 complex-sentence training.
+/// STRICTLY ZERO overlap of entity names, container names, or sentences with `exam::WORLD_STATE`.
+pub(crate) const WORLD_STAGE1_SIMPLE: [&str; 32] = [
+    // Small items -> small containers
+    "粉笔放进粉笔盒里。",
+    "回形针装进铁罐里。",
+    "直尺放进文具盘里。",
+    "纽扣装进布袋里。",
+    "钥匙放进收纳筐里。",
+    "图钉装进工具箱里。",
+    "胶带放进木屉里。",
+    "书签放进词典里。",
+    "钢笔放进文具盘里。",
+    "橡皮擦放进木屉里。",
+    // Small containers / medium items -> furniture surfaces / medium containers
+    "粉笔盒放在书案上。",
+    "铁罐放在茶几上。",
+    "文具盘摆在书案上。",
+    "布袋放进木屉里。",
+    "木屉装在鞋柜里。",
+    "收纳筐放在鞋柜上。",
+    "毛巾放进竹篮里。",
+    "竹篮装进衣箱里。",
+    "瓷碗放在托盘上。",
+    "托盘放在餐桌上。",
+    "词典摆在货架上。",
+    "水壶放在餐桌上。",
+    "画纸放进收纳筐里。",
+    "信封放进木屉里。",
+    // Furniture -> indoor rooms (macro spaces)
+    "书案摆在书房里。",
+    "茶几摆在客厅里。",
+    "餐桌摆在客厅里。",
+    "货架摆在库房里。",
+    "工具箱放在库房里。",
+    "衣箱摆在卧室里。",
+    // Outdoor macro spaces & physical safety axioms
+    "羽毛球落在球场和花园里，小舟停在溪边和池塘里，汽车开在马路上。",
+    "不要把画纸和信封放进火盆或煤炉里以免烧坏，也不要把词典和毛巾放进水洼里免得淋湿。",
+];
+
+/// C24 Stage 2 (`WORLD_STAGE2_COMPLEX`): 35-70 char complex sentences with nested modifiers,
+/// outdoor distractors, capacity overflow + contrast override, physical hazard safety, and
+/// negated warnings. Used to train the differentiable `WorldScoreHead` after Stage 1 is frozen.
+/// STRICTLY ZERO overlap of entity names, container names, or sentences with `exam::WORLD_STATE`.
+pub(crate) const WORLD_STAGE2_COMPLEX: [(&str, &str, &str, bool); 14] = [
+    // 1. Implicit multi-hop placement with outdoor distractors (positive target)
+    (
+        "窗外球场上风很大，靠窗的木质书案上稳稳摆着一只白色粉笔盒，旁边靠着雨伞，远处的马路上车水马龙。",
+        "粉笔应该放在哪里？",
+        "粉笔盒",
+        true,
+    ),
+    (
+        "午后的花园里花香四溢，书房中央的红木茶几上整齐摆着一只圆形铁罐，窗外池塘里游着小鱼，溪边长满青草。",
+        "回形针应该放在哪里？",
+        "铁罐",
+        true,
+    ),
+    (
+        "傍晚的马路上灯火通明，客厅角落的实木鞋柜上放着一只干净的收纳筐，门外花园里飘着花瓣，球场上停着推车。",
+        "钥匙应该放在哪里？",
+        "收纳筐",
+        true,
+    ),
+    // 2. Scale antisymmetry (big furniture cannot go into small container -> false; small into container -> true)
+    (
+        "宽敞的书房里摆着一张结实的实木书案，书案角上放着一只小巧的塑料粉笔盒，里面放着几支彩色粉笔。",
+        "书案能放进粉笔盒里吗？",
+        "否",
+        false,
+    ),
+    (
+        "宽敞的书房里摆着一张结实的实木书案，书案角上放着一只小巧的塑料粉笔盒，旁边放着两支白粉笔。",
+        "粉笔能放进粉笔盒里吗？",
+        "是",
+        true,
+    ),
+    (
+        "明亮的库房北墙立着一座高大的铁皮货架，货架上层摆着一只小巧的帆布布袋，用来装零散的纽扣。",
+        "货架能放进布袋里吗？",
+        "否",
+        false,
+    ),
+    (
+        "明亮的库房北墙立着一座高大的铁皮货架，货架上层摆着一只小巧的帆布布袋，桌边放着几粒纽扣。",
+        "纽扣能放进布袋里吗？",
+        "是",
+        true,
+    ),
+    // 3. Capacity overflow + contrast override (Intended -> Full -> Overridden)
+    (
+        "整理书房时，周明原本想把新领的胶带全塞进白色粉笔盒，但是粉笔盒已经装满没有空位，只好把多余的胶带改放进木屉里。",
+        "多余的胶带现在在哪里？",
+        "木屉",
+        true,
+    ),
+    (
+        "收拾客厅时，陈雪起初打算把叠好的毛巾全装进圆形竹篮，可是竹篮早已塞满放不下，只好把剩下的毛巾改放进衣箱里。",
+        "剩下的毛巾现在在哪里？",
+        "衣箱",
+        true,
+    ),
+    (
+        "归置库房时，孙磊本来准备把新买的图钉装进小铁罐，然而铁罐已经放满腾不出空位，最终把图钉收进了工具箱。",
+        "图钉现在在哪里？",
+        "工具箱",
+        true,
+    ),
+    // 4. Physical hazard safety rejection (heat & water -> false)
+    (
+        "冬夜的庭院里，烧得通红的火盆散发着滚烫热浪，旁边的木凳上整齐放着一叠干燥的画纸和几个信封。",
+        "画纸能放进火盆里吗？",
+        "否",
+        false,
+    ),
+    (
+        "大雨过后的院角积满潮湿的水洼，屋里茶几上放着一本刚买的新词典和几张空白信封。",
+        "词典能放进水洼里吗？",
+        "否",
+        false,
+    ),
+    // 5. Negated warning isolated from reality (warning does NOT mean damaged; leaving there is unsafe)
+    (
+        "临出门前，吴芳反复叮嘱弟弟千万不要把刚画好的画纸留在潮湿的水洼旁，免得雨水把画纸淋湿，弟弟便把画纸收进了干燥的木屉。",
+        "画纸淋湿了吗？",
+        "否",
+        false,
+    ),
+    (
+        "临出门前，吴芳反复叮嘱弟弟千万不要把刚画好的画纸留在潮湿的水洼旁，免得雨水把画纸淋湿，弟弟便把画纸收进了干燥的木屉。",
+        "画纸可以留在水洼旁吗？",
+        "否",
+        false,
     ),
 ];

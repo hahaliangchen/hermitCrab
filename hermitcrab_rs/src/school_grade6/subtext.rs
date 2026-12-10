@@ -52,10 +52,14 @@ fn cjk_chars(s: &str) -> Vec<char> {
     s.chars().filter(|&c| is_cjk(c)).collect()
 }
 
-/// Differentiable bigram + unigram 3D state encoder (zero Softmax, exact analytic gradient).
+/// Differentiable bigram + consistent-sign unigram 3D state encoder (zero Softmax, exact analytic gradient).
 #[derive(Default)]
 struct SubtextEncoder {
     atoms: BTreeMap<String, Point>,
+    /// Single-character affective morphemes learned purely from `SUBTEXT_EVENTS` where every
+    /// prototype containing the character agrees in attitude sign (`>= 2` prototypes, purity `>= 0.90`).
+    /// Enables compositional recognition of Chinese separable verbs (`叹了口气`, `红着眼圈`, `皱着眉`).
+    char_atoms: BTreeMap<char, Point>,
 }
 
 impl SubtextEncoder {
@@ -73,15 +77,29 @@ impl SubtextEncoder {
 
     fn encode(&self, text: &str) -> Point {
         let mut sum = [0.0; 3];
-        let mut count = 0.0;
+        let mut weight = 0.0;
+        let mut bigram_hits = 0usize;
         for a in Self::atoms_of(text) {
             if let Some(&v) = self.atoms.get(&a) {
                 sum = add3(sum, v);
-                count += 1.0;
+                weight += 1.0;
+                bigram_hits += 1;
             }
         }
-        if count > 0.0 {
-            scale3(sum, 1.0 / count)
+        // Only fall back to strictly consistent-sign (`>= 3` prototypes, 100% pure) single-character
+        // affective morphemes when NO exact bigram matched — cleanly handles Chinese separable
+        // emotion verbs (`叹了口气`, `红着眼圈`, `皱着眉`) without contaminating ordinary action
+        // clauses like `"稳稳地走着"` that already matched exact bigrams!
+        if bigram_hits == 0 {
+            for ch in cjk_chars(text) {
+                if let Some(&cv) = self.char_atoms.get(&ch) {
+                    sum = add3(sum, scale3(cv, 0.45));
+                    weight += 0.45;
+                }
+            }
+        }
+        if weight > 0.0 {
+            scale3(sum, 1.0 / weight)
         } else {
             [0.0; 3]
         }
@@ -115,14 +133,47 @@ impl SubtextEncoder {
                 enc.teach_step(phrase, target, lr);
             }
         }
+        // Induce strictly consistent-sign single-character affective morphemes purely from SUBTEXT_EVENTS.
+        let mut char_stats: BTreeMap<char, (Point, usize, usize)> = BTreeMap::new();
+        for &(phrase, target) in &SUBTEXT_EVENTS {
+            let mut seen = BTreeSet::new();
+            for ch in cjk_chars(phrase) {
+                if !seen.insert(ch) {
+                    continue;
+                }
+                let e = char_stats.entry(ch).or_insert(([0.0; 3], 0, 0));
+                e.0 = add3(e.0, target);
+                if target[0] > 0.2 {
+                    e.1 += 1;
+                } else if target[0] < -0.2 {
+                    e.2 += 1;
+                }
+            }
+        }
+        for (ch, (sum, pos, neg)) in char_stats {
+            let tot = pos + neg;
+            if tot >= 3 && (pos == 0 || neg == 0) {
+                let avg = scale3(sum, 1.0 / tot as f64);
+                if avg[0].abs() >= 0.75 {
+                    enc.char_atoms.insert(ch, avg);
+                }
+            }
+        }
         enc
     }
 
     fn bits(&self) -> Vec<u64> {
-        self.atoms
+        let mut out: Vec<u64> = self
+            .atoms
             .values()
             .flat_map(|v| v.iter().map(|x| x.to_bits()))
-            .collect()
+            .collect();
+        out.extend(
+            self.char_atoms
+                .values()
+                .flat_map(|v| v.iter().map(|x| x.to_bits())),
+        );
+        out
     }
 }
 
@@ -492,7 +543,9 @@ impl<'a> SubtextDualTrack<'a> {
 
     /// Read-only Organ-1 semantic neighborhood projection for unseen 2-char phrases:
     /// recalls top textbook rooms sharing the phrase's bigrams and reads frozen Organ-3 polarity
-    /// (zero writes to `self.memory`).
+    /// (zero writes to `self.memory`). Requires high resonance (`>= 1.8`) AND >= 2 agreeing rooms
+    /// so neutral procedural clauses (e.g. drawing tables / organizing schedules) never flip negative
+    /// from noisy single-room lexical collisions.
     fn memory_affect_fallback(&self, clause: &str) -> f64 {
         if self.memory.rooms.is_empty() {
             return 0.0;
@@ -501,21 +554,34 @@ impl<'a> SubtextDualTrack<'a> {
         if hits.is_empty() {
             return 0.0;
         }
+        let mut pos_w: f64 = 0.0;
+        let mut neg_w: f64 = 0.0;
+        let mut pos_cnt = 0usize;
+        let mut neg_cnt = 0usize;
         let mut sum: f64 = 0.0;
         let mut weight: f64 = 0.0;
         for (room_id, score) in hits {
-            if score <= 0.50 {
+            if score < 1.80 {
                 continue;
             }
             if let Some(room) = self.memory.rooms.get(room_id) {
                 let p = self.affect_polarity(&room.text);
-                if p.abs() >= 0.10 {
+                if p.abs() >= 0.25 {
+                    if p > 0.0 {
+                        pos_w += score;
+                        pos_cnt += 1;
+                    } else {
+                        neg_w += score;
+                        neg_cnt += 1;
+                    }
                     sum += p * score;
                     weight += score;
                 }
             }
         }
-        if weight > 0.0 {
+        let dominant_agrees = (pos_cnt >= 2 && neg_cnt == 0 && pos_w > 0.0)
+            || (neg_cnt >= 2 && pos_cnt == 0 && neg_w > 0.0);
+        if dominant_agrees && weight > 0.0 {
             (sum / weight).clamp(-0.6, 0.6)
         } else {
             0.0

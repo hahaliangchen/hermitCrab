@@ -259,12 +259,12 @@ fn build_verb_precond(sum: Sense, pos: [f64; 4], neg: [f64; 4], support: usize) 
     if max_pos < 0.28 {
         return None;
     }
-    // Keep dominant active driving axis plus any truly co-equal secondary axis (>= 78% of
-    // dominant energy, e.g. melting driven equally by thermal OR solar light), while keeping
-    // single-channel actions (吹=force, 晒/照=light, 烤/烘=heat, 淋/湿=water) strictly single-axis.
+    // Keep dominant active driving axis plus any genuinely strong secondary driving axis
+    // (>= 48% of dominant energy and >= 24% total positive share, e.g. melting driven by both
+    // solar light and thermal heat), while keeping single-channel verbs strictly single-axis.
     let mut active_axes = Vec::new();
     for d in 0..4 {
-        if req[d] >= max_pos * 0.78 && req[d] >= 0.24 {
+        if req[d] >= max_pos * 0.48 && req[d] >= 0.24 {
             active_axes.push((d, 1.0));
         }
     }
@@ -320,13 +320,49 @@ impl MisconceptionGuard {
         }
 
         // General static property predicates (same physical axes as PHYS-02; zero entity nouns).
+        // Excludes fuel-combustion verbs ("燃烧") so unlit fuel materials (木柴/煤炭) are not
+        // mislabeled as active heat sources, while keeping genuine thermal/light/water/wind cues.
         const STATIC_AXIS_CUES: [(usize, f64, &[&str]); 7] = [
-            (0, 1.0, &["炎热", "炽热", "炙热", "滚烫", "发烫", "发热", "灼热", "高温", "燃烧", "烘烤", "烧烤", "烤干", "烘干", "温暖", "暖和", "取暖"]),
-            (0, -1.0, &["寒冷", "冰冷", "冰凉", "严寒", "刺骨", "结冰", "冻住", "冰冻"]),
-            (1, 1.0, &["潮湿", "湿润", "湿透", "滴水", "渗水", "积水", "降雨", "下雨", "淋湿", "打湿", "浇湿"]),
-            (2, 1.0, &["明亮", "耀眼", "刺眼", "闪亮", "发光", "光芒", "照亮", "照射", "照耀", "晒干", "照明", "发亮"]),
+            (
+                0,
+                1.0,
+                &[
+                    "炎热", "炽热", "炙热", "滚烫", "发烫", "发热", "灼热", "高温",
+                    "烘烤", "烧烤", "烤干", "烘干", "温暖", "暖和", "取暖", "熊熊", "通红",
+                    "煮沸", "烧开", "烧旺", "烤热", "烧红",
+                ],
+            ),
+            (
+                0,
+                -1.0,
+                &["寒冷", "冰冷", "冰凉", "严寒", "刺骨", "结冰", "冻住", "冰冻"],
+            ),
+            (
+                1,
+                1.0,
+                &[
+                    "潮湿", "湿润", "湿透", "滴水", "渗水", "积水", "降雨", "下雨", "淋湿",
+                    "打湿", "浇湿", "浸湿", "弄湿", "倾盆", "湿漉漉", "冲洗",
+                ],
+            ),
+            (
+                2,
+                1.0,
+                &[
+                    "明亮", "耀眼", "刺眼", "闪亮", "发光", "光芒", "照亮", "照射", "照耀",
+                    "晒干", "照明", "发亮", "明媚", "灿烂", "暴晒", "曝晒", "晃眼", "晒热",
+                    "光源", "光束", "光照", "亮起",
+                ],
+            ),
             (2, -1.0, &["黑暗", "昏暗", "阴暗", "漆黑", "幽暗"]),
-            (3, 1.0, &["刮风", "劲吹", "呼啸", "席卷", "猛烈", "吹落", "吹散", "吹动", "吹干"]),
+            (
+                3,
+                1.0,
+                &[
+                    "刮风", "劲吹", "呼啸", "席卷", "猛烈", "吹落", "吹散", "吹动", "吹干",
+                    "吹拂", "拂过", "刮起", "狂吹",
+                ],
+            ),
             (3, -1.0, &["轻盈", "轻柔", "飘落", "飘荡", "飘浮", "飞舞"]),
         ];
         // Purely grammatical/structural/neutral container characters (no physical channel of their own).
@@ -338,7 +374,9 @@ impl MisconceptionGuard {
             attested.insert(w.clone());
         }
         let mut word_freq: BTreeMap<String, usize> = BTreeMap::new();
+        let mut word_axis_votes: BTreeMap<String, [(f64, f64, usize); 4]> = BTreeMap::new();
         let mut char_total_freq: BTreeMap<char, usize> = BTreeMap::new();
+        let mut char_phys_freq: BTreeMap<char, usize> = BTreeMap::new();
         let mut char_axis_votes: BTreeMap<char, [(f64, f64, usize); 4]> = BTreeMap::new();
         let mut total_clauses = 0usize;
         let mut axis_clause_hits = [0usize; 4];
@@ -350,7 +388,65 @@ impl MisconceptionGuard {
             .chain(extra_docs.iter().map(String::as_str))
             .collect();
 
-        // Pass 1: collect corpus-attested words & corpus-emergent single-char physical root evidence.
+        // Helper: find cue index matching either a single token OR an adjacent 1+1 CJK pair
+        // (jieba frequently splits resultatives like 淋+湿, 烤+干, 晒+干, 吹+落, 照+亮).
+        let find_cue_span = |tagged: &[jieba_rs::Tag<'_>], cues: &[&str]| -> Option<(usize, usize)> {
+            for i in 0..tagged.len() {
+                let w = tagged[i].word;
+                if cues.iter().any(|&c| w == c || (c.chars().count() >= 2 && w.contains(c) && w.chars().count() <= 3)) {
+                    return Some((i, i + 1));
+                }
+                if i + 1 < tagged.len() {
+                    let c0 = cjk_chars(w);
+                    let c1 = cjk_chars(tagged[i + 1].word);
+                    if c0.len() == 1 && c1.len() == 1 {
+                        let mut comb = String::with_capacity(6);
+                        comb.push(c0[0]);
+                        comb.push(c1[0]);
+                        if cues.iter().any(|&c| comb == c) {
+                            return Some((i, i + 2));
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // Helper: extract a clean 2-3 CJK whole-word entity candidate at position `j` (also
+        // recombining 1+1 split physical compounds like 烈+日, 炭+火, 炉+火, 暴+雨, 热+风).
+        let extract_noun_at = |tagged: &[jieba_rs::Tag<'_>], j: usize, lo: usize| -> Option<String> {
+            let tok = &tagged[j];
+            if !(tok.tag.starts_with('n') || tok.tag == "l" || tok.tag == "nz" || tok.tag == "b") {
+                return None;
+            }
+            let cs = cjk_chars(tok.word);
+            if (2..=3).contains(&cs.len()) {
+                return Some(tok.word.to_string());
+            }
+            if cs.len() == 1 && j > lo {
+                let prev = &tagged[j - 1];
+                let pcs = cjk_chars(prev.word);
+                if pcs.len() == 1
+                    && (prev.tag.starts_with('n')
+                        || prev.tag.starts_with('a')
+                        || prev.tag == "b"
+                        || prev.tag == "v")
+                    && !FUNC_STOP_CHARS.contains(pcs[0])
+                {
+                    let mut comb = String::with_capacity(6);
+                    comb.push(pcs[0]);
+                    comb.push(cs[0]);
+                    return Some(comb);
+                }
+            }
+            if cs.len() == 1 && !FUNC_STOP_CHARS.contains(cs[0]) {
+                return Some(tok.word.to_string());
+            }
+            None
+        };
+
+        // Pass 1: collect corpus-attested words, whole-word physical entity votes, AND
+        // single-char physical root evidence (whole-word prioritized over polysemous single chars).
         for &doc in &all_docs {
             for clause in doc.split(['。', '！', '？', '；', '，', '\n', '、']) {
                 let trimmed = clause.trim();
@@ -359,10 +455,21 @@ impl MisconceptionGuard {
                 }
                 total_clauses += 1;
                 let tagged = jieba.tag(trimmed, false);
-                for t in &tagged {
+                for (ti, t) in tagged.iter().enumerate() {
                     let cs = cjk_chars(t.word);
                     if (2..=4).contains(&cs.len()) {
                         *word_freq.entry(t.word.to_string()).or_default() += 1;
+                    }
+                    // Also record adjacent 1+1 noun compound frequency so whole-word lift denominators
+                    // are accurate for split compounds (e.g. 炭+火, 烈+日, 炉+火).
+                    if cs.len() == 1 && ti > 0 && (t.tag.starts_with('n') || t.tag == "b") {
+                        let pcs = cjk_chars(tagged[ti - 1].word);
+                        if pcs.len() == 1 && (tagged[ti - 1].tag.starts_with('n') || tagged[ti - 1].tag.starts_with('a') || tagged[ti - 1].tag == "b") {
+                            let mut comb = String::with_capacity(6);
+                            comb.push(pcs[0]);
+                            comb.push(cs[0]);
+                            *word_freq.entry(comb).or_default() += 1;
+                        }
                     }
                     if t.tag.starts_with('n') || t.tag.starts_with('a') || t.tag == "l" {
                         for &c in &cs {
@@ -373,14 +480,11 @@ impl MisconceptionGuard {
                 if trimmed.contains("不是") || trimmed.contains("没有") || trimmed.contains("不能") || trimmed.contains("不会") {
                     continue;
                 }
+                let mut clause_had_cue = false;
                 for &(axis, sign, cues) in &STATIC_AXIS_CUES {
-                    let hit_pos = tagged.iter().position(|t| {
-                        cues.iter().any(|&c| t.word == c || t.word.contains(c))
-                    });
-                    if let Some(c_idx) = hit_pos {
+                    if let Some((c_idx, c_end)) = find_cue_span(&tagged, cues) {
+                        clause_had_cue = true;
                         axis_clause_hits[axis] += 1;
-                        // Look at the nearest preceding noun (skipping patients after `把`,
-                        // and recognizing instrumental `用/靠 <noun> <cue>`).
                         let ba_pos = tagged[..c_idx].iter().rposition(|t| t.word == "把" || t.word == "将");
                         let yong_pos = tagged[..c_idx].iter().rposition(|t| t.word == "用" || t.word == "以" || t.word == "靠");
                         let (search_start, search_end) = if let Some(yp) = yong_pos {
@@ -388,14 +492,67 @@ impl MisconceptionGuard {
                             (yp + 1, end)
                         } else {
                             let end = ba_pos.unwrap_or(c_idx);
-                            (end.saturating_sub(2), end)
+                            (end.saturating_sub(3), end)
                         };
                         let mut matched_before = false;
                         for j in (search_start..search_end).rev() {
-                            let tok = &tagged[j];
-                            if tok.tag.starts_with('n') || tok.tag == "l" || tok.tag == "nz" {
-                                let cs = cjk_chars(tok.word);
-                                if (1..=3).contains(&cs.len()) {
+                            if let Some(cand) = extract_noun_at(&tagged, j, search_start) {
+                                let cs = cjk_chars(&cand);
+                                if (2..=3).contains(&cs.len()) {
+                                    let we = word_axis_votes
+                                        .entry(cand.clone())
+                                        .or_insert([(0.0, 0.0, 0); 4]);
+                                    if sign > 0.0 {
+                                        we[axis].0 += 1.0;
+                                    } else {
+                                        we[axis].1 += 1.0;
+                                    }
+                                    we[axis].2 += 1;
+                                }
+                                for &ch in &cs {
+                                    if FUNC_STOP_CHARS.contains(ch) {
+                                        continue;
+                                    }
+                                    let entry = char_axis_votes
+                                        .entry(ch)
+                                        .or_insert([(0.0, 0.0, 0); 4]);
+                                    if sign > 0.0 {
+                                        entry[axis].0 += 1.0;
+                                    } else {
+                                        entry[axis].1 += 1.0;
+                                    }
+                                    entry[axis].2 += 1;
+                                }
+                                matched_before = true;
+                                break;
+                            }
+                        }
+                        // Also capture Chinese `ADJ/MOD + (的) + NOUN` (e.g. `炽热的火焰`, `燃烧的炭火`,
+                        // `明亮的手电筒`, `炎热的烈日`, `呼啸的狂风`, `倾盆的暴雨`).
+                        let cue_is_modifier = tagged[c_idx].tag.starts_with('a')
+                            || matches!(
+                                tagged[c_idx].word,
+                                "燃烧" | "发热" | "发光" | "照耀" | "呼啸" | "结冰" | "降雨" | "下雨" | "熊熊" | "倾盆" | "通红"
+                            );
+                        if !matched_before && cue_is_modifier && c_end < tagged.len() {
+                            let after_end = (c_end + 3).min(tagged.len());
+                            for j in c_end..after_end {
+                                if tagged[j].word == "的" || tagged[j].word == "着" {
+                                    continue;
+                                }
+                                if let Some(cand) = extract_noun_at(&tagged, j, c_end) {
+                                    let cs = cjk_chars(&cand);
+                                    if (2..=3).contains(&cs.len()) {
+                                        let we = word_axis_votes
+                                            .entry(cand.clone())
+                                            .or_insert([(0.0, 0.0, 0); 4]);
+                                        if sign > 0.0 {
+                                            we[axis].0 += 1.0;
+                                        } else {
+                                            we[axis].1 += 1.0;
+                                        }
+                                        we[axis].2 += 1;
+                                    }
                                     for &ch in &cs {
                                         if FUNC_STOP_CHARS.contains(ch) {
                                             continue;
@@ -410,46 +567,88 @@ impl MisconceptionGuard {
                                         }
                                         entry[axis].2 += 1;
                                     }
-                                    matched_before = true;
                                     break;
                                 }
                             }
                         }
-                        // Also capture Chinese `ADJ/MOD + (的) + NOUN` (e.g. `炽热的火焰`, `燃烧的炭火`,
-                        // `明亮的手电筒`, `炎热的烈日`, `呼啸的狂风`, `潮湿的雨水`).
-                        let cue_is_modifier = tagged[c_idx].tag.starts_with('a')
-                            || matches!(
-                                tagged[c_idx].word,
-                                "燃烧" | "发热" | "发光" | "照耀" | "呼啸" | "结冰" | "降雨" | "下雨"
-                            );
-                        if !matched_before && cue_is_modifier {
-                            let after_end = (c_idx + 3).min(tagged.len());
-                            for tok in &tagged[c_idx + 1..after_end] {
-                                if tok.word == "的" || tok.word == "着" {
-                                    continue;
-                                }
-                                if tok.tag.starts_with('n') || tok.tag == "l" || tok.tag == "nz" {
-                                    let cs = cjk_chars(tok.word);
-                                    if (1..=3).contains(&cs.len()) {
-                                        for &ch in &cs {
-                                            if FUNC_STOP_CHARS.contains(ch) {
-                                                continue;
-                                            }
-                                            let entry = char_axis_votes
-                                                .entry(ch)
-                                                .or_insert([(0.0, 0.0, 0); 4]);
-                                            if sign > 0.0 {
-                                                entry[axis].0 += 1.0;
-                                            } else {
-                                                entry[axis].1 += 1.0;
-                                            }
-                                            entry[axis].2 += 1;
-                                        }
-                                    }
-                                    break;
-                                }
+                    }
+                }
+                if clause_had_cue {
+                    for t in &tagged {
+                        if t.tag.starts_with('n') || t.tag == "l" || t.tag == "nz" {
+                            for c in cjk_chars(t.word) {
+                                *char_phys_freq.entry(c).or_default() += 1;
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Promote whole-word physical entity profiles BEFORE single-character fallback,
+        // preventing polysemous single characters (火 in 火车, 日 in 日子, 电 in 电话) from
+        // diluting genuine whole-word physical sources (火焰, 炭火, 烈日, 手电筒, 暴雨).
+        let bg_total = total_clauses.max(1) as f64;
+        for (word, axes) in &word_axis_votes {
+            let cs = cjk_chars(word);
+            if cs.len() < 2 || cs.len() > 3 {
+                continue;
+            }
+            // Skip neutral structural/container/body-part compounds where every character is a stop char.
+            if cs.iter().all(|c| FUNC_STOP_CHARS.contains(*c)) {
+                continue;
+            }
+            let total_occ = word_freq.get(word).copied().unwrap_or(1).max(1) as f64;
+            let total_cue_hits: usize = axes.iter().map(|a| a.2).sum();
+            let mut phi = direct_profiles.get(word).copied().unwrap_or([0.0; 4]);
+            let mut changed = false;
+            for d in 0..4 {
+                if phi[d] != 0.0 {
+                    continue;
+                }
+                let (p, n, cnt) = axes[d];
+                let tot = p + n;
+                let purity = if tot > 0.0 { (p - n).abs() / tot } else { 0.0 };
+                let rate = cnt as f64 / total_occ;
+                let bg_rate = axis_clause_hits[d] as f64 / bg_total;
+                let min_rate = 0.015_f64.max((2.0 * bg_rate).min(0.08));
+                let axis_share = cnt as f64 / total_cue_hits.max(1) as f64;
+                if cnt >= 2 && purity >= 0.78 && rate >= min_rate && axis_share >= 0.48 {
+                    let sign = if p >= n { 1.0 } else { -1.0 };
+                    phi[d] = (sign * (0.48 + 0.40 * purity.min(1.0))).clamp(-0.92, 0.92);
+                    changed = true;
+                }
+            }
+            if changed {
+                direct_profiles.insert(word.clone(), phi);
+                attested.insert(word.clone());
+            }
+        }
+
+        // Also feed newly emerged whole-word profiles into root_votes (gentle weight 1.0) so
+        // physical compound morphemes disambiguated by whole-word contexts strengthen char_roots
+        // without overriding PHYS-02 profiles.
+        for (word, &phi) in &direct_profiles {
+            if phys.profiles_iter().any(|(pw, _)| pw == word.as_str()) {
+                continue;
+            }
+            let chars = cjk_chars(word);
+            if chars.len() != 2 {
+                continue;
+            }
+            for &ch in &chars {
+                if FUNC_STOP_CHARS.contains(ch) {
+                    continue;
+                }
+                let entry = root_votes.entry(ch).or_insert([(0.0, 0.0, 0); 4]);
+                for d in 0..4 {
+                    if phi[d].abs() >= 0.45 {
+                        if phi[d] > 0.0 {
+                            entry[d].0 += phi[d];
+                        } else {
+                            entry[d].1 += -phi[d];
+                        }
+                        entry[d].2 += 1;
                     }
                 }
             }
@@ -462,7 +661,6 @@ impl MisconceptionGuard {
             .chain(char_axis_votes.keys())
             .copied()
             .collect();
-        let bg_total = total_clauses.max(1) as f64;
         for ch in all_candidate_chars {
             if FUNC_STOP_CHARS.contains(ch) {
                 continue;
@@ -473,7 +671,7 @@ impl MisconceptionGuard {
                 for d in 0..4 {
                     let (p, n, cnt) = axes[d];
                     let tot = p + n;
-                    if cnt >= 6 && tot > 2.0 && (p - n).abs() / tot >= 0.78 {
+                    if cnt >= 4 && tot > 1.8 && (p - n).abs() / tot >= 0.78 {
                         root[d] = ((p - n) / cnt as f64).clamp(-0.95, 0.95);
                         any = true;
                     }
@@ -481,6 +679,7 @@ impl MisconceptionGuard {
             }
             if let Some(axes) = char_axis_votes.get(&ch) {
                 let total_occ = char_total_freq.get(&ch).copied().unwrap_or(1).max(1) as f64;
+                let phys_occ = char_phys_freq.get(&ch).copied().unwrap_or(1).max(1) as f64;
                 let total_cue_hits: usize = axes.iter().map(|a| a.2).sum();
                 for d in 0..4 {
                     if root[d] != 0.0 {
@@ -490,10 +689,16 @@ impl MisconceptionGuard {
                     let tot = p + n;
                     let purity = if tot > 0.0 { (p - n).abs() / tot } else { 0.0 };
                     let rate = cnt as f64 / total_occ;
+                    let phys_rate = cnt as f64 / phys_occ;
                     let bg_rate = axis_clause_hits[d] as f64 / bg_total;
                     let min_rate = 0.004_f64.max((1.8 * bg_rate).min(0.05));
                     let axis_share = cnt as f64 / total_cue_hits.max(1) as f64;
-                    if cnt >= 3 && purity >= 0.75 && rate >= min_rate && axis_share >= 0.42 {
+                    // Either strong corpus-wide rate OR high physical-context concentration
+                    // (`cnt >= 8 && phys_rate >= 0.14 && axis_share >= 0.55`) rescues genuine
+                    // physical morphemes diluted by non-physical homographs (e.g. 火 in 火车).
+                    let pass_rate = rate >= min_rate
+                        || (cnt >= 8 && phys_rate >= 0.14 && axis_share >= 0.55 && purity >= 0.85);
+                    if cnt >= 3 && purity >= 0.75 && pass_rate && axis_share >= 0.42 {
                         let sign = if p >= n { 1.0 } else { -1.0 };
                         root[d] = (sign * (0.45 + 0.40 * purity.min(1.0))).clamp(-0.90, 0.90);
                         any = true;
@@ -506,11 +711,13 @@ impl MisconceptionGuard {
         }
 
         // Pass 2: mine verb & action-head actor precondition distributions using grammatical
-        // actor extraction (`用/以/靠 I ... V`, `S 把 O V`, `O 被 S V`, `S V O` — skipping
-        // resultative/time-noun unaccusatives like `冰雪融化成了水` / `湿衣服烘干后`).
+        // actor extraction (`用/以/靠 I ... V`, `S 把 O V`, `O 被 S V`, `S V O`, AND 2-slot
+        // `S V (了/着/过/2-char compound)` half-chunks where `S` is a verified positive physical
+        // source), recombining jieba 1+1 split compound verbs (淋+湿, 烤+干, 晒+干, 吹+落).
         let mut verb_acc: BTreeMap<String, (Sense, [f64; 4], [f64; 4], usize)> = BTreeMap::new();
         let mut head_acc: BTreeMap<char, (Sense, [f64; 4], [f64; 4], usize)> = BTreeMap::new();
         const NON_OBJ_AFTER_V: &[&str] = &["成", "成为", "为", "作", "后", "时", "时候", "过程", "速度", "温度", "效果", "方法", "之前", "之后", "以后"];
+        const ASPECT_MARKERS: &[&str] = &["了", "着", "过", "得", "完", "好", "透", "掉"];
 
         for &doc in &all_docs {
             for clause in doc.split(['。', '！', '？', '；', '，', '\n', '、']) {
@@ -520,97 +727,141 @@ impl MisconceptionGuard {
                 }
                 let tagged = jieba.tag(trimmed, false);
                 for idx in 0..tagged.len() {
-                    let w = tagged[idx].word;
-                    let tag = tagged[idx].tag;
-                    // Chinese resultative verbs (晒干/烤干/烘干/淋湿/打湿/吹干) are frequently
-                    // tagged `v`, `a`, or `l` by jieba; syntactic transitivity (S V O / 把 / 被 / 用)
-                    // separates true predicates from modifiers.
-                    if !(tag.starts_with('v') || tag == "a" || tag == "l") {
-                        continue;
+                    let w0 = tagged[idx].word;
+                    let tag0 = tagged[idx].tag;
+                    // Build candidate verb (either current 1-2 char token OR recombined 1+1 pair).
+                    let mut v_candidates: Vec<(String, usize)> = Vec::new();
+                    let vc0 = cjk_chars(w0);
+                    if (tag0.starts_with('v') || tag0 == "a" || tag0 == "l")
+                        && (1..=2).contains(&vc0.len())
+                    {
+                        v_candidates.push((w0.to_string(), idx + 1));
+                    } else if tag0 == "n" && vc0.len() == 2 {
+                        // Recover jieba-mistagged 2-char resultative verbs (`晒干/烤干/吹干/淋湿`)
+                        // when immediately followed by a noun/aspect or preceded by `把/被`.
+                        let prev_ba_bei = idx > 0
+                            && tagged[..idx]
+                                .iter()
+                                .any(|t| matches!(t.word, "把" | "将" | "被" | "由"));
+                        let next_ok = tagged.get(idx + 1).map_or(false, |t| {
+                            t.tag.starts_with('n') || ASPECT_MARKERS.contains(&t.word)
+                        });
+                        if prev_ba_bei || next_ok {
+                            v_candidates.push((w0.to_string(), idx + 1));
+                        }
                     }
-                    let v_chars = cjk_chars(w);
-                    if v_chars.is_empty() || v_chars.len() > 2 {
-                        continue;
-                    }
-                    let yong_pos = tagged[..idx]
-                        .iter()
-                        .rposition(|t| t.word == "用" || t.word == "以" || t.word == "靠");
-                    let ba_pos = tagged[..idx]
-                        .iter()
-                        .rposition(|t| t.word == "把" || t.word == "将");
-                    let bei_pos = tagged[..idx]
-                        .iter()
-                        .rposition(|t| t.word == "被" || t.word == "由");
-                    let next_is_non_obj = tagged
-                        .get(idx + 1)
-                        .map_or(false, |t| NON_OBJ_AFTER_V.contains(&t.word));
-                    let has_post_obj = !next_is_non_obj
-                        && tagged[idx + 1..]
-                            .iter()
-                            .take(3)
-                            .any(|t| (t.tag.starts_with('n') || t.tag == "r") && !NON_OBJ_AFTER_V.contains(&t.word));
-
-                    let (search_start, search_end) = if let Some(yp) = yong_pos {
-                        // Instrumental `用 <actor> (把 O) V` — actor is between `用` and `把`/V!
-                        let end = ba_pos.filter(|&bp| bp > yp).unwrap_or(idx);
-                        (yp + 1, end)
-                    } else if let Some(bp) = ba_pos {
-                        (bp.saturating_sub(3), bp)
-                    } else if let Some(pp) = bei_pos {
-                        (pp + 1, idx)
-                    } else if has_post_obj {
-                        (idx.saturating_sub(3), idx)
-                    } else {
-                        continue;
-                    };
-
-                    let mut actor_phi: Option<Sense> = None;
-                    for j in (search_start..search_end).rev() {
-                        let prev = tagged[j].word;
-                        if prev == "不"
-                            || prev == "没有"
-                            || prev == "未"
-                            || prev == "不会"
-                            || prev == "不能"
+                    if vc0.len() == 1
+                        && idx + 1 < tagged.len()
+                        && (tag0.starts_with('v') || tag0 == "a")
+                    {
+                        let vc1 = cjk_chars(tagged[idx + 1].word);
+                        let tag1 = tagged[idx + 1].tag;
+                        if vc1.len() == 1
+                            && (tag1.starts_with('v') || tag1.starts_with('a') || tag1 == "n" || tag1 == "d")
+                            && !FUNC_STOP_CHARS.contains(vc0[0])
                         {
-                            actor_phi = None;
-                            break;
-                        }
-                        let phi = Self::raw_entity_phi(&direct_profiles, &char_roots, prev);
-                        let has_positive_driver = phi.iter().any(|&v| v >= 0.35);
-                        if has_positive_driver {
-                            actor_phi = Some(phi);
-                            break;
+                            let mut comb = String::with_capacity(6);
+                            comb.push(vc0[0]);
+                            comb.push(vc1[0]);
+                            v_candidates.push((comb, idx + 2));
                         }
                     }
-                    if let Some(phi) = actor_phi {
-                        if v_chars.len() == 2 {
-                            let e = verb_acc
-                                .entry(w.to_string())
-                                .or_insert(([0.0; 4], [0.0; 4], [0.0; 4], 0));
-                            for d in 0..4 {
-                                e.0[d] += phi[d];
-                                if phi[d] > 0.0 {
-                                    e.1[d] += phi[d];
-                                } else {
-                                    e.2[d] += -phi[d];
+
+                    for (v_str, v_end) in v_candidates {
+                        let v_chars = cjk_chars(&v_str);
+                        let yong_pos = tagged[..idx]
+                            .iter()
+                            .rposition(|t| t.word == "用" || t.word == "以" || t.word == "靠");
+                        let ba_pos = tagged[..idx]
+                            .iter()
+                            .rposition(|t| t.word == "把" || t.word == "将");
+                        let bei_pos = tagged[..idx]
+                            .iter()
+                            .rposition(|t| t.word == "被" || t.word == "由");
+                        let next_is_non_obj = tagged
+                            .get(v_end)
+                            .map_or(false, |t| NON_OBJ_AFTER_V.contains(&t.word));
+                        let has_post_obj = !next_is_non_obj
+                            && tagged[v_end..]
+                                .iter()
+                                .take(3)
+                                .any(|t| (t.tag.starts_with('n') || t.tag == "r") && !NON_OBJ_AFTER_V.contains(&t.word));
+                        let has_aspect_or_compound_half = !next_is_non_obj
+                            && (v_chars.len() == 2
+                                || tagged
+                                    .get(v_end)
+                                    .map_or(false, |t| ASPECT_MARKERS.contains(&t.word)));
+
+                        let (search_start, search_end) = if let Some(yp) = yong_pos {
+                            let end = ba_pos.filter(|&bp| bp > yp).unwrap_or(idx);
+                            (yp + 1, end)
+                        } else if let Some(bp) = ba_pos {
+                            (bp.saturating_sub(3), bp)
+                        } else if let Some(pp) = bei_pos {
+                            (pp + 1, idx)
+                        } else if has_post_obj {
+                            (idx.saturating_sub(3), idx)
+                        } else if has_aspect_or_compound_half {
+                            // 2-slot `S + V` half-chunk (e.g. `暴雨淋湿了`, `炭火烤着`, `烈日晒干`).
+                            (idx.saturating_sub(2), idx)
+                        } else {
+                            continue;
+                        };
+
+                        let mut actor_phi: Option<Sense> = None;
+                        for j in (search_start..search_end).rev() {
+                            let prev = tagged[j].word;
+                            if prev == "不"
+                                || prev == "没有"
+                                || prev == "未"
+                                || prev == "不会"
+                                || prev == "不能"
+                            {
+                                actor_phi = None;
+                                break;
+                            }
+                            // Check whole token first, then adjacent 1+1 compound at `j`.
+                            let mut phi = Self::raw_entity_phi(&direct_profiles, &char_roots, prev);
+                            if !phi.iter().any(|&v| v >= 0.35) && j > search_start {
+                                if let Some(comb) = extract_noun_at(&tagged, j, search_start) {
+                                    phi = Self::raw_entity_phi(&direct_profiles, &char_roots, &comb);
                                 }
                             }
-                            e.3 += 1;
-                        }
-                        let h0 = v_chars[0];
-                        let e0 = head_acc
-                            .entry(h0)
-                            .or_insert(([0.0; 4], [0.0; 4], [0.0; 4], 0));
-                        for d in 0..4 {
-                            e0.0[d] += phi[d];
-                            if phi[d] > 0.0 {
-                                e0.1[d] += phi[d];
-                            } else {
-                                e0.2[d] += -phi[d];
+                            let has_positive_driver = phi.iter().any(|&v| v >= 0.35);
+                            if has_positive_driver {
+                                actor_phi = Some(phi);
+                                break;
                             }
                         }
-                        e0.3 += 1;
+                        if let Some(phi) = actor_phi {
+                            if v_chars.len() == 2 {
+                                let e = verb_acc
+                                    .entry(v_str.clone())
+                                    .or_insert(([0.0; 4], [0.0; 4], [0.0; 4], 0));
+                                for d in 0..4 {
+                                    e.0[d] += phi[d];
+                                    if phi[d] > 0.0 {
+                                        e.1[d] += phi[d];
+                                    } else {
+                                        e.2[d] += -phi[d];
+                                    }
+                                }
+                                e.3 += 1;
+                            }
+                            let h0 = v_chars[0];
+                            let e0 = head_acc
+                                .entry(h0)
+                                .or_insert(([0.0; 4], [0.0; 4], [0.0; 4], 0));
+                            for d in 0..4 {
+                                e0.0[d] += phi[d];
+                                if phi[d] > 0.0 {
+                                    e0.1[d] += phi[d];
+                                } else {
+                                    e0.2[d] += -phi[d];
+                                }
+                            }
+                            e0.3 += 1;
+                        }
                     }
                 }
             }
@@ -738,15 +989,22 @@ impl MisconceptionGuard {
 
     /// Resolve a verb's multi-axis actor precondition vector from corpus statistics.
     /// Priority:
-    /// 1) Leading manner-character precondition `v[0]` when well-supported & axis-concentrated
-    ///    (e.g. `吹-`, `晒-`, `照-`, `烤-`, `烘-`, `淋-` have larger, cleaner actor statistics
-    ///    across all compounds than any single rare 2-char compound);
-    /// 2) Direct 2-char verb corpus precondition;
-    /// 3) Trailing physical-root character `v[1]` for light-verb compounds (e.g. `打湿` -> `湿`).
+    /// 1) Direct 2-char verb corpus precondition when well-supported (`support >= 3`,
+    ///    preferring exact compound semantics such as `烤干`, `淋湿`, `晒干`, `打湿`);
+    /// 2) Leading manner-character precondition `v[0]` when well-supported & axis-concentrated
+    ///    (`吹-`, `晒-`, `照-`, `烤-`, `烘-`, `淋-`);
+    /// 3) Direct 2-char verb with `support >= 2`;
+    /// 4) Trailing positive active-source physical root `v[1]` (e.g. `打湿`/`淋湿` -> `湿`,
+    ///    never pooling passive result morphemes like `干`).
     fn resolve_verb(&self, verb: &str) -> Option<VerbPrecond> {
         let chars = cjk_chars(verb);
         if chars.is_empty() {
             return None;
+        }
+        if let Some(vp) = self.verb_preconds.get(verb) {
+            if vp.support >= 5 {
+                return Some(vp.clone());
+            }
         }
         if let Some(vp0) = self.char_verb_preconds.get(&chars[0]) {
             let max_req = vp0.req.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
@@ -761,7 +1019,7 @@ impl MisconceptionGuard {
         }
         if chars.len() >= 2 {
             // Check trailing physical character root ONLY for positive active-source channels
-            // (e.g. `打湿` -> `'湿'` on water axis; never pool result morphemes like `干`).
+            // (e.g. `打湿`/`淋湿` -> `'湿'` on water axis; never pool result morphemes like `干`).
             if let Some(&root) = self.char_roots.get(&chars[1]) {
                 let mut active = Vec::new();
                 let mut req = [0.0; 4];
