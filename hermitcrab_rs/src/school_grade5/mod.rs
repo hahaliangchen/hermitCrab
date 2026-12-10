@@ -5,6 +5,7 @@ mod decimal_ext;
 mod equation_so3;
 mod events;
 mod exam;
+mod hippo_generator;
 mod math_g5;
 mod relation_unfold;
 
@@ -83,6 +84,7 @@ pub(crate) fn run(curriculum_only: bool) -> Result<(), Box<dyn Error>> {
         ("event/reading", events::gradient_error()),
         ("equation", EquationSO3::gradient_error()),
         ("math routing", MathG5::gradient_error()),
+        ("hippo chunk", hippo_generator::gradient_error()),
     ] {
         println!("[G5 gradient {label}] {error:.3e}");
         if !error.is_finite() || error >= 1e-7 {

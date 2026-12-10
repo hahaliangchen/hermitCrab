@@ -2,6 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::bezier_thought::{at, weights, Point};
+use super::hippo_generator::{
+    self, AssembledUtterance, HabitChunkAssembler, HippocampalHabitBank, StepBinding,
+};
 use crate::domain_mining::{
     cohesion::{mine, Graph},
     controller::{Controller, Outcome},
@@ -10,7 +13,7 @@ use crate::domain_mining::{
 };
 use crate::math3d::{dot3, norm3, unit3};
 use crate::school_grade1::{add3, scale3, sub3, TextbookMemoryOrgan1};
-use crate::school_grade4::Grade4Frozen;
+use crate::school_grade4::{audit::MemoryPrefix, Grade4Frozen};
 use crate::self_review::{
     oriented_causal::OrientedRooms,
     physical_sensory::{PhysicalSensoryOrgan, Sense},
@@ -191,7 +194,8 @@ impl RelationRegister {
         &self,
         chain: &RelationBezierChain,
         context_words: [&str; 2],
-    ) -> Option<(&ConcreteBinding, String)> {
+        assembler: &HabitChunkAssembler<'_>,
+    ) -> Option<(&ConcreteBinding, AssembledUtterance)> {
         let node = self.nodes.get(chain.endpoint)?;
         let cue = context_words.map(|w| self.ids.get(w).copied());
         let [Some(a), Some(b)] = cue else {
@@ -211,7 +215,120 @@ impl RelationRegister {
             .max_by(|x, y| x.1.total_cmp(&y.1))?
             .0;
         let [actor, verb, patient] = binding.words.map(|i| self.words[i].text.as_str());
-        Some((binding, format!("{actor}把{patient}{verb}了")))
+        let utterance = assembler.assemble_single(&StepBinding {
+            actor,
+            verb,
+            patient,
+            target_coord: node.coord,
+            cross_domain_delta: 0.0,
+            grounded: true,
+        })?;
+        Some((binding, utterance))
+    }
+
+    fn unfold_triple(
+        &self,
+        actor: &str,
+        verb: &str,
+        patient: &str,
+        cross_domain_delta: f64,
+        assembler: &HabitChunkAssembler<'_>,
+    ) -> Option<AssembledUtterance> {
+        if !cross_domain_delta.is_finite() || cross_domain_delta >= 0.55 {
+            return None;
+        }
+        let (&a, &v, &b) = (
+            self.ids.get(actor)?,
+            self.ids.get(verb)?,
+            self.ids.get(patient)?,
+        );
+        let node = self.nodes.iter().find(|n| {
+            n.bindings
+                .iter()
+                .any(|c| c.words == [a, v, b] && self.resonance(n, c, 0, a) * self.resonance(n, c, 2, b) > 0.)
+        })?;
+        assembler.assemble_single(&StepBinding {
+            actor,
+            verb,
+            patient,
+            target_coord: node.coord,
+            cross_domain_delta,
+            grounded: true,
+        })
+    }
+
+    fn unfold_chain(
+        &self,
+        chain: &RelationBezierChain,
+        assembler: &HabitChunkAssembler<'_>,
+    ) -> Option<(Vec<String>, AssembledUtterance)> {
+        if chain.path.len() < 3 {
+            return None;
+        }
+        let step_nodes = &chain.path[..chain.path.len() - 1];
+        let shares_port = |x: &ConcreteBinding, y: &ConcreteBinding| {
+            x.words[0] == y.words[0]
+                || x.words[0] == y.words[2]
+                || x.words[2] == y.words[0]
+                || x.words[2] == y.words[2]
+        };
+
+        // Select a concrete closed binding sequence along the abstract Bezier relation loop.
+        let mut best: Option<(usize, Vec<(usize, &ConcreteBinding)>)> = None;
+        if step_nodes.len() == 3 {
+            let [n0, n1, n2] = [step_nodes[0], step_nodes[1], step_nodes[2]];
+            for b0 in &self.nodes[n0].bindings {
+                for b1 in &self.nodes[n1].bindings {
+                    if !shares_port(b0, b1) {
+                        continue;
+                    }
+                    for b2 in &self.nodes[n2].bindings {
+                        if !shares_port(b1, b2) {
+                            continue;
+                        }
+                        let closes_root = shares_port(b2, b0);
+                        let shared_actors = usize::from(b0.words[0] == b1.words[0])
+                            + usize::from(b1.words[0] == b2.words[0])
+                            + usize::from(b2.words[0] == b0.words[0]);
+                        let score = usize::from(closes_root) * 10 + shared_actors * 3 + 1;
+                        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                            best = Some((score, vec![(n0, b0), (n1, b1), (n2, b2)]));
+                        }
+                    }
+                }
+            }
+        }
+        if best.is_none() && step_nodes.len() >= 2 {
+            let [n0, n1] = [step_nodes[0], step_nodes[1]];
+            for b0 in &self.nodes[n0].bindings {
+                for b1 in &self.nodes[n1].bindings {
+                    if shares_port(b0, b1) {
+                        let score = usize::from(b0.words[0] == b1.words[0]) * 3 + 1;
+                        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                            best = Some((score, vec![(n0, b0), (n1, b1)]));
+                        }
+                    }
+                }
+            }
+        }
+
+        let (_, picked) = best?;
+        let mut labels = Vec::with_capacity(picked.len());
+        let mut bindings = Vec::with_capacity(picked.len());
+        for (nid, b) in picked {
+            let [actor, verb, patient] = b.words.map(|i| self.words[i].text.as_str());
+            labels.push(format!("{actor}/{verb}/{patient}"));
+            bindings.push(StepBinding {
+                actor,
+                verb,
+                patient,
+                target_coord: self.nodes[nid].coord,
+                cross_domain_delta: 0.0,
+                grounded: true,
+            });
+        }
+        let utterance = assembler.assemble_chain(&bindings, self.nodes[step_nodes[0]].coord)?;
+        Some((labels, utterance))
     }
 
     fn unfold_associative(
@@ -433,7 +550,25 @@ pub(super) fn audit(frozen: &Grade4Frozen) -> Result<(), Box<dyn std::error::Err
         }
     }
     let (delta, anchors, target) = sandbox_bridge()?;
+    let hippo_grad = hippo_generator::gradient_error();
+    println!("[HIPPO gradient] {hippo_grad:.3e}");
+    if !hippo_grad.is_finite() || hippo_grad >= 1e-7 {
+        return Err("HIPPO chunk score head finite-difference gate failed".into());
+    }
+    let corpus_prefix = MemoryPrefix::capture(&corpus.memory);
+    let habit_bank = HippocampalHabitBank::mine(&corpus.memory, |r| corpus.source(r));
+    corpus_prefix.verify(&corpus.memory)?;
+    println!(
+        "[HIPPO bank] scanned_rooms={} anchor_chunks={} verb_frames={} (read-only, 0 bits modified)",
+        habit_bank.scanned_rooms,
+        habit_bank.anchor_chunk_count(),
+        habit_bank.verb_frame_count()
+    );
+    let assembler = HabitChunkAssembler::new(&habit_bank);
+
     let mut counts = [0; 3];
+    let mut hippo_counts = [0usize; 2];
+    let mut printed_hippo_unfolds = BTreeSet::<(String, String, String)>::new();
     for (chain, _) in &routes {
         assert_eq!(
             chain.controls,
@@ -446,23 +581,128 @@ pub(super) fn audit(frozen: &Grade4Frozen) -> Result<(), Box<dyn std::error::Err
         for binding in &register.nodes[chain.endpoint].bindings {
             counts[0] += 1;
             let [a, v, b] = binding.words.map(|i| register.words[i].text.as_str());
-            let Some((decoded, sentence)) = register.unfold_grounded(chain, [a, b]) else {
+            let Some((decoded, utterance)) =
+                register.unfold_grounded(chain, [a, b], &assembler)
+            else {
+                println!("[HIPPO miss] fold={a}/{v}/{b} path={:?}", chain.path);
                 continue;
             };
             assert_eq!(decoded.words, binding.words);
             counts[1] += 1;
+            hippo_counts[0] += 1;
+            hippo_counts[1] += usize::from(utterance.closed_loop_ok);
             let local = register.unfold_associative(chain.endpoint, (0, a), 0.0);
             counts[2] += usize::from(local.candidates.iter().any(|(word, _)| *word == b));
             if counts[1] <= 12 {
-                println!("[REL unfold] fold={a}/{v}/{b} room={} path={:?} controls={:?} cost={:.6} grounded=「{sentence}」 associative={:?}",binding.room,chain.path,chain.controls,chain.cost,local.candidates);
+                println!(
+                    "[REL unfold] fold={a}/{v}/{b} room={} path={:?} controls={:?} cost={:.6} grounded=「{}」 associative={:?}",
+                    binding.room, chain.path, chain.controls, chain.cost, utterance.text, local.candidates
+                );
+            }
+            if printed_hippo_unfolds.len() < 12
+                && printed_hippo_unfolds.insert((a.into(), v.into(), b.into()))
+            {
+                let f = &utterance.frames[0];
+                let chunk_hint = utterance
+                    .chunks
+                    .first()
+                    .map(|c| format!("{}:「{}」#{}", c.anchor, c.text, c.witness_room))
+                    .unwrap_or_else(|| "none".into());
+                println!(
+                    "[HIPPO unfold] fold={a}/{v}/{b} frame={}({} support={} borrowed={} score={:.3}) witness_room=#{} 「{}」 chunk={} relu2={:.4} assembled=「{}」 closed_loop={}",
+                    f.pattern,
+                    f.verb,
+                    f.support,
+                    f.borrowed,
+                    f.score,
+                    f.witness_room,
+                    f.witness_text,
+                    chunk_hint,
+                    utterance.resonance_score,
+                    utterance.text,
+                    if utterance.closed_loop_ok { "ok" } else { "fail" }
+                );
             }
         }
     }
+
+    let mut printed_chains = 0usize;
+    let mut seen_chain_texts = BTreeSet::new();
+    for (chain, _) in &routes {
+        if let Some((steps, utterance)) = register.unfold_chain(chain, &assembler) {
+            if printed_chains < 8 && seen_chain_texts.insert(utterance.text.clone()) {
+                printed_chains += 1;
+                println!(
+                    "[HIPPO chain] path={:?} steps={:?} witness_rooms={:?} assembled=「{}」 root_attn={:.4} closed_loop={}",
+                    chain.path,
+                    steps,
+                    utterance.witness_rooms,
+                    utterance.text,
+                    utterance.resonance_score,
+                    if utterance.closed_loop_ok { "ok" } else { "fail" }
+                );
+            }
+        }
+    }
+    if printed_hippo_unfolds.len() < 8 || printed_chains < 5 {
+        return Err(format!(
+            "insufficient hippocampal assembly traces: unfolds={} chains={}",
+            printed_hippo_unfolds.len(),
+            printed_chains
+        )
+        .into());
+    }
+
     let blocked = register.unfold_associative(0, (0, "橘子"), delta);
-    if !blocked.structural || !blocked.candidates.is_empty() || blocked.attribute.to_bits() != 0 {
+    let blocked_chunk = assembler.assemble_single(&StepBinding {
+        actor: "橘子",
+        verb: "剥皮",
+        patient: "手机",
+        target_coord: target,
+        cross_domain_delta: delta,
+        grounded: true,
+    });
+    if !blocked.structural
+        || !blocked.candidates.is_empty()
+        || blocked.attribute.to_bits() != 0
+        || blocked_chunk.is_some()
+    {
         return Err("relation bridge leaked a concrete attribute".into());
     }
-    println!("[REL cross] 橘子→手机 anchors={anchors:?} Δ={delta:.6} structure-only target={target:?}; 剥皮 / 酸甜 scores={:+.1}",blocked.attribute);
+    let blocked_chunk_score: f64 = blocked_chunk.map_or(0.0, |u| u.resonance_score);
+    let alien_cases = [
+        ("琼玛", "菲索拉", "格涅鲁"),
+        ("玻璃", "凝结", "月光"),
+        ("火炉", "吹散", "衣服"),
+        ("水滴", "烘干", "书页"),
+    ];
+    let mut abstained = 0usize;
+    for (a, v, b) in alien_cases {
+        let reg_res = register.unfold_triple(a, v, b, 0.0, &assembler);
+        let direct_res = assembler.assemble_single(&StepBinding {
+            actor: a,
+            verb: v,
+            patient: b,
+            target_coord: [0.0; 3],
+            cross_domain_delta: 0.0,
+            grounded: false,
+        });
+        if reg_res.is_none() && direct_res.is_none() {
+            abstained += 1;
+        }
+    }
+    if abstained != alien_cases.len() || blocked_chunk_score.to_bits() != 0 {
+        return Err("HIPPO guard failed cross-domain or alien/absurd abstention".into());
+    }
+    println!(
+        "[REL cross] 橘子→手机 anchors={anchors:?} Δ={delta:.6} structure-only target={target:?}; 剥皮 / 酸甜 scores={:+.1}",
+        blocked.attribute
+    );
+    println!(
+        "[HIPPO guard] 橘子→手机 Δ={delta:.3} concrete_chunk_score={blocked_chunk_score:+.1} (剥皮/酸甜 blocked); alien/absurd={abstained}/{} abstained",
+        alien_cases.len()
+    );
+    corpus_prefix.verify(&corpus.memory)?;
     let after = register.coord_bits();
     assert_eq!(before.len(), after.len());
     let max_flipped_bits = before
@@ -479,7 +719,20 @@ pub(super) fn audit(frozen: &Grade4Frozen) -> Result<(), Box<dyn std::error::Err
     if counts[0] == 0 || counts[1] == 0 || counts[2] == 0 {
         return Err("relation round-trip lacks real closed binding evidence".into());
     }
-    println!("[REL summary] words={} relations={} closed={} grounded={}/{} associative@5={}/{} max_flipped_bits={max_flipped_bits} overlap=0",register.words.len(),before.len(),routes.len(),counts[1],counts[0],counts[2],counts[0]);
+    println!(
+        "[REL summary] words={} relations={} closed={} grounded={}/{} associative@5={}/{} max_flipped_bits={max_flipped_bits} overlap=0 hippo_assembled={}/{} hippo_closed_loop={}/{}",
+        register.words.len(),
+        before.len(),
+        routes.len(),
+        counts[1],
+        counts[0],
+        counts[2],
+        counts[0],
+        hippo_counts[0],
+        counts[0],
+        hippo_counts[1],
+        counts[0]
+    );
     Ok(())
 }
 
@@ -489,7 +742,19 @@ mod tests {
 
     #[test]
     fn immutable_curve_and_both_inverse_modes() {
-        let memory = TextbookMemoryOrgan1::new(71);
+        let mut memory = TextbookMemoryOrgan1::new(71);
+        for line in [
+            "货船载着木箱。",
+            "木船载着青菜。",
+            "船工抬起木箱。",
+            "渔夫抬起青菜。",
+            "客船接走旅客。",
+            "渔船接走船工。",
+        ] {
+            memory.store_lesson_line(line);
+        }
+        let bank = HippocampalHabitBank::mine(&memory, |_| 0);
+        let assembler = HabitChunkAssembler::new(&bank);
         let sense = PhysicalSensoryOrgan::default();
         let slots = [[1., 0., 0.], [0., 0., 1.], [0., 1., 0.]];
         let distinct = [[0., 1., 0.], [0., 0., 1.], [-1., 0., 0.]];
@@ -512,9 +777,14 @@ mod tests {
         let (chain, n) = RelationBezierChain::close(&r, root, goal).unwrap();
         assert!(n > 0);
         assert_eq!(chain.controls[1], r.nodes[chain.path[1]].coord);
-        let (_, text) = r.unfold_grounded(&chain, ["小舟", "渔网"]).unwrap();
-        assert_eq!(text, "小舟把渔网载着了");
-        assert!(r.unfold_grounded(&chain, ["船工", "渔网"]).is_none());
+        let (_, utterance) = r
+            .unfold_grounded(&chain, ["小舟", "渔网"], &assembler)
+            .unwrap();
+        assert_eq!(utterance.text, "小舟载着渔网");
+        assert!(utterance.closed_loop_ok);
+        assert!(r
+            .unfold_grounded(&chain, ["船工", "渔网"], &assembler)
+            .is_none());
         let local = r.unfold_associative(goal, (0, "小舟"), 0.1);
         assert_eq!(local.candidates.len(), 2);
         let blocked = r.unfold_associative(goal, (0, "小舟"), 0.55);
