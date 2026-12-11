@@ -25,6 +25,7 @@ mod math3d;
 mod matrix81_learning_sim;
 mod onion_3x9;
 mod qa_reasoning_sim;
+mod real_recursive_flywheel;
 mod real_speech_pipeline;
 mod relation_inference_sim;
 mod school_grade1;
@@ -952,6 +953,7 @@ fn main() {
         "test-speak-compose" => cross_clause_speaker::run_cross_clause_speaking_verification(true).map(|_| ()),
         "test-qa-reasoning" => qa_reasoning_sim::run_qa_reasoning_simulation(true).map(|_| ()),
         "test-deep-qa" => deep_multihop_qa_sim::run_deep_multihop_qa_simulation(true).map(|_| ()),
+        "test-real-flywheel" => real_recursive_flywheel::run_real_recursive_flywheel(true).map(|_| ()),
         "test-grade1" => school_grade1::run_grade1_school(),
         "test-grade2" => school_grade2::run_grade2_school(),
         "test-grade3" => school_grade3::run_grade3_school(),

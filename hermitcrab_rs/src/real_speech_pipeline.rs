@@ -996,6 +996,92 @@ pub(crate) struct PurifiedSpeechBrain {
     pub(crate) entropy_clean_words: HashSet<String>,
 }
 
+/// Load pure human-written Grade 1–6 Chinese (9 books) + Grade 1–6 Science (12 books) textbooks
+/// (zero GPT-generated safety/SFT essay contamination!).
+pub(crate) fn load_pure_grade1_to_6_textbooks() -> Vec<String> {
+    let yw_files = [
+        "data/china_textbook/yw_g1_1.txt",
+        "data/china_textbook/yw_g2_1.txt",
+        "data/china_textbook/yw_g3_1.txt",
+        "data/china_textbook/yw_g4_1.txt",
+        "data/china_textbook/yw_g4_2.txt",
+        "data/china_textbook/yw_g5_1.txt",
+        "data/china_textbook/yw_g5_2.txt",
+        "data/china_textbook/yw_g6_1.txt",
+        "data/china_textbook/yw_g6_2.txt",
+    ];
+    let sci_files = [
+        "data/china_textbook/sci_g1_1.txt",
+        "data/china_textbook/sci_g1_2.txt",
+        "data/china_textbook/sci_g2_1.txt",
+        "data/china_textbook/sci_g2_2.txt",
+        "data/china_textbook/sci_g3_1.txt",
+        "data/china_textbook/sci_g3_2.txt",
+        "data/china_textbook/sci_g4_1.txt",
+        "data/china_textbook/sci_g4_2.txt",
+        "data/china_textbook/sci_g5_1.txt",
+        "data/china_textbook/sci_g5_2.txt",
+        "data/china_textbook/sci_g6_1.txt",
+        "data/china_textbook/sci_g6_2.txt",
+    ];
+
+    let mut out = Vec::with_capacity(9500);
+    for f in yw_files {
+        out.extend(extract_clean_sentences_from_textbook(f));
+    }
+    for f in sci_files {
+        out.extend(extract_clean_sentences_from_textbook(f));
+    }
+    out
+}
+
+/// Load the 17.6k Grade 1–6 Chinese + Science + Baike QA + Everyday Commonsense real corpus.
+#[allow(dead_code)]
+pub(crate) fn load_grade1_to_6_real_corpus() -> Vec<String> {
+    let yw_files = [
+        "data/china_textbook/yw_g1_1.txt",
+        "data/china_textbook/yw_g2_1.txt",
+        "data/china_textbook/yw_g3_1.txt",
+        "data/china_textbook/yw_g4_1.txt",
+        "data/china_textbook/yw_g4_2.txt",
+        "data/china_textbook/yw_g5_1.txt",
+        "data/china_textbook/yw_g5_2.txt",
+        "data/china_textbook/yw_g6_1.txt",
+        "data/china_textbook/yw_g6_2.txt",
+    ];
+    let sci_files = [
+        "data/china_textbook/sci_g1_1.txt",
+        "data/china_textbook/sci_g1_2.txt",
+        "data/china_textbook/sci_g2_1.txt",
+        "data/china_textbook/sci_g2_2.txt",
+        "data/china_textbook/sci_g3_1.txt",
+        "data/china_textbook/sci_g3_2.txt",
+        "data/china_textbook/sci_g4_1.txt",
+        "data/china_textbook/sci_g4_2.txt",
+        "data/china_textbook/sci_g5_1.txt",
+        "data/china_textbook/sci_g5_2.txt",
+        "data/china_textbook/sci_g6_1.txt",
+        "data/china_textbook/sci_g6_2.txt",
+    ];
+
+    let mut corpus_sentences = Vec::with_capacity(18000);
+    for f in yw_files {
+        corpus_sentences.extend(extract_clean_sentences_from_textbook(f));
+    }
+    for f in sci_files {
+        corpus_sentences.extend(extract_clean_sentences_from_textbook(f));
+    }
+    corpus_sentences.extend(extract_clean_baike_sentences(
+        "data/chinese_open/baike_qa2019/baike_qa_train.json",
+        6500,
+    ));
+    corpus_sentences.extend(extract_clean_commonsense_sentences(
+        "data/chinese_open/commonsense/zh_commonsense_sft_15k.jsonl",
+        2500,
+    ));
+    corpus_sentences
+}
+
 /// Build the purified 6th-grade brain (zero 81x81 retained after excavation!).
 pub(crate) fn build_purified_speech_brain() -> Result<PurifiedSpeechBrain, Box<dyn Error>> {
     let yw_files = [
