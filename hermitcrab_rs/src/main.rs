@@ -23,6 +23,7 @@ mod logic_bezier;
 mod math3d;
 mod matrix81_learning_sim;
 mod onion_3x9;
+mod qa_reasoning_sim;
 mod real_speech_pipeline;
 mod relation_inference_sim;
 mod school_grade1;
@@ -948,6 +949,7 @@ fn main() {
         "test-matrix81" => matrix81_learning_sim::run_matrix81_learning_simulation(true).map(|_| ()),
         "test-real-speech" => real_speech_pipeline::run_real_speech_pipeline(true).map(|_| ()),
         "test-speak-compose" => cross_clause_speaker::run_cross_clause_speaking_verification(true).map(|_| ()),
+        "test-qa-reasoning" => qa_reasoning_sim::run_qa_reasoning_simulation(true).map(|_| ()),
         "test-grade1" => school_grade1::run_grade1_school(),
         "test-grade2" => school_grade2::run_grade2_school(),
         "test-grade3" => school_grade3::run_grade3_school(),

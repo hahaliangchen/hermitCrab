@@ -249,6 +249,94 @@ impl Matrix81Workbench {
         self.step += 1;
     }
 
+    /// Selective-attention SGD + Group-L1 step for recursive known-scaffold -> unknown-exploration:
+    /// - Mastered/frozen Wave-1 slots (`slot_attention[dst] == 0.0`) consume ZERO learning attention
+    ///   (they serve purely as read-only source scaffolds `src`).
+    /// - Unknown Wave-2 slots (`slot_attention[dst] == 1.0`) receive 100% full exploration attention
+    ///   from ALL active scaffolds + unknown slots, while Group-L1 naturally silences unhelpful
+    ///   noisy scaffolds (e.g. filler particles) to exact `0.000`!
+    pub fn train_frame_with_attention(
+        &mut self,
+        h: &[f64; DIM_81],
+        active: &[usize],
+        slot_attention: &[f64],
+        lr: f64,
+        group_l1: f64,
+        include_absent_targets: bool,
+    ) {
+        if active.is_empty() {
+            return;
+        }
+        let active_set: BTreeSet<usize> = active.iter().copied().collect();
+        let targets: Vec<usize> = if include_absent_targets {
+            (0..self.active_slots).collect()
+        } else {
+            active.to_vec()
+        };
+
+        for dst in targets {
+            let attn = slot_attention.get(dst).copied().unwrap_or(1.0);
+            if attn <= 1e-9 {
+                // Already mastered ("滚瓜烂熟"): consumes ZERO learning attention!
+                continue;
+            }
+            let target = [h[dst * 3], h[dst * 3 + 1], h[dst * 3 + 2]];
+            let pred = self.predict_slot(h, dst);
+            if norm3(pred) < 1e-12 && !active_set.contains(&dst) {
+                continue;
+            }
+            let err = sub3(pred, target);
+            let eff_lr = attn
+                * if active_set.contains(&dst) {
+                    lr
+                } else {
+                    lr * 0.35
+                };
+
+            for &src in active {
+                if src == dst {
+                    continue;
+                }
+                let x = [h[src * 3], h[src * 3 + 1], h[src * 3 + 2]];
+                for r in 0..3 {
+                    let row = dst * 3 + r;
+                    for c in 0..3 {
+                        self.weights[row][src * 3 + c] -= eff_lr * err[r] * x[c];
+                    }
+                }
+            }
+        }
+
+        if group_l1 > 0.0 {
+            for dst in 0..self.active_slots {
+                if slot_attention.get(dst).copied().unwrap_or(1.0) <= 1e-9 {
+                    continue;
+                }
+                for src in 0..self.active_slots {
+                    if dst == src {
+                        continue;
+                    }
+                    let bn = self.block_norm(dst, src);
+                    if bn <= group_l1 {
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                self.weights[dst * 3 + r][src * 3 + c] = 0.0;
+                            }
+                        }
+                    } else {
+                        let shrink = (bn - group_l1) / bn;
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                self.weights[dst * 3 + r][src * 3 + c] *= shrink;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.step += 1;
+    }
+
     /// Excavate relations ("扒关系") directly from the 81x81 matrix:
     /// 1. Collect all directed 3x3 sub-blocks whose Frobenius norm exceeds `norm_threshold`.
     /// 2. Partition participating slots into undirected connected components:
