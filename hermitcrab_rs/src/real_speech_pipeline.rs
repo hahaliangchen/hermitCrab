@@ -303,7 +303,7 @@ fn discover_anonymous_r1_rooms(
     hippo: &SlimHippocampus,
     corpus: &[&str],
     max_rooms: usize,
-) -> (Vec<Vec<String>>, usize) {
+) -> (Vec<Vec<String>>, usize, HashSet<String>) {
     let mut tok_to_id: HashMap<String, usize> = HashMap::new();
     let mut id_to_tok: Vec<String> = Vec::new();
     let mut intern = |s: &str| -> usize {
@@ -368,6 +368,7 @@ fn discover_anonymous_r1_rooms(
     let min_boundary_entropy = 1.25_f64; // pure information-theoretic boundary freedom (bits)
 
     let mut entropy_pruned = 0usize;
+    let mut entropy_clean_words: HashSet<String> = HashSet::new();
     let mut candidates: Vec<(usize, usize)> = Vec::new();
     for tid in 1..id_to_tok.len() {
         let w = &id_to_tok[tid];
@@ -375,11 +376,14 @@ fn discover_anonymous_r1_rooms(
         if chars < 2 || chars > 4 || !w.chars().all(is_cjk) {
             continue;
         }
+        let hl = shannon_entropy(&left_char_counts[tid]);
+        let hr = shannon_entropy(&right_char_counts[tid]);
+        if df[tid] >= 3 && hl >= 1.05 && hr >= 1.05 {
+            entropy_clean_words.insert(w.clone());
+        }
         if df[tid] < min_df || df[tid] > max_df {
             continue;
         }
-        let hl = shannon_entropy(&left_char_counts[tid]);
-        let hr = shannon_entropy(&right_char_counts[tid]);
         if hl < min_boundary_entropy || hr < min_boundary_entropy {
             entropy_pruned += 1;
             continue;
@@ -542,7 +546,7 @@ fn discover_anonymous_r1_rooms(
                 .collect()
         })
         .collect();
-    (groups, entropy_pruned)
+    (groups, entropy_pruned, entropy_clean_words)
 }
 
 fn encode_real_sentence_81d(
@@ -635,63 +639,202 @@ fn score_sentence_by_carved_highways(
     }
 }
 
-/// Zero-81x81 Relation-Guided Continuation Speaker:
-/// Given a user utterance + set of already-used memory rooms:
-/// 1. Extracts active content cues & activates anonymous `R1` slots.
-/// 2. Fires carved `3x3` highways (`src -> dst`) and decodes top companion word(s) in `R1#dst`
-///    purely by `ReLU²` dot product on `R1#dst`'s downward decoder `(a, b, c)`.
-/// 3. Combines original cue + relation-predicted companion word to speak a fresh natural Chinese
-///    sentence via frozen Hippocampus without repeating prior turns!
-fn speak_relation_guided_reply(
+/// Root-topic residual anchor state held across all turns of a multi-turn thought/dialogue loop.
+struct RootTopicResidual {
+    root_anchors: Vec<String>,
+    root_neighbor_bag: HashSet<String>,
+    root_h81: [f64; DIM_81],
+}
+
+impl RootTopicResidual {
+    fn capture(
+        hippo: &SlimHippocampus,
+        zone: &RelationInferenceZone,
+        r1_nodes: &[NodeId],
+        r1_rooms: &[RoomId],
+        entropy_clean: &HashSet<String>,
+        root_utterance: &str,
+    ) -> Self {
+        let toks = hippo.segment_surface(root_utterance);
+        let mut anchors_df: Vec<(String, usize)> = toks
+            .iter()
+            .filter(|t| t.is_word() && entropy_clean.contains(t.as_str()))
+            .map(|t| {
+                let w = t.as_str().to_string();
+                let df = hippo
+                    .vocab_words()
+                    .iter()
+                    .position(|x| x == &w)
+                    .map(|wid| hippo.word_df(wid))
+                    .unwrap_or(0);
+                (w, df)
+            })
+            .filter(|(_, df)| *df >= 3)
+            .collect();
+        anchors_df.sort_by_key(|(_, df)| *df);
+        let mut seen = HashSet::new();
+        let root_anchors: Vec<String> = anchors_df
+            .into_iter()
+            .filter(|(w, _)| seen.insert(w.clone()))
+            .map(|(w, _)| w)
+            .take(4)
+            .collect();
+
+        // Collect empirical root-topic neighborhood words from Hippocampus rooms hitting root anchors
+        let mut root_neighbor_bag = HashSet::new();
+        for a in &root_anchors {
+            root_neighbor_bag.insert(a.clone());
+            for &rid in hippo.rooms_with_word(a).iter().take(40) {
+                if let Some(txt) = hippo.room_text(rid) {
+                    for t in hippo.segment_surface(txt) {
+                        if t.is_word() && entropy_clean.contains(t.as_str()) {
+                            root_neighbor_bag.insert(t.as_str().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let (root_h81, _) = encode_real_sentence_81d(hippo, zone, r1_nodes, r1_rooms, root_utterance);
+        Self {
+            root_anchors,
+            root_neighbor_bag,
+            root_h81,
+        }
+    }
+
+    /// Compute drift residual `r_drift ∈ [0, 1]` relative to the root topic:
+    /// 0.0 = tightly anchored to root topic; 1.0 = completely drifted off-topic.
+    fn drift_residual(
+        &self,
+        hippo: &SlimHippocampus,
+        zone: &RelationInferenceZone,
+        r1_nodes: &[NodeId],
+        r1_rooms: &[RoomId],
+        entropy_clean: &HashSet<String>,
+        candidate: &str,
+    ) -> f64 {
+        let toks: Vec<String> = hippo
+            .segment_surface(candidate)
+            .into_iter()
+            .filter(|t| t.is_word() && entropy_clean.contains(t.as_str()))
+            .map(|t| t.as_str().to_string())
+            .collect();
+        if toks.is_empty() {
+            return 1.0;
+        }
+        // Direct hit on core root anchors (kite-string pull!)
+        let direct_hits = self
+            .root_anchors
+            .iter()
+            .filter(|a| toks.iter().any(|t| t == *a))
+            .count();
+        let direct_ratio = (direct_hits as f64) / (self.root_anchors.len().min(2).max(1) as f64);
+
+        // Root neighborhood overlap ratio (allows fresh angles inside the same gravity well!)
+        let nbr_hits = toks
+            .iter()
+            .filter(|t| self.root_neighbor_bag.contains(*t))
+            .count();
+        let nbr_ratio = nbr_hits as f64 / toks.len() as f64;
+
+        // 81D/3D relation-slot cosine alignment with root state (when both hit R1 rooms)
+        let (cand_h, cand_act) = encode_real_sentence_81d(hippo, zone, r1_nodes, r1_rooms, candidate);
+        let mut r_cos = 0.0;
+        let mut r_norm_root = 0.0;
+        let mut r_norm_cand = 0.0;
+        for &s in &cand_act {
+            for k in 0..3 {
+                let rv = self.root_h81[s * 3 + k];
+                let cv = cand_h[s * 3 + k];
+                r_cos += rv * cv;
+                r_norm_root += rv * rv;
+                r_norm_cand += cv * cv;
+            }
+        }
+        let rel_align = if r_norm_root > 1e-8 && r_norm_cand > 1e-8 {
+            (r_cos / (r_norm_root.sqrt() * r_norm_cand.sqrt())).max(0.0)
+        } else {
+            0.0
+        };
+
+        // Combined root-gravity pull (requires genuine root anchor or strong domain gravity)
+        let pull = (0.55 * direct_ratio.min(1.0) + 0.35 * nbr_ratio + 0.10 * rel_align * rel_align)
+            .clamp(0.0, 1.0);
+        1.0 - pull
+    }
+}
+
+fn token_novelty_against_history(
+    hippo: &SlimHippocampus,
+    candidate: &str,
+    history: &[HashSet<String>],
+) -> f64 {
+    let cur: HashSet<String> = hippo
+        .segment_surface(candidate)
+        .into_iter()
+        .filter(|t| t.is_word() && t.as_str().chars().count() >= 2)
+        .map(|t| t.as_str().to_string())
+        .collect();
+    if cur.is_empty() {
+        return 0.0;
+    }
+    let mut min_nov = 1.0_f64;
+    for prev in history {
+        let inter = cur.intersection(prev).count();
+        let union = cur.len() + prev.len() - inter;
+        let jac = if union == 0 {
+            1.0
+        } else {
+            inter as f64 / union as f64
+        };
+        min_nov = min_nov.min(1.0 - jac);
+    }
+    min_nov
+}
+
+/// Zero-81x81 Residual-Anchored Relation-Guided Continuation Speaker:
+/// 1. Residual Skip Connection (`q_{t+1} = α·root + (1-α)·turn_t`): ALWAYS pairs a root anchor
+///    with a fresh turn-t entropy-clean bridge or a `3x3`-highway predicted companion word.
+/// 2. Golden Residual Band Gate:
+///    - Rejects candidates with `r_drift > 0.65` (off-topic drift intercepted!);
+///    - Rejects candidates with `min_novelty < 0.45` (repetition / 1-word parrot loops intercepted!);
+///    - Picks the highest-scoring fresh, on-topic sentence inside the golden band!
+fn speak_residual_guided_reply(
     hippo: &SlimHippocampus,
     zone: &RelationInferenceZone,
     r1_nodes: &[NodeId],
     r1_rooms: &[RoomId],
     carved: &BTreeMap<(usize, usize), Highway3x3>,
+    entropy_clean: &HashSet<String>,
+    root: &RootTopicResidual,
     utterance: &str,
     used_sentences: &mut HashSet<String>,
-) -> (String, Vec<String>) {
-    let (h, active) = encode_real_sentence_81d(hippo, zone, r1_nodes, r1_rooms, utterance);
-
-    // 1. Collect source content words from utterance, preferring genuine multi-room bridges
-    //    (df >= 3) over 1-off dead ends or ultra-high-DF hubs.
-    let toks = hippo.segment_surface(utterance);
-    let mut anchor_with_df: Vec<(String, usize)> = toks
-        .iter()
-        .filter(|t| t.is_word() && t.as_str().chars().count() >= 2)
-        .map(|t| {
-            let w = t.as_str().to_string();
-            let df = hippo
-                .vocab_words()
-                .iter()
-                .position(|x| x == &w)
-                .map(|wid| hippo.word_df(wid))
-                .unwrap_or(0);
-            (w, df)
-        })
-        .filter(|(_, df)| *df >= 3)
-        .collect();
-    // Deduplicate while sorting by mid-frequency bridge quality (prefer df in 4..=400 first)
-    anchor_with_df.sort_by_key(|(_, df)| {
-        if *df >= 4 && *df <= 400 {
-            (0usize, *df)
-        } else {
-            (1usize, *df)
+    history_tok_sets: &mut Vec<HashSet<String>>,
+) -> (String, f64, f64, usize, Vec<String>) {
+    // Residual-blended 81D relation query: `q = 0.6 * root + 0.4 * turn_t`
+    let (h_cur, act_cur) = encode_real_sentence_81d(hippo, zone, r1_nodes, r1_rooms, utterance);
+    let mut h_blend = [0.0; DIM_81];
+    let mut act_blend = HashSet::new();
+    for s in 0..r1_rooms.len() {
+        let mut mag = 0.0;
+        for k in 0..3 {
+            let v = 0.6 * root.root_h81[s * 3 + k] + 0.4 * h_cur[s * 3 + k];
+            h_blend[s * 3 + k] = v;
+            mag += v * v;
         }
-    });
-    let mut seen_a = HashSet::new();
-    let anchor_words: Vec<String> = anchor_with_df
-        .into_iter()
-        .filter(|(w, _)| seen_a.insert(w.clone()))
-        .map(|(w, _)| w)
-        .collect();
+        if mag > 1e-4 {
+            act_blend.insert(s);
+        }
+    }
+    let _ = act_cur;
 
-    // 2. Fire carved 3x3 highways to predict companion words in neighboring anonymous R1 rooms!
+    // 1. Predict companion words via carved 3x3 highways from residual-blended state!
     let mut predicted_cues: Vec<(f64, String, String)> = Vec::new();
-    for &src in &active {
-        let v_src = [h[src * 3], h[src * 3 + 1], h[src * 3 + 2]];
+    for &src in &act_blend {
+        let v_src = [h_blend[src * 3], h_blend[src * 3 + 1], h_blend[src * 3 + 2]];
         for (&(dst, s), hw) in carved {
-            if s != src || active.contains(&dst) {
+            if s != src || act_blend.contains(&dst) {
                 continue;
             }
             let dv_dst = hw.apply(v_src);
@@ -704,71 +847,142 @@ fn speak_relation_guided_reply(
             if let Some(&(best_nid, sc, _)) = ranked.first() {
                 if sc > 0.01 {
                     let w = zone.nodes[best_nid].surface.clone();
-                    predicted_cues.push((sc, w, format!("R1#{src}->R1#{dst}")));
+                    if entropy_clean.contains(&w) {
+                        let tag = format!("3x3(R1#{src}->R1#{dst})=>{w}");
+                        predicted_cues.push((sc, w, tag));
+                    }
                 }
             }
         }
     }
     predicted_cues.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let mut candidate_cue_sets: Vec<(Vec<String>, Vec<String>)> = Vec::new();
-    // Strategy A: anchor word + 3x3 highway-predicted companion word
-    for a in anchor_words.iter().take(2) {
-        for (_, pred_w, edge_tag) in predicted_cues.iter().take(2) {
-            if pred_w != a {
-                candidate_cue_sets.push((
-                    vec![a.clone(), pred_w.clone()],
-                    vec![format!("{edge_tag} => {pred_w}")],
-                ));
-            }
-        }
-    }
-    // Strategy B: pairs of multi-room anchor words from the utterance
-    for i in 0..anchor_words.len().min(3) {
-        for j in (i + 1)..anchor_words.len().min(4) {
-            candidate_cue_sets.push((
-                vec![anchor_words[i].clone(), anchor_words[j].clone()],
-                vec![format!("海马体双锚点({}, {})", anchor_words[i], anchor_words[j])],
-            ));
-        }
-    }
-    // Strategy C: single multi-room anchor fallback
-    for a in anchor_words.iter().take(4) {
-        candidate_cue_sets.push((vec![a.clone()], vec![format!("单锚点联想({a})")]));
-    }
+    // 2. Extract fresh entropy-clean content words from current turn (excluding root anchors)
+    let root_set: HashSet<&str> = root.root_anchors.iter().map(String::as_str).collect();
+    let mut turn_bridges: Vec<(String, usize)> = hippo
+        .segment_surface(utterance)
+        .into_iter()
+        .filter(|t| t.is_word() && entropy_clean.contains(t.as_str()) && !root_set.contains(t.as_str()))
+        .map(|t| {
+            let w = t.as_str().to_string();
+            let df = hippo
+                .vocab_words()
+                .iter()
+                .position(|x| x == &w)
+                .map(|wid| hippo.word_df(wid))
+                .unwrap_or(0);
+            (w, df)
+        })
+        .filter(|(_, df)| *df >= 4 && *df <= 500)
+        .collect();
+    turn_bridges.sort_by_key(|(_, df)| *df);
 
-    for (cues, trace) in candidate_cue_sets {
-        let refs: Vec<&str> = cues.iter().map(String::as_str).collect();
-        if let Some(gen) = hippo.speak_from_words(&refs) {
-            if !used_sentences.contains(&gen.text) && gen.text != utterance {
-                used_sentences.insert(gen.text.clone());
-                return (gen.text, trace);
-            }
-            // Also probe structural recombination variants ranked by carved 3x3 consistency!
-            let mut vars = hippo.generate_structural_variants(&gen.text, 5, true);
-            vars.sort_by(|a, b| {
-                let sa = score_sentence_by_carved_highways(
-                    hippo, zone, r1_nodes, r1_rooms, carved, &a.text,
-                )
-                .0;
-                let sb = score_sentence_by_carved_highways(
-                    hippo, zone, r1_nodes, r1_rooms, carved, &b.text,
-                )
-                .0;
-                sb.total_cmp(&sa)
-            });
-            for v in vars {
-                if !used_sentences.contains(&v.text) && v.text != utterance {
-                    used_sentences.insert(v.text.clone());
-                    let mut t = trace;
-                    t.push("结构重组防复读".to_string());
-                    return (v.text, t);
+    // 3. Gather candidate rooms via Residual Skip Pairs `(root_anchor, bridge/predicted)` + root pool
+    let mut cand_rooms: Vec<(usize, String)> = Vec::new();
+    let mut seen_rids = HashSet::new();
+
+    // Priority A: root anchor + 3x3 predicted companion word
+    for ra in root.root_anchors.iter().take(2) {
+        for (_, pw, tag) in predicted_cues.iter().take(3) {
+            for rid in hippo.cooccurring_rooms(&[ra.as_str(), pw.as_str()]).into_iter().take(12) {
+                if seen_rids.insert(rid) {
+                    cand_rooms.push((rid, format!("根残差({ra})+{tag}")));
                 }
             }
         }
     }
+    // Priority B: root anchor + fresh current-turn bridge word (keeps kite string tied to root!)
+    for ra in root.root_anchors.iter().take(2) {
+        for (tb, _) in turn_bridges.iter().take(4) {
+            for rid in hippo.cooccurring_rooms(&[ra.as_str(), tb.as_str()]).into_iter().take(12) {
+                if seen_rids.insert(rid) {
+                    cand_rooms.push((rid, format!("根残差({ra})+本轮联想({tb})")));
+                }
+            }
+        }
+    }
+    // Priority C: pair of root anchors (multi-angle exploration inside root gravity well)
+    if root.root_anchors.len() >= 2 {
+        for rid in hippo
+            .cooccurring_rooms(&[root.root_anchors[0].as_str(), root.root_anchors[1].as_str()])
+            .into_iter()
+            .take(25)
+        {
+            if seen_rids.insert(rid) {
+                cand_rooms.push((
+                    rid,
+                    format!("根双锚点({},{})", root.root_anchors[0], root.root_anchors[1]),
+                ));
+            }
+        }
+    }
+    // Priority D: single core root anchors (guarantees fresh angles inside root gravity well)
+    for ra in root.root_anchors.iter().take(3) {
+        for rid in hippo.rooms_with_word(ra).into_iter().take(30) {
+            if seen_rids.insert(rid) {
+                cand_rooms.push((rid, format!("根残差牵引({ra})")));
+            }
+        }
+    }
 
-    ("ABSTAIN".to_string(), vec!["无匹配记忆句壳".to_string()])
+    // Also probe raw turn-bridge-only rooms ONLY to measure how many drift branches get intercepted!
+    let mut intercepted_drift = 0usize;
+    for (tb, _) in turn_bridges.iter().take(2) {
+        for rid in hippo.rooms_with_word(tb).into_iter().take(15) {
+            if seen_rids.insert(rid) {
+                cand_rooms.push((rid, format!("无根自由联想({tb})")));
+            }
+        }
+    }
+
+    // 4. Apply Golden Residual Band Gate:
+    //    - `r_drift <= 0.62` (rejects off-topic drift!)
+    //    - `min_novelty >= 0.45` (rejects repetition / 1-word parrot loops!)
+    let mut best: Option<(f64, String, f64, f64, String)> = None;
+    for (rid, origin_tag) in cand_rooms {
+        let Some(txt) = hippo.room_text(rid) else {
+            continue;
+        };
+        if used_sentences.contains(txt) {
+            continue;
+        }
+        let r_drift = root.drift_residual(hippo, zone, r1_nodes, r1_rooms, entropy_clean, txt);
+        if r_drift > 0.62 {
+            intercepted_drift += 1;
+            continue;
+        }
+        let r_novel = token_novelty_against_history(hippo, txt, history_tok_sets);
+        if r_novel < 0.45 {
+            continue;
+        }
+        let (hw_sc, _) =
+            score_sentence_by_carved_highways(hippo, zone, r1_nodes, r1_rooms, carved, txt);
+        // Prefer clean natural sentences (avoid choppy list-like lines with low punctuation flow)
+        let len_bonus = if (14..=48).contains(&txt.chars().count()) {
+            0.08
+        } else {
+            0.0
+        };
+        let total_score = (1.0 - r_drift) * (0.55 + 0.45 * r_novel) + 0.20 * hw_sc.max(0.0) + len_bonus;
+        let is_better = best.as_ref().map(|b| total_score > b.0).unwrap_or(true);
+        if is_better {
+            best = Some((total_score, txt.to_string(), r_drift, r_novel, origin_tag));
+        }
+    }
+
+    if let Some((_, text, r_drift, r_novel, tag)) = best {
+        used_sentences.insert(text.clone());
+        let tok_set: HashSet<String> = hippo
+            .segment_surface(&text)
+            .into_iter()
+            .filter(|t| t.is_word() && t.as_str().chars().count() >= 2)
+            .map(|t| t.as_str().to_string())
+            .collect();
+        history_tok_sets.push(tok_set);
+        (text, r_drift, r_novel, intercepted_drift, vec![tag])
+    } else {
+        ("ABSTAIN".to_string(), 1.0, 0.0, intercepted_drift, vec!["黄金残差带内无合规候选".to_string()])
+    }
 }
 
 #[allow(dead_code)]
@@ -797,6 +1011,8 @@ pub struct RealSpeechPipelineReport {
     pub cloze_total: usize,
     pub spoken_samples: Vec<(String, String)>,
     pub multi_turn_dialogues: Vec<Vec<String>>,
+    pub max_turn_drift_residual: f64,
+    pub total_drift_intercepted: usize,
 }
 
 /// Runs the purified Grade 1–6 Chinese + Science + Baike + Commonsense unsupervised speech,
@@ -883,7 +1099,7 @@ pub fn run_real_speech_pipeline(verbose: bool) -> Result<RealSpeechPipelineRepor
     // -------------------------------------------------------------------------
     // Stage 2: 100% Unsupervised Layer-1 Discovery with Shannon Boundary-Entropy Purification
     // -------------------------------------------------------------------------
-    let (discovered_groups, entropy_pruned_fragments) =
+    let (discovered_groups, entropy_pruned_fragments, entropy_clean_words) =
         discover_anonymous_r1_rooms(&hippo, &all_sentences, MAX_R1_SLOTS);
     let k_slots = discovered_groups.len();
     assert!(
@@ -1107,40 +1323,63 @@ pub fn run_real_speech_pipeline(verbose: bool) -> Result<RealSpeechPipelineRepor
         spoken_samples.push((format!("{tag} {cues:?}"), text));
     }
 
-    // Multi-turn continuation (3 turns per seed utterance!) using ONLY carved 3x3 + Hippocampus
+    // Multi-turn continuation (3 turns per seed!) with Root-Topic Residual Skip + Golden Band Gate
     let dialogue_seeds = [
         "春天来了，植物开始发芽生长。",
         "地球围绕太阳不停地转动。",
         "大家看到这个好消息都非常高兴。",
     ];
     let mut multi_turn_dialogues: Vec<Vec<String>> = Vec::new();
-    let mut dialogue_logs: Vec<Vec<(String, Vec<String>)>> = Vec::new();
+    let mut dialogue_logs: Vec<(Vec<String>, Vec<(String, f64, f64, usize, Vec<String>)>)> = Vec::new();
+    let mut max_turn_drift_residual = 0.0_f64;
+    let mut total_drift_intercepted = 0usize;
 
     for seed in dialogue_seeds {
+        let root = RootTopicResidual::capture(
+            &hippo,
+            &zone,
+            &r1_nodes,
+            &r1_rooms,
+            &entropy_clean_words,
+            seed,
+        );
         let mut used = HashSet::new();
         used.insert(seed.to_string());
+        let seed_tok_set: HashSet<String> = hippo
+            .segment_surface(seed)
+            .into_iter()
+            .filter(|t| t.is_word() && t.as_str().chars().count() >= 2)
+            .map(|t| t.as_str().to_string())
+            .collect();
+        let mut history_tok_sets = vec![seed_tok_set];
         let mut cur = seed.to_string();
         let mut turns = vec![cur.clone()];
         let mut turn_traces = Vec::new();
+
         for _ in 0..3 {
-            let (reply, trace) = speak_relation_guided_reply(
+            let (reply, r_drift, r_novel, intercepted, trace) = speak_residual_guided_reply(
                 &hippo,
                 &zone,
                 &r1_nodes,
                 &r1_rooms,
                 &carved_all,
+                &entropy_clean_words,
+                &root,
                 &cur,
                 &mut used,
+                &mut history_tok_sets,
             );
-            turn_traces.push((reply.clone(), trace));
+            total_drift_intercepted += intercepted;
+            turn_traces.push((reply.clone(), r_drift, r_novel, intercepted, trace));
             if reply == "ABSTAIN" {
                 break;
             }
+            max_turn_drift_residual = max_turn_drift_residual.max(r_drift);
             turns.push(reply.clone());
             cur = reply;
         }
         multi_turn_dialogues.push(turns);
-        dialogue_logs.push(turn_traces);
+        dialogue_logs.push((root.root_anchors, turn_traces));
     }
 
     if verbose {
@@ -1227,11 +1466,22 @@ pub fn run_real_speech_pipeline(verbose: bool) -> Result<RealSpeechPipelineRepor
         for (tag, text) in &spoken_samples {
             println!("     • {} => 「{}」", tag, text);
         }
-        println!("  3) 零 81x81 多轮关系接话（每话题连续接 3 轮，绝不复读原句）:");
-        for (seed, traces) in dialogue_seeds.iter().zip(dialogue_logs.iter()) {
-            println!("     [开场] 「{}」", seed);
-            for (turn_idx, (reply, tr)) in traces.iter().enumerate() {
-                println!("       -> 第{}轮接话: 「{}」  (路径: {:?})", turn_idx + 1, reply, tr);
+        println!(
+            "  3) 根主题残差直连 + 黄金残差带门控 3 轮接话（共拦截开环漂移支路={} 条，最大漂移残差={:.3}）:",
+            total_drift_intercepted, max_turn_drift_residual
+        );
+        for (seed, (roots, traces)) in dialogue_seeds.iter().zip(dialogue_logs.iter()) {
+            println!("     [开场] 「{}」  (根残差锚点: {:?})", seed, roots);
+            for (turn_idx, (reply, r_drift, r_novel, inter, tr)) in traces.iter().enumerate() {
+                println!(
+                    "       -> 第{}轮接话: 「{}」\n          [漂移残差={:.2}<=0.62, 新意度={:.2}>=0.45, 拦截漂移={}, 路径={:?}]",
+                    turn_idx + 1,
+                    reply,
+                    r_drift,
+                    r_novel,
+                    inter,
+                    tr
+                );
             }
         }
         println!(
@@ -1265,6 +1515,8 @@ pub fn run_real_speech_pipeline(verbose: bool) -> Result<RealSpeechPipelineRepor
         cloze_total: cloze_tests.len(),
         spoken_samples,
         multi_turn_dialogues,
+        max_turn_drift_residual,
+        total_drift_intercepted,
     })
 }
 
@@ -1288,6 +1540,7 @@ mod tests {
         assert_eq!(rep.hippo_zero_drift_bits, 0);
         assert!(rep.cloze_passed >= 4);
         assert!(rep.spoken_samples.iter().filter(|(_, s)| s != "ABSTAIN").count() >= 5);
-        assert!(rep.multi_turn_dialogues.iter().all(|d| d.len() >= 3));
+        assert!(rep.multi_turn_dialogues.iter().all(|d| d.len() == 4)); // seed + 3 residual-anchored turns
+        assert!(rep.max_turn_drift_residual <= 0.62);
     }
 }

@@ -1542,6 +1542,11 @@ impl SlimHippocampus {
         &self.id_to_word
     }
 
+    /// Read-only access to the original text of room `room_id`.
+    pub fn room_text(&self, room_id: usize) -> Option<&str> {
+        self.rooms.get(room_id).map(|r| r.text.as_str())
+    }
+
     /// Document frequency (number of distinct rooms containing `wid`).
     #[allow(dead_code)]
     pub fn word_df(&self, wid: usize) -> usize {
