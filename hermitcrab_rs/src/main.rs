@@ -15,10 +15,15 @@ mod dialogue_teacher;
 mod domain_mining;
 mod engine;
 mod hermitcrab_v3_unified;
+mod hierarchy_cot_sim;
+mod hippocampus;
 mod human_onion;
 mod logic_bezier;
 mod math3d;
+mod matrix81_learning_sim;
 mod onion_3x9;
+mod real_speech_pipeline;
+mod relation_inference_sim;
 mod school_grade1;
 mod school_grade2;
 mod school_grade3;
@@ -936,6 +941,11 @@ fn main() {
         "test-dialogue" => dialogue_teacher::run_dialogue_teacher_verification(),
         "test-dialogue-v2" => dialogue_memory_v2::run_dialogue_v2_verification(),
         "test-unified" => hermitcrab_v3_unified::run_unified_v3_verification(),
+        "test-hippocampus" => hippocampus::run_hippocampus_verification(),
+        "test-relation-inference" => relation_inference_sim::run_inference_zone_simulation(true).map(|_| ()),
+        "test-hierarchy-cot" => hierarchy_cot_sim::run_hierarchy_cot_simulation(true).map(|_| ()),
+        "test-matrix81" => matrix81_learning_sim::run_matrix81_learning_simulation(true).map(|_| ()),
+        "test-real-speech" => real_speech_pipeline::run_real_speech_pipeline(true).map(|_| ()),
         "test-grade1" => school_grade1::run_grade1_school(),
         "test-grade2" => school_grade2::run_grade2_school(),
         "test-grade3" => school_grade3::run_grade3_school(),
