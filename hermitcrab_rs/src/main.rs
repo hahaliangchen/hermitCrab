@@ -11,6 +11,7 @@ mod breathing_v9;
 mod breathing_v10;
 mod breathing_v11;
 mod cross_clause_speaker;
+mod deep_multihop_qa_sim;
 mod dialogue_memory_v2;
 mod dialogue_teacher;
 mod domain_mining;
@@ -950,6 +951,7 @@ fn main() {
         "test-real-speech" => real_speech_pipeline::run_real_speech_pipeline(true).map(|_| ()),
         "test-speak-compose" => cross_clause_speaker::run_cross_clause_speaking_verification(true).map(|_| ()),
         "test-qa-reasoning" => qa_reasoning_sim::run_qa_reasoning_simulation(true).map(|_| ()),
+        "test-deep-qa" => deep_multihop_qa_sim::run_deep_multihop_qa_simulation(true).map(|_| ()),
         "test-grade1" => school_grade1::run_grade1_school(),
         "test-grade2" => school_grade2::run_grade2_school(),
         "test-grade3" => school_grade3::run_grade3_school(),
