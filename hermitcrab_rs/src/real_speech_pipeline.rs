@@ -549,7 +549,7 @@ fn discover_anonymous_r1_rooms(
     (groups, entropy_pruned, entropy_clean_words)
 }
 
-fn encode_real_sentence_81d(
+pub(crate) fn encode_real_sentence_81d(
     hippo: &SlimHippocampus,
     zone: &RelationInferenceZone,
     r1_nodes: &[NodeId],
@@ -598,7 +598,7 @@ fn encode_real_sentence_81d(
     (h, active)
 }
 
-fn score_sentence_by_carved_highways(
+pub(crate) fn score_sentence_by_carved_highways(
     hippo: &SlimHippocampus,
     zone: &RelationInferenceZone,
     r1_nodes: &[NodeId],
@@ -640,14 +640,14 @@ fn score_sentence_by_carved_highways(
 }
 
 /// Root-topic residual anchor state held across all turns of a multi-turn thought/dialogue loop.
-struct RootTopicResidual {
-    root_anchors: Vec<String>,
-    root_neighbor_bag: HashSet<String>,
-    root_h81: [f64; DIM_81],
+pub(crate) struct RootTopicResidual {
+    pub(crate) root_anchors: Vec<String>,
+    pub(crate) root_neighbor_bag: HashSet<String>,
+    pub(crate) root_h81: [f64; DIM_81],
 }
 
 impl RootTopicResidual {
-    fn capture(
+    pub(crate) fn capture(
         hippo: &SlimHippocampus,
         zone: &RelationInferenceZone,
         r1_nodes: &[NodeId],
@@ -705,7 +705,7 @@ impl RootTopicResidual {
 
     /// Compute drift residual `r_drift ∈ [0, 1]` relative to the root topic:
     /// 0.0 = tightly anchored to root topic; 1.0 = completely drifted off-topic.
-    fn drift_residual(
+    pub(crate) fn drift_residual(
         &self,
         hippo: &SlimHippocampus,
         zone: &RelationInferenceZone,
@@ -983,6 +983,188 @@ fn speak_residual_guided_reply(
     } else {
         ("ABSTAIN".to_string(), 1.0, 0.0, intercepted_drift, vec!["黄金残差带内无合规候选".to_string()])
     }
+}
+
+/// Reusable frozen purified brain (Hippocampus + unsupervised R1 rooms + carved 3x3 highways,
+/// with the 81x81 learning workbench already shut down and discarded!).
+pub(crate) struct PurifiedSpeechBrain {
+    pub(crate) hippo: SlimHippocampus,
+    pub(crate) zone: RelationInferenceZone,
+    pub(crate) r1_nodes: Vec<NodeId>,
+    pub(crate) r1_rooms: Vec<RoomId>,
+    pub(crate) carved_all: BTreeMap<(usize, usize), Highway3x3>,
+    pub(crate) entropy_clean_words: HashSet<String>,
+}
+
+/// Build the purified 6th-grade brain (zero 81x81 retained after excavation!).
+pub(crate) fn build_purified_speech_brain() -> Result<PurifiedSpeechBrain, Box<dyn Error>> {
+    let yw_files = [
+        "data/china_textbook/yw_g1_1.txt",
+        "data/china_textbook/yw_g2_1.txt",
+        "data/china_textbook/yw_g3_1.txt",
+        "data/china_textbook/yw_g4_1.txt",
+        "data/china_textbook/yw_g4_2.txt",
+        "data/china_textbook/yw_g5_1.txt",
+        "data/china_textbook/yw_g5_2.txt",
+        "data/china_textbook/yw_g6_1.txt",
+        "data/china_textbook/yw_g6_2.txt",
+    ];
+    let sci_files = [
+        "data/china_textbook/sci_g1_1.txt",
+        "data/china_textbook/sci_g1_2.txt",
+        "data/china_textbook/sci_g2_1.txt",
+        "data/china_textbook/sci_g2_2.txt",
+        "data/china_textbook/sci_g3_1.txt",
+        "data/china_textbook/sci_g3_2.txt",
+        "data/china_textbook/sci_g4_1.txt",
+        "data/china_textbook/sci_g4_2.txt",
+        "data/china_textbook/sci_g5_1.txt",
+        "data/china_textbook/sci_g5_2.txt",
+        "data/china_textbook/sci_g6_1.txt",
+        "data/china_textbook/sci_g6_2.txt",
+    ];
+
+    let mut yw_sentences = Vec::new();
+    for f in yw_files {
+        yw_sentences.extend(extract_clean_sentences_from_textbook(f));
+    }
+    let mut sci_sentences = Vec::new();
+    for f in sci_files {
+        sci_sentences.extend(extract_clean_sentences_from_textbook(f));
+    }
+    let baike_sentences =
+        extract_clean_baike_sentences("data/chinese_open/baike_qa2019/baike_qa_train.json", 6500);
+    let commonsense_sentences = extract_clean_commonsense_sentences(
+        "data/chinese_open/commonsense/zh_commonsense_sft_15k.jsonl",
+        2500,
+    );
+
+    let mut corpus_sentences = Vec::with_capacity(
+        yw_sentences.len()
+            + sci_sentences.len()
+            + baike_sentences.len()
+            + commonsense_sentences.len(),
+    );
+    corpus_sentences.extend(yw_sentences.iter().cloned());
+    corpus_sentences.extend(sci_sentences.iter().cloned());
+    corpus_sentences.extend(baike_sentences.iter().cloned());
+    corpus_sentences.extend(commonsense_sentences.iter().cloned());
+
+    let all_refs: Vec<&str> = corpus_sentences.iter().map(String::as_str).collect();
+    let mut hippo = SlimHippocampus::from_corpus(all_refs.iter().copied(), 20261211);
+    hippo.rebuild_interface_index();
+
+    let (discovered_groups, _pruned, entropy_clean_words) =
+        discover_anonymous_r1_rooms(&hippo, &all_refs, MAX_R1_SLOTS);
+    let k_slots = discovered_groups.len();
+
+    let mut zone = RelationInferenceZone::new(20261211);
+    let mut r1_nodes = Vec::with_capacity(k_slots);
+    let mut r1_rooms = Vec::with_capacity(k_slots);
+
+    for (slot_idx, words) in discovered_groups.iter().enumerate() {
+        let rnode = zone.add_node(&format!("R1#{slot_idx}"), 1);
+        let member_ids: Vec<NodeId> = words.iter().map(|w| zone.add_node(w, 0)).collect();
+        let rid = zone.create_room(&format!("R1#{slot_idx}"), &member_ids);
+        zone.attach_decoder(rnode, rid);
+
+        let seed_wid = hippo
+            .vocab_words()
+            .iter()
+            .position(|w| w == &words[0])
+            .unwrap_or(0);
+        let mut ordered: Vec<(f64, NodeId)> = words
+            .iter()
+            .zip(member_ids.iter())
+            .map(|(w, &nid)| {
+                let wid = hippo
+                    .vocab_words()
+                    .iter()
+                    .position(|x| x == w)
+                    .unwrap_or(seed_wid);
+                let sim = if wid == seed_wid {
+                    1.0
+                } else {
+                    hippo.two_sided_fit(seed_wid, wid)
+                };
+                (sim, nid)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let n = ordered.len();
+        let samples: Vec<(f64, NodeId)> = ordered
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, nid))| {
+                let t = if n <= 1 {
+                    0.0
+                } else {
+                    -1.0 + 2.0 * (i as f64) / ((n - 1) as f64)
+                };
+                (t, nid)
+            })
+            .collect();
+        let _ = zone.micro_tune_room_quad(rnode, &samples, 160, 0.05)?;
+        zone.freeze_room(rid);
+        r1_nodes.push(rnode);
+        r1_rooms.push(rid);
+    }
+
+    let wave1_frames: Vec<([f64; DIM_81], Vec<usize>)> = yw_sentences
+        .iter()
+        .map(|s| encode_real_sentence_81d(&hippo, &zone, &r1_nodes, &r1_rooms, s))
+        .filter(|(_, act)| act.len() >= 2)
+        .collect();
+    let wave2_frames: Vec<([f64; DIM_81], Vec<usize>)> = sci_sentences
+        .iter()
+        .chain(baike_sentences.iter())
+        .chain(commonsense_sentences.iter())
+        .map(|s| encode_real_sentence_81d(&hippo, &zone, &r1_nodes, &r1_rooms, s))
+        .filter(|(_, act)| act.len() >= 2)
+        .collect();
+
+    let mut wb = Matrix81Workbench::new(k_slots);
+    for _ in 0..10 {
+        for (h, act) in &wave1_frames {
+            wb.train_frame(h, act, 0.025, 0.0004, false);
+        }
+    }
+    let (wave1_edges, _) = wb.excavate_blocks(0.16);
+    let mut carved_all: BTreeMap<(usize, usize), Highway3x3> = BTreeMap::new();
+    for &(dst, src, _bn, block) in &wave1_edges {
+        carved_all.insert(
+            (dst, src),
+            Highway3x3 {
+                src_room: r1_rooms[src],
+                dst_room: r1_rooms[dst],
+                w: block,
+            },
+        );
+    }
+    wb.reset();
+    for _ in 0..10 {
+        for (h, act) in &wave2_frames {
+            wb.train_frame(h, act, 0.025, 0.0004, false);
+        }
+    }
+    let (wave2_edges, _) = wb.excavate_blocks(0.16);
+    for &(dst, src, _bn, block) in &wave2_edges {
+        carved_all.entry((dst, src)).or_insert(Highway3x3 {
+            src_room: r1_rooms[src],
+            dst_room: r1_rooms[dst],
+            w: block,
+        });
+    }
+    drop(wb);
+
+    Ok(PurifiedSpeechBrain {
+        hippo,
+        zone,
+        r1_nodes,
+        r1_rooms,
+        carved_all,
+        entropy_clean_words,
+    })
 }
 
 #[allow(dead_code)]
