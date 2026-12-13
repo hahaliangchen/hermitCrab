@@ -1,0 +1,113 @@
+仅测试模块 recovery_after_rejection。行号对应 data/event_stories.txt，teacher 是提供两个对错反馈的另一行。
+seen 表示完整模式在剩余原文出现过。absent 表示至少一个目标后文模板已经完全消失。possible 仅表示各个读出均存在。
+fit_errors 是未能重建的局部原有模式数，survivors 是满足反馈的完整局部旧模式数。pool 和 hit 分别比较仅排除与更新向量后再排除。
+novel 统计反馈后新增、在可见原文和排除对照中均不存在的非空组合。scan 表示球面采样能否覆盖目标。patterns 为采样得到的非空且符合反馈的不同模式数。
+obstruction 是事后计算的不可行性下界，明显大于零说明单个单位向量无法同时满足读出要求。零表示未证明不可行。
+total 依次为案例、旧模式、缺模板、各读出存在、仅排除命中、更新后命中、新组合新增命中、拟合不全案例、产生新组合案例、对照池总数、更新池总数、新组合总数。
+
+geometry seed=31 line=35 scan=true patterns=77 obstruction=0.0000000
+recovery seed=31 line=35 teacher=48 mask=再次 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=16/20 novel=5 hit=true/true
+geometry seed=31 line=36 scan=false patterns=77 obstruction=0.1857332
+recovery seed=31 line=36 teacher=47 mask=再次 seen=false absent=false possible=true fit_errors=0 survivors=5 pool=16/20 novel=5 hit=false/false
+geometry seed=31 line=48 scan=true patterns=57 obstruction=0.0000000
+recovery seed=31 line=48 teacher=35 mask=再次 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=11/19 novel=11 hit=true/true
+recovery seed=31 line=3 teacher=16 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=6/11 novel=5 hit=false/false
+recovery seed=31 line=4 teacher=15 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/15 novel=6 hit=false/false
+recovery seed=31 line=16 teacher=3 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/15 novel=6 hit=false/false
+recovery seed=31 line=40 teacher=27 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=6/11 novel=5 hit=false/false
+geometry seed=31 line=7 scan=true patterns=95 obstruction=0.0000000
+recovery seed=31 line=7 teacher=20 mask=已经 seen=true absent=false possible=true fit_errors=2 survivors=5 pool=15/15 novel=2 hit=true/true
+geometry seed=31 line=44 scan=true patterns=56 obstruction=0.0000000
+recovery seed=31 line=44 teacher=31 mask=已经 seen=true absent=false possible=true fit_errors=2 survivors=5 pool=12/13 novel=2 hit=true/true
+recovery seed=31 line=5 teacher=18 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/15 novel=6 hit=false/false
+recovery seed=31 line=17 teacher=6 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/15 novel=6 hit=false/false
+recovery seed=31 line=18 teacher=5 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=6/11 novel=5 hit=false/false
+recovery seed=31 line=9 teacher=22 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=7/13 novel=7 hit=false/false
+recovery seed=31 line=22 teacher=9 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=7/12 novel=6 hit=false/false
+recovery seed=31 line=33 teacher=46 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=7/13 novel=7 hit=false/false
+recovery seed=31 total=[15, 4, 10, 5, 4, 4, 0, 2, 15, 145, 218, 84]
+geometry seed=57 line=35 scan=true patterns=58 obstruction=0.0000000
+recovery seed=57 line=35 teacher=48 mask=再次 seen=true absent=false possible=true fit_errors=2 survivors=5 pool=11/14 novel=3 hit=true/true
+geometry seed=57 line=36 scan=false patterns=58 obstruction=0.1631333
+recovery seed=57 line=36 teacher=47 mask=再次 seen=false absent=false possible=true fit_errors=2 survivors=5 pool=11/14 novel=3 hit=false/false
+geometry seed=57 line=48 scan=true patterns=65 obstruction=0.0000000
+recovery seed=57 line=48 teacher=35 mask=再次 seen=true absent=false possible=true fit_errors=2 survivors=5 pool=11/14 novel=4 hit=true/true
+recovery seed=57 line=3 teacher=16 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=11/17 novel=6 hit=false/false
+recovery seed=57 line=4 teacher=15 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=11/17 novel=6 hit=false/false
+recovery seed=57 line=16 teacher=3 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=11/17 novel=6 hit=false/false
+recovery seed=57 line=40 teacher=27 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=11/17 novel=6 hit=false/false
+geometry seed=57 line=7 scan=true patterns=65 obstruction=0.0000000
+recovery seed=57 line=7 teacher=20 mask=已经 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=14/16 novel=4 hit=true/true
+geometry seed=57 line=44 scan=true patterns=81 obstruction=0.0000000
+recovery seed=57 line=44 teacher=31 mask=已经 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=13/15 novel=2 hit=true/true
+recovery seed=57 line=5 teacher=18 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=11/17 novel=6 hit=false/false
+recovery seed=57 line=17 teacher=6 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=11/17 novel=6 hit=false/false
+recovery seed=57 line=18 teacher=5 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=11/17 novel=6 hit=false/false
+recovery seed=57 line=9 teacher=22 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=13/16 novel=3 hit=false/false
+recovery seed=57 line=22 teacher=9 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=15/15 novel=3 hit=false/false
+recovery seed=57 line=33 teacher=46 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=13/16 novel=3 hit=false/false
+recovery seed=57 total=[15, 4, 10, 5, 4, 4, 0, 3, 15, 178, 239, 67]
+geometry seed=101 line=35 scan=true patterns=83 obstruction=0.0000000
+recovery seed=101 line=35 teacher=48 mask=再次 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=10/14 novel=5 hit=true/true
+geometry seed=101 line=36 scan=true patterns=83 obstruction=0.0000000
+recovery seed=101 line=36 teacher=47 mask=再次 seen=false absent=false possible=true fit_errors=0 survivors=5 pool=10/14 novel=5 hit=false/false
+geometry seed=101 line=48 scan=true patterns=95 obstruction=0.0000000
+recovery seed=101 line=48 teacher=35 mask=再次 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=11/17 novel=8 hit=true/true
+recovery seed=101 line=3 teacher=16 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=10/13 novel=4 hit=false/false
+recovery seed=101 line=4 teacher=15 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/13 novel=5 hit=false/false
+recovery seed=101 line=16 teacher=3 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/13 novel=5 hit=false/false
+recovery seed=101 line=40 teacher=27 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=10/13 novel=4 hit=false/false
+geometry seed=101 line=7 scan=true patterns=75 obstruction=0.0000000
+recovery seed=101 line=7 teacher=20 mask=已经 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=11/13 novel=3 hit=true/true
+geometry seed=101 line=44 scan=true patterns=89 obstruction=0.0000000
+recovery seed=101 line=44 teacher=31 mask=已经 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=15/15 novel=3 hit=true/true
+recovery seed=101 line=5 teacher=18 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/12 novel=4 hit=false/false
+recovery seed=101 line=17 teacher=6 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/12 novel=4 hit=false/false
+recovery seed=101 line=18 teacher=5 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=10/14 novel=5 hit=false/false
+recovery seed=101 line=9 teacher=22 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=8/14 novel=8 hit=false/false
+recovery seed=101 line=22 teacher=9 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=10/15 novel=5 hit=false/false
+recovery seed=101 line=33 teacher=46 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=8/14 novel=8 hit=false/false
+recovery seed=101 total=[15, 4, 10, 5, 4, 4, 0, 0, 15, 149, 206, 76]
+geometry seed=2048 line=35 scan=true patterns=74 obstruction=0.0000000
+recovery seed=2048 line=35 teacher=48 mask=再次 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=12/15 novel=4 hit=true/true
+geometry seed=2048 line=36 scan=false patterns=74 obstruction=0.2939628
+recovery seed=2048 line=36 teacher=47 mask=再次 seen=false absent=false possible=true fit_errors=0 survivors=5 pool=12/15 novel=4 hit=false/false
+geometry seed=2048 line=48 scan=true patterns=77 obstruction=0.0000000
+recovery seed=2048 line=48 teacher=35 mask=再次 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=14/17 novel=7 hit=true/false
+recovery seed=2048 line=3 teacher=16 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/13 novel=4 hit=false/false
+recovery seed=2048 line=4 teacher=15 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=7/11 novel=4 hit=false/false
+recovery seed=2048 line=16 teacher=3 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=7/11 novel=4 hit=false/false
+recovery seed=2048 line=40 teacher=27 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/13 novel=4 hit=false/false
+geometry seed=2048 line=7 scan=true patterns=83 obstruction=0.0000000
+recovery seed=2048 line=7 teacher=20 mask=已经 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=16/19 novel=7 hit=true/true
+geometry seed=2048 line=44 scan=true patterns=63 obstruction=0.0000000
+recovery seed=2048 line=44 teacher=31 mask=已经 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=11/16 novel=6 hit=true/true
+recovery seed=2048 line=5 teacher=18 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=7/11 novel=4 hit=false/false
+recovery seed=2048 line=17 teacher=6 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=7/11 novel=4 hit=false/false
+recovery seed=2048 line=18 teacher=5 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/13 novel=4 hit=false/false
+recovery seed=2048 line=9 teacher=22 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=13/16 novel=3 hit=false/false
+recovery seed=2048 line=22 teacher=9 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/12 novel=3 hit=false/false
+recovery seed=2048 line=33 teacher=46 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=13/16 novel=3 hit=false/false
+recovery seed=2048 total=[15, 4, 10, 5, 4, 3, 0, 0, 15, 155, 209, 65]
+geometry seed=20261213 line=35 scan=true patterns=69 obstruction=0.0000000
+recovery seed=20261213 line=35 teacher=48 mask=再次 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=15/17 novel=5 hit=true/false
+geometry seed=20261213 line=36 scan=false patterns=69 obstruction=0.2374264
+recovery seed=20261213 line=36 teacher=47 mask=再次 seen=false absent=false possible=true fit_errors=0 survivors=5 pool=15/17 novel=5 hit=false/false
+geometry seed=20261213 line=48 scan=true patterns=75 obstruction=0.0000000
+recovery seed=20261213 line=48 teacher=35 mask=再次 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=12/17 novel=8 hit=true/true
+recovery seed=20261213 line=3 teacher=16 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=12/17 novel=6 hit=false/false
+recovery seed=20261213 line=4 teacher=15 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/12 novel=4 hit=false/false
+recovery seed=20261213 line=16 teacher=3 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/12 novel=4 hit=false/false
+recovery seed=20261213 line=40 teacher=27 mask=准备 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=12/17 novel=6 hit=false/false
+geometry seed=20261213 line=7 scan=true patterns=71 obstruction=0.0000000
+recovery seed=20261213 line=7 teacher=20 mask=已经 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=15/16 novel=1 hit=true/true
+geometry seed=20261213 line=44 scan=true patterns=82 obstruction=0.0000000
+recovery seed=20261213 line=44 teacher=31 mask=已经 seen=true absent=false possible=true fit_errors=0 survivors=5 pool=15/18 novel=3 hit=true/true
+recovery seed=20261213 line=5 teacher=18 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/13 novel=5 hit=false/false
+recovery seed=20261213 line=17 teacher=6 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=9/13 novel=5 hit=false/false
+recovery seed=20261213 line=18 teacher=5 mask=正在 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=12/16 novel=5 hit=false/false
+recovery seed=20261213 line=9 teacher=22 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=8/13 novel=5 hit=false/false
+recovery seed=20261213 line=22 teacher=9 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=7/12 novel=5 hit=false/false
+recovery seed=20261213 line=33 teacher=46 mask=没有 seen=false absent=true possible=false fit_errors=0 survivors=2 pool=8/13 novel=5 hit=false/false
+recovery seed=20261213 total=[15, 4, 10, 5, 4, 3, 0, 0, 15, 167, 223, 72]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 151 filtered out; finished in 40.91s

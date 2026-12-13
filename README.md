@@ -1,5 +1,9 @@
 # BERT Simple（三维关系与动态 Q/K 实验版）
 
+[训练与开发交接](docs/TRAIN_SCHOOL_HANDOFF.md)收录构建、训练、复试命令和代码入口，以及下一轮验证步骤。[整题课堂实验](data/grade1_qa/CLASSROOM.md)记录老师批改、另例追问和迁移的对照结果。
+
+**当前寄居蟹训练主线**　[模型架构、逐层反哺与 V 型冲突分房](docs/HERMITCRAB_TRAIN_SCHOOL_ARCHITECTURE.md)覆盖 `train-school` 的实现、验证条件、已知边界和复现实验。修改训练入口前请同时阅读 [AGENTS.md](AGENTS.md)。
+
 ### 核心架构思想与设计哲学（必读）
 📖 **[认知双系统与稀疏流形门控：HermitCrab 设计思想与对话精粹](DESIGN_PHILOSOPHY_AND_COGNITIVE_ARCHITECTURE.md)**  
 详细阐述了 System 1 语感习惯与 System 2 18 维流形推理的认知解耦、全注意力的“勤奋假象”、过拟合本源与内嵌式 If-Else 稀疏门控机制。

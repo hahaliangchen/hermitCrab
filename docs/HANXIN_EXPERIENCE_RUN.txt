@@ -1,0 +1,197 @@
+seed 31 历史 96 形态 12 方向 10
+  复盘 ["韩信", "由", "刘邦", "任命", "为", "大将军"] 初答 {4: 2, 9: 2, 13: 0, 14: 0} 对错 {4: false, 9: true, 13: true, 14: true} 形态历史 0 可行方案 1
+    调度 [Field(14), Field(13), Field(4), Field(9), H(4, 0), H(4, 2), G(0, 1), Field(0), Field(1), Field(2), Field(3), Field(5), Field(6), Field(7), Field(8), Field(10), Field(11), Field(12), Field(15), Field(16), H(4, 1)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(5), Field(6), Field(7), Field(8), Field(10), Field(11), Field(12), Field(15), Field(16), H(4, 1)}
+    提交 刘邦接过新印 false 首路 Claim { at: 2, via: {Field(4), Field(9)}, local: false } 隔离 None
+    提交 刘邦签发了任命书 true 首路 Claim { at: 2, via: {Field(4), Field(9)}, local: false } 隔离 Some(Claim { at: 2, via: {Field(13), H(4, 0)}, local: false })
+    提交 仪式结束了 true 首路 Claim { at: 0, via: {Field(13)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(4), H(4, 0)}, local: false })
+    提交 名册换了人 true 首路 Claim { at: 0, via: {Field(14)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(13), H(4, 2), G(0, 1)}, local: false })
+      Substitute(1, "被") 历史 [30, 35] 保留单元 {Field(4), Field(9), Field(13), Field(14)} 新启用 {}
+        □接过新印 词位 Some(2) → 0 原依赖 {Field(4), Field(9)} 成功依赖 {Field(4), Field(9)} 共有 2 试算依赖 {Field(4), Field(9)}
+    复答 {4: 0, 9: 2, 13: 0, 14: 0} 整题 true 可复用变化 [Transition { past: {30, 35}, changed: {Field(4), Field(9)} }]
+  复盘 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 初答 {} 对错 {} 形态历史 0 可行方案 6
+    调度 [Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)}
+  第5题 初答 {"仪式结束了", "刘邦接过新印", "刘邦签发了任命书", "名册换了人"} 自改 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"}) 留出 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"})
+    单词差异对照 韩信把刘邦任命为大将军 后文相同 false
+    盲迁移 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 竞争方案 6 试算 Substitute(3, "任命") 旧证据 {30, 35} 新证据 [30, 35]
+    撤掉题5纠错后题6选择改变
+  第6题 初答 {} 自改 None 留出 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"})
+    单词差异对照 韩信被刘邦误认为大将军 后文相同 false
+seed 31 经验前 整题 4 后文 19 多报 1 纠正 0 误改 0
+  经验前通过 [1, 2, 3, 4]
+seed 31 原题复盘 整题 5 后文 20 多报 0 纠正 1 误改 0
+  原题复盘通过 [1, 2, 3, 4, 5]
+seed 31 仅旧成功史 整题 5 后文 20 多报 0 纠正 1 误改 0
+  仅旧成功史通过 [1, 2, 3, 4, 5]
+seed 31 仅变化单元 整题 5 后文 20 多报 0 纠正 1 误改 0
+  仅变化单元通过 [1, 2, 3, 4, 5]
+seed 31 仅共同案例 整题 6 后文 24 多报 0 纠正 2 误改 0
+  仅共同案例通过 [1, 2, 3, 4, 5, 6]
+seed 31 留一题 整题 6 后文 24 多报 0 纠正 2 误改 0
+  留一题通过 [1, 2, 3, 4, 5, 6]
+seed 31 仅前题 整题 6 后文 24 多报 0 纠正 2 误改 0
+  仅前题通过 [1, 2, 3, 4, 5, 6]
+seed 31 复盘和迁移 整题 6 后文 24 多报 0 纠正 2 误改 0
+  复盘和迁移通过 [1, 2, 3, 4, 5, 6]
+seed 31 常规迁移 整题 30 后文 120 多报 0 纠正 0 误改 0
+
+seed 57 历史 96 形态 12 方向 10
+  复盘 ["刘邦", "正在", "将", "韩信", "任命", "为", "大将军"] 初答 {1: 0, 11: 0, 14: 0, 16: 3} 对错 {1: false, 11: true, 14: true, 16: false} 形态历史 4 可行方案 1
+    调度 [Field(11), Field(16), Field(14), Field(1), H(0, 0), G(0, 0), Field(0), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(12), Field(13), Field(15)] 暂停 {Field(0), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(12), Field(13), Field(15)}
+    提交 刘邦在台下听令 false 首路 Claim { at: 0, via: {Field(1)}, local: false } 隔离 Some(Claim { at: 6, via: {Field(11), H(0, 0)}, local: false })
+    提交 仪式正在进行 true 首路 Claim { at: 0, via: {Field(11)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(16), H(0, 0)}, local: false })
+    提交 名册还是原样 true 首路 Claim { at: 0, via: {Field(14)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(11), H(0, 0), G(0, 0)}, local: false })
+    提交 韩信宣读任命书 false 首路 Claim { at: 3, via: {Field(16)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(11), H(0, 0)}, local: false })
+      Drop(1) 历史 [1, 7, 36, 44, 52, 64, 67, 74] 保留单元 {} 新启用 {Field(3), Field(8), Field(12), Field(13)}
+        □接过新印 词位 None → 3 原依赖 {} 成功依赖 {Field(3), Field(8)} 共有 0 试算依赖 {Field(3), Field(8)}
+        □签发了任命书 词位 None → 0 原依赖 {} 成功依赖 {Field(3), Field(8)} 共有 0 试算依赖 {Field(3), Field(8)}
+        仪式结束了 词位 None → 0 原依赖 {} 成功依赖 {Field(12)} 共有 0 试算依赖 {Field(12)}
+        名册换了人 词位 None → 0 原依赖 {} 成功依赖 {Field(13)} 共有 0 试算依赖 {Field(13)}
+      Drop(4) 历史 [27, 33, 63, 84] 保留单元 {Field(1), Field(11), Field(14), Field(16)} 新启用 {}
+        □在台下听令 词位 Some(0) → 3 原依赖 {Field(1)} 成功依赖 {Field(1)} 共有 1 试算依赖 {Field(1)}
+        □宣读任命书 词位 Some(3) → 0 原依赖 {Field(16)} 成功依赖 {Field(16)} 共有 1 试算依赖 {Field(16)}
+      Drop(6) 历史 [27, 33, 63, 84] 保留单元 {Field(11), Field(14), H(0, 0)} 新启用 {}
+        □在台下听令 词位 Some(0) → 3 原依赖 {Field(1)} 成功依赖 {Field(1)} 共有 1 试算依赖 {Field(11), H(0, 0)}
+        □宣读任命书 词位 Some(3) → 0 原依赖 {Field(16)} 成功依赖 {Field(16)} 共有 1 试算依赖 {Field(11), H(0, 0)}
+    复答 {1: 3, 11: 0, 14: 0, 16: 0} 整题 true 可复用变化 [Transition { past: {27, 33, 63, 84}, changed: {Field(1), Field(16)} }, Transition { past: {27, 33, 63, 84}, changed: {Field(11), H(0, 0)} }]
+  复盘 ["韩信", "由", "刘邦", "任命", "为", "大将军"] 初答 {8: 2, 12: 0, 13: 0} 对错 {8: true, 12: true, 13: true} 形态历史 0 可行方案 1
+    调度 [Field(12), Field(13), H(4, 0), H(4, 2), G(0, 1), Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(14), Field(15), Field(16), H(4, 1)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(14), Field(15), Field(16), H(4, 1)}
+    提交 刘邦签发了任命书 true 首路 Claim { at: 2, via: {Field(12), H(4, 0)}, local: false } 隔离 None
+    提交 仪式结束了 true 首路 Claim { at: 0, via: {Field(12)}, local: false } 隔离 None
+    提交 名册换了人 true 首路 Claim { at: 0, via: {Field(13)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(12), H(4, 2), G(0, 1)}, local: false })
+      Substitute(1, "被") 历史 [30, 35] 保留单元 {Field(12), Field(13)} 新启用 {Field(3), Field(8)}
+        □接过新印 词位 None → 0 原依赖 {} 成功依赖 {Field(3), Field(8)} 共有 0 试算依赖 {Field(3), Field(8)}
+    复答 {3: 0, 8: 2, 12: 0, 13: 0} 整题 true 可复用变化 [Transition { past: {30, 35}, changed: {Field(3), Field(8)} }]
+  复盘 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 初答 {} 对错 {} 形态历史 0 可行方案 5
+    调度 [Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)}
+  第1题 初答 {"仪式正在进行", "刘邦在台下听令", "名册还是原样", "韩信宣读任命书"} 自改 Some({"仪式正在进行", "刘邦宣读任命书", "名册还是原样", "韩信在台下听令"}) 留出 None
+  第5题 初答 {"仪式结束了", "刘邦签发了任命书", "名册换了人"} 自改 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"}) 留出 None
+    盲迁移 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 竞争方案 5 试算 Substitute(1, "正在") 旧证据 {27, 33, 63, 84} 新证据 [27, 33, 63, 84]
+    盲迁移 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 竞争方案 5 试算 Substitute(1, "正在") 旧证据 {27, 33, 63, 84} 新证据 [27, 33, 63, 84]
+    盲迁移 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 竞争方案 5 试算 Substitute(3, "任命") 旧证据 {30, 35} 新证据 [30, 35]
+    撤掉题1纠错后题6选择改变
+    撤掉题5纠错后题6选择改变
+  第6题 初答 {} 自改 None 留出 None
+seed 57 经验前 整题 3 后文 17 多报 2 纠正 0 误改 0
+  经验前通过 [2, 3, 4]
+seed 57 原题复盘 整题 5 后文 20 多报 0 纠正 2 误改 0
+  原题复盘通过 [1, 2, 3, 4, 5]
+seed 57 仅旧成功史 整题 3 后文 17 多报 2 纠正 0 误改 0
+  仅旧成功史通过 [2, 3, 4]
+seed 57 仅变化单元 整题 3 后文 17 多报 2 纠正 0 误改 0
+  仅变化单元通过 [2, 3, 4]
+seed 57 仅共同案例 整题 3 后文 17 多报 2 纠正 0 误改 0
+  仅共同案例通过 [2, 3, 4]
+seed 57 留一题 整题 3 后文 17 多报 2 纠正 0 误改 0
+  留一题通过 [2, 3, 4]
+seed 57 仅前题 整题 3 后文 17 多报 2 纠正 0 误改 0
+  仅前题通过 [2, 3, 4]
+seed 57 复盘和迁移 整题 5 后文 20 多报 0 纠正 2 误改 0
+  复盘和迁移通过 [1, 2, 3, 4, 5]
+seed 57 常规迁移 整题 30 后文 120 多报 0 纠正 0 误改 0
+
+seed 101 历史 96 形态 12 方向 10
+  复盘 ["韩信", "由", "刘邦", "任命", "为", "大将军"] 初答 {9: 0, 13: 0, 14: 0} 对错 {9: false, 13: true, 14: true} 形态历史 0 可行方案 1
+    调度 [Field(14), Field(13), Field(9), H(4, 0), H(4, 2), G(0, 1), Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(10), Field(11), Field(12), Field(15), Field(16), H(4, 1)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(10), Field(11), Field(12), Field(15), Field(16), H(4, 1)}
+    提交 韩信签发了任命书 false 首路 Claim { at: 0, via: {Field(9)}, local: false } 隔离 Some(Claim { at: 2, via: {Field(13), H(4, 0)}, local: false })
+    提交 仪式结束了 true 首路 Claim { at: 0, via: {Field(13)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(9), H(4, 0)}, local: false })
+    提交 名册换了人 true 首路 Claim { at: 0, via: {Field(14)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(13), H(4, 2), G(0, 1)}, local: false })
+      Substitute(1, "被") 历史 [30, 35] 保留单元 {Field(9), Field(13), Field(14)} 新启用 {Field(4)}
+        □接过新印 词位 None → 0 原依赖 {} 成功依赖 {Field(4), Field(9)} 共有 0 试算依赖 {Field(4), Field(9)}
+        □签发了任命书 词位 Some(0) → 2 原依赖 {Field(9)} 成功依赖 {Field(4), Field(9)} 共有 1 试算依赖 {Field(4), Field(9)}
+    复答 {4: 0, 9: 2, 13: 0, 14: 0} 整题 true 可复用变化 [Transition { past: {30, 35}, changed: {Field(4), Field(9)} }]
+  复盘 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 初答 {} 对错 {} 形态历史 0 可行方案 6
+    调度 [Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)}
+  第5题 初答 {"仪式结束了", "名册换了人", "韩信签发了任命书"} 自改 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"}) 留出 None
+    盲迁移 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 竞争方案 6 试算 Substitute(3, "任命") 旧证据 {30, 35} 新证据 [30, 35]
+    撤掉题5纠错后题6选择改变
+  第6题 初答 {} 自改 None 留出 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"})
+    单词差异对照 韩信被刘邦误认为大将军 后文相同 false
+seed 101 经验前 整题 4 后文 18 多报 1 纠正 0 误改 0
+  经验前通过 [1, 2, 3, 4]
+seed 101 原题复盘 整题 5 后文 20 多报 0 纠正 1 误改 0
+  原题复盘通过 [1, 2, 3, 4, 5]
+seed 101 仅旧成功史 整题 4 后文 18 多报 1 纠正 0 误改 0
+  仅旧成功史通过 [1, 2, 3, 4]
+seed 101 仅变化单元 整题 4 后文 18 多报 1 纠正 0 误改 0
+  仅变化单元通过 [1, 2, 3, 4]
+seed 101 仅共同案例 整题 5 后文 22 多报 1 纠正 1 误改 0
+  仅共同案例通过 [1, 2, 3, 4, 6]
+seed 101 留一题 整题 5 后文 22 多报 1 纠正 1 误改 0
+  留一题通过 [1, 2, 3, 4, 6]
+seed 101 仅前题 整题 5 后文 22 多报 1 纠正 1 误改 0
+  仅前题通过 [1, 2, 3, 4, 6]
+seed 101 复盘和迁移 整题 6 后文 24 多报 0 纠正 2 误改 0
+  复盘和迁移通过 [1, 2, 3, 4, 5, 6]
+seed 101 常规迁移 整题 30 后文 120 多报 0 纠正 0 误改 0
+
+seed 2048 历史 96 形态 12 方向 10
+  复盘 ["韩信", "由", "刘邦", "任命", "为", "大将军"] 初答 {4: 2, 9: 2, 13: 0, 14: 0} 对错 {4: false, 9: true, 13: true, 14: true} 形态历史 0 可行方案 1
+    调度 [Field(14), Field(13), Field(4), Field(9), H(4, 0), Field(0), Field(1), Field(2), Field(3), Field(5), Field(6), Field(7), Field(8), Field(10), Field(11), Field(12), Field(15), Field(16)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(5), Field(6), Field(7), Field(8), Field(10), Field(11), Field(12), Field(15), Field(16)}
+    提交 刘邦接过新印 false 首路 Claim { at: 2, via: {Field(4), Field(9)}, local: false } 隔离 None
+    提交 刘邦签发了任命书 true 首路 Claim { at: 2, via: {Field(4), Field(9)}, local: false } 隔离 Some(Claim { at: 2, via: {Field(13), H(4, 0)}, local: false })
+    提交 仪式结束了 true 首路 Claim { at: 0, via: {Field(13)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(4), H(4, 0)}, local: false })
+    提交 名册换了人 true 首路 Claim { at: 0, via: {Field(14)}, local: false } 隔离 None
+      Substitute(1, "被") 历史 [30, 35] 保留单元 {Field(4), Field(9), Field(13), Field(14)} 新启用 {}
+        □接过新印 词位 Some(2) → 0 原依赖 {Field(4), Field(9)} 成功依赖 {Field(4), Field(9)} 共有 2 试算依赖 {Field(4), Field(9)}
+    复答 {4: 0, 9: 2, 13: 0, 14: 0} 整题 true 可复用变化 [Transition { past: {30, 35}, changed: {Field(4), Field(9)} }]
+  复盘 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 初答 {} 对错 {} 形态历史 0 可行方案 3
+    调度 [Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)}
+  第5题 初答 {"仪式结束了", "刘邦接过新印", "刘邦签发了任命书", "名册换了人"} 自改 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"}) 留出 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"})
+    单词差异对照 韩信把刘邦任命为大将军 后文相同 false
+    盲迁移 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 竞争方案 3 试算 Substitute(3, "任命") 旧证据 {30, 35} 新证据 [30, 35]
+    撤掉题5纠错后题6选择改变
+  第6题 初答 {} 自改 None 留出 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"})
+    单词差异对照 韩信被刘邦误认为大将军 后文相同 false
+seed 2048 经验前 整题 4 后文 19 多报 1 纠正 0 误改 0
+  经验前通过 [1, 2, 3, 4]
+seed 2048 原题复盘 整题 5 后文 20 多报 0 纠正 1 误改 0
+  原题复盘通过 [1, 2, 3, 4, 5]
+seed 2048 仅旧成功史 整题 5 后文 20 多报 0 纠正 1 误改 0
+  仅旧成功史通过 [1, 2, 3, 4, 5]
+seed 2048 仅变化单元 整题 5 后文 20 多报 0 纠正 1 误改 0
+  仅变化单元通过 [1, 2, 3, 4, 5]
+seed 2048 仅共同案例 整题 6 后文 24 多报 0 纠正 2 误改 0
+  仅共同案例通过 [1, 2, 3, 4, 5, 6]
+seed 2048 留一题 整题 6 后文 24 多报 0 纠正 2 误改 0
+  留一题通过 [1, 2, 3, 4, 5, 6]
+seed 2048 仅前题 整题 6 后文 24 多报 0 纠正 2 误改 0
+  仅前题通过 [1, 2, 3, 4, 5, 6]
+seed 2048 复盘和迁移 整题 6 后文 24 多报 0 纠正 2 误改 0
+  复盘和迁移通过 [1, 2, 3, 4, 5, 6]
+seed 2048 常规迁移 整题 30 后文 120 多报 0 纠正 0 误改 0
+
+seed 20261213 历史 96 形态 12 方向 10
+  复盘 ["韩信", "由", "刘邦", "任命", "为", "大将军"] 初答 {4: 2, 9: 2, 13: 0, 16: 0} 对错 {4: false, 9: true, 13: true, 16: true} 形态历史 0 可行方案 1
+    调度 [Field(16), Field(13), Field(9), Field(4), H(4, 0), H(4, 2), G(0, 1), Field(0), Field(1), Field(2), Field(3), Field(5), Field(6), Field(7), Field(8), Field(10), Field(11), Field(12), Field(14), Field(15), H(4, 1)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(5), Field(6), Field(7), Field(8), Field(10), Field(11), Field(12), Field(14), Field(15), H(4, 1)}
+    提交 刘邦接过新印 false 首路 Claim { at: 2, via: {Field(4), Field(9)}, local: false } 隔离 None
+    提交 刘邦签发了任命书 true 首路 Claim { at: 2, via: {Field(4), Field(9)}, local: false } 隔离 Some(Claim { at: 2, via: {Field(13), H(4, 0)}, local: false })
+    提交 仪式结束了 true 首路 Claim { at: 0, via: {Field(13)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(9), H(4, 0)}, local: false })
+    提交 名册换了人 true 首路 Claim { at: 0, via: {Field(16)}, local: false } 隔离 Some(Claim { at: 0, via: {Field(13), H(4, 2), G(0, 1)}, local: false })
+      Substitute(1, "被") 历史 [30, 35] 保留单元 {Field(4), Field(9), Field(13), Field(16)} 新启用 {}
+        □接过新印 词位 Some(2) → 0 原依赖 {Field(4), Field(9)} 成功依赖 {Field(4), Field(9)} 共有 2 试算依赖 {Field(4), Field(9)}
+    复答 {4: 0, 9: 2, 13: 0, 16: 0} 整题 true 可复用变化 [Transition { past: {30, 35}, changed: {Field(4), Field(9)} }]
+  复盘 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 初答 {} 对错 {} 形态历史 0 可行方案 5
+    调度 [Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)] 暂停 {Field(0), Field(1), Field(2), Field(3), Field(4), Field(5), Field(6), Field(7), Field(8), Field(9), Field(10), Field(11), Field(12), Field(13), Field(14), Field(15), Field(16)}
+  第5题 初答 {"仪式结束了", "刘邦接过新印", "刘邦签发了任命书", "名册换了人"} 自改 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"}) 留出 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"})
+    单词差异对照 韩信把刘邦任命为大将军 后文相同 false
+    盲迁移 ["韩信", "被", "刘邦", "提拔", "为", "大将军"] 竞争方案 5 试算 Substitute(3, "任命") 旧证据 {30, 35} 新证据 [30, 35]
+    撤掉题5纠错后题6选择改变
+  第6题 初答 {} 自改 None 留出 Some({"仪式结束了", "刘邦签发了任命书", "名册换了人", "韩信接过新印"})
+    单词差异对照 韩信被刘邦误认为大将军 后文相同 false
+seed 20261213 经验前 整题 4 后文 19 多报 1 纠正 0 误改 0
+  经验前通过 [1, 2, 3, 4]
+seed 20261213 原题复盘 整题 5 后文 20 多报 0 纠正 1 误改 0
+  原题复盘通过 [1, 2, 3, 4, 5]
+seed 20261213 仅旧成功史 整题 5 后文 20 多报 0 纠正 1 误改 0
+  仅旧成功史通过 [1, 2, 3, 4, 5]
+seed 20261213 仅变化单元 整题 5 后文 20 多报 0 纠正 1 误改 0
+  仅变化单元通过 [1, 2, 3, 4, 5]
+seed 20261213 仅共同案例 整题 6 后文 24 多报 0 纠正 2 误改 0
+  仅共同案例通过 [1, 2, 3, 4, 5, 6]
+seed 20261213 留一题 整题 6 后文 24 多报 0 纠正 2 误改 0
+  留一题通过 [1, 2, 3, 4, 5, 6]
+seed 20261213 仅前题 整题 6 后文 24 多报 0 纠正 2 误改 0
+  仅前题通过 [1, 2, 3, 4, 5, 6]
+seed 20261213 复盘和迁移 整题 6 后文 24 多报 0 纠正 2 误改 0
+  复盘和迁移通过 [1, 2, 3, 4, 5, 6]
+seed 20261213 常规迁移 整题 30 后文 120 多报 0 纠正 0 误改 0
