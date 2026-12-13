@@ -1,0 +1,1006 @@
+//! First reading exercise. Each original sentence in the open passage is a
+//! candidate. Reuse the existing 81x81 switch, including its refusal threshold.
+//! No lesson ID, sentence number, teacher rationale or task type is a feature.
+use super::*;
+use std::path::Path;
+mod bidirectional;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Table<const N: usize> = Vec<[String; N]>;
+type Lessons = BTreeMap<String, Vec<String>>;
+
+fn load<const N: usize>(name: &str) -> Result<Table<N>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../data/grade1_qa")
+        .join(format!("{name}.tsv"));
+    let raw = std::fs::read_to_string(&path)?;
+    let mut rows = Vec::new();
+    for (i, line) in raw.lines().enumerate() {
+        let row: Vec<_> = line.split('\t').map(str::to_owned).collect();
+        if row.len() != N || row.iter().any(|s| s.trim().is_empty()) {
+            return Err(format!(
+                "{} line {} expects {N} nonempty columns",
+                path.display(),
+                i + 1
+            )
+            .into());
+        }
+        rows.push(row.try_into().unwrap());
+    }
+    if rows.is_empty() {
+        return Err(format!("empty {name}").into());
+    }
+    Ok(rows)
+}
+
+fn lessons(name: &str) -> Result<Lessons> {
+    let mut out = Lessons::new();
+    for [title, text] in load(name)? {
+        let parts: Vec<_> = text.split_inclusive('。').map(str::to_owned).collect();
+        if !text.ends_with('。')
+            || parts.len() < 2
+            || parts.iter().collect::<BTreeSet<_>>().len() != parts.len()
+            || out.insert(title.clone(), parts).is_some()
+        {
+            return Err(format!("invalid or duplicate reading {title}").into());
+        }
+    }
+    Ok(out)
+}
+
+// Only the training answer text determines membership. Ensure that every
+// answer can actually be expressed by the local readout, without a lexicon
+// for synonyms or a hidden annotation of which relationship to follow.
+fn labels(passage: &[String], answer: &str) -> Result<Vec<bool>> {
+    let mut remaining = answer;
+    let bits: Vec<_> = passage
+        .iter()
+        .map(|s| {
+            if let Some(tail) = remaining.strip_prefix(s) {
+                remaining = tail;
+                true
+            } else {
+                false
+            }
+        })
+        .collect();
+    if !remaining.is_empty() || answer.is_empty() {
+        return Err(format!("unreadable answer {answer}").into());
+    }
+    Ok(bits)
+}
+
+struct Reader {
+    silent: Option<bidirectional::seminar::Student>,
+    student: Option<bidirectional::seminar::Student>,
+    primer: Option<Box<Reader>>,
+    memory: SlimHippocampus,
+    encoder: Encoder,
+    switch: Field,
+    cycle: Option<bidirectional::Loop>,
+    course: Option<known::Course>,
+    verbose: bool,
+    reread: bool,
+}
+
+// Different prompts are different observations. Repeating a character,
+// balancing practice or replaying the same question never increases support.
+fn curriculum<'a>(train: &'a [[String; 3]], memory: &SlimHippocampus) -> Result<Vec<Story<'a>>> {
+    let mut seen = BTreeMap::new();
+    let mut rows = Vec::new();
+    for [_, q, a] in train {
+        if let Some(old) = seen.insert(q, a) {
+            if old != a {
+                return Err(format!("ambiguous prompt {q}, include context in the prompt").into());
+            }
+            continue;
+        }
+        let mut parts = BTreeSet::new();
+        for phrase in a
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+        {
+            parts.insert(phrase);
+            // Keep what the first organ actually segmented. Do not turn
+            // every interior character of a learned word into a new task.
+            for unit in memory.segment_surface(phrase) {
+                let word = unit.as_str();
+                if let Some(at) = phrase.find(word) {
+                    parts.insert(&phrase[at..at + word.len()]);
+                }
+            }
+        }
+        rows.push(Story {
+            event: q,
+            rest: parts.into_iter().collect(),
+        });
+    }
+    Ok(rows)
+}
+
+fn annotate(tokens: &mut [Token], start: usize, reading: &known::Reading, sentence: &str) -> usize {
+    let mut count = 0;
+    let mut offset = 0;
+    for token in &mut tokens[start..] {
+        // Locate on the literal sentence. Never join across a discarded comma.
+        let Some(skip) = sentence[offset..].find(&token.text) else {
+            break;
+        };
+        offset += skip;
+        for (fragment, frame, axis) in &reading.tags {
+            // A phrase can cross segmentation boundaries. Keep its
+            // address at the occurrence where the phrase begins.
+            if token
+                .text
+                .char_indices()
+                .any(|(i, _)| sentence[offset + i..].starts_with(fragment))
+            {
+                token.prior.push((*frame, *axis));
+                count += 1;
+            }
+        }
+        offset += token.text.len();
+    }
+    count
+}
+
+// A prior course may propose extra operands, never training labels.
+// Keep its ids outside the new course's range and its evidence separate.
+fn prior_reading(
+    primer: Option<&Reader>,
+    course: Option<&known::Course>,
+    q: &str,
+    words: &[String],
+    passage: &[String],
+) -> Result<Option<known::Reading>> {
+    let (Some(old), Some(current)) = (primer.and_then(|p| p.course.as_ref()), course) else {
+        return Ok(None);
+    };
+    // Reuse the shared boundaries but project into the old reader's own rooms.
+    let opening = primer.and_then(|r| r.open(passage));
+    let mut reading = old.read_in(q, Some((words, opening.as_ref())))?;
+    for (_, frame, _) in &mut reading.tags {
+        *frame += current.frame_count();
+    }
+    Ok(Some(reading))
+}
+
+fn pair_in(
+    memory: &SlimHippocampus,
+    enc: &Encoder,
+    question: &str,
+    sentence: &str,
+    view: Option<&blocks::Opening>,
+) -> Result<Vec<Token>> {
+    let lex = view.map_or(&memory.lexicon, |v| &v.memory.lexicon);
+    let mut words = blocks::words(lex, question);
+    words.extend(blocks::words(lex, sentence));
+    if words.is_empty() || words.len() > MAX_SLOTS {
+        return Err(format!(
+            "{} slots for {question} {sentence}, cannot read without truncation",
+            words.len()
+        )
+        .into());
+    }
+    Ok(encode_row(enc, &words, view))
+}
+
+fn encode_row(enc: &Encoder, words: &[String], view: Option<&blocks::Opening>) -> Vec<Token> {
+    let mut tokens = enc.occurrences(words, false);
+    if let Some(book) = &enc.book {
+        for t in &mut tokens {
+            if let Some(v) = book.known.get(&t.text) {
+                t.grounded.extend_from_slice(v);
+            }
+        }
+    }
+    if let Some(view) = view {
+        view.apply(&mut tokens);
+    }
+    tokens
+}
+
+// Each positive is paired once with each negative from the same question.
+// This changes practice frequency only. No duplicate is a new observation.
+fn schedule(bits: &[bool], balanced: bool) -> Vec<usize> {
+    let yes = bits.iter().filter(|&&b| b).count();
+    if !balanced || yes == 0 || yes == bits.len() {
+        return (0..bits.len()).collect();
+    }
+    bits.iter()
+        .enumerate()
+        .flat_map(|(i, &hit)| std::iter::repeat_n(i, if hit { bits.len() - yes } else { yes }))
+        .collect()
+}
+
+impl Reader {
+    fn learn(
+        read: &Lessons,
+        train: &[[String; 3]],
+        seed: u64,
+        balanced: bool,
+        keep_rounds_for: Option<usize>,
+        hops: usize,
+        audit: bool,
+        unified: bool,
+        feedback: bool,
+        primer: Option<Box<Reader>>,
+    ) -> Result<Self> {
+        let lines = read
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .chain(train.iter().map(|r| r[1].as_str()));
+        let memory = if unified {
+            blocks::memory(lines, seed, primer.as_ref().map(|r| &r.memory))
+        } else {
+            SlimHippocampus::from_corpus(lines, seed)
+        };
+        let snapshot = HippocampusPrefix::capture(&memory);
+        let course = unified
+            .then(|| known::Course::fit(&memory, &curriculum(train, &memory)?, seed))
+            .transpose()?
+            .map(|c| c.audited(audit));
+        // No tags, people or conclusions inherited from the Han Xin corpus.
+        let mut book = course.as_ref().and_then(known::Course::book);
+        if let (Some(b), Some(old)) = (
+            &mut book,
+            primer.as_ref().and_then(|p| p.encoder.book.as_ref()),
+        ) {
+            Arc::make_mut(b).inherit(old);
+        }
+        let encoder = Encoder {
+            book,
+            memory: course.as_ref().and_then(known::Course::index),
+            vocab: Default::default(),
+            contexts: Default::default(),
+            referents: Default::default(),
+            singletons: Default::default(),
+            prior: Default::default(),
+            inferred: Default::default(),
+            seed,
+            frozen: Vec::new(),
+            relay: false,
+        };
+        let stub = Story {
+            event: "",
+            rest: vec![],
+        };
+        let mut examples = Vec::new();
+        let mut targets = Vec::new();
+        let mut old_count = None;
+        for (idx, [title, q, a]) in train.iter().enumerate() {
+            if keep_rounds_for == Some(idx) {
+                old_count = Some(targets.len());
+            }
+            let passage = read
+                .get(title)
+                .ok_or_else(|| format!("unknown lesson {title}"))?;
+            let bits = labels(passage, a)?;
+            let opening = encoder
+                .book
+                .as_ref()
+                .and_then(|b| b.open(&memory, passage, seed));
+            let view = opening.as_ref();
+            let words = blocks::words(view.map_or(&memory.lexicon, |v| &v.memory.lexicon), q);
+            let reading = course
+                .as_ref()
+                .map(|c| c.read_in(q, Some((&words, view))))
+                .transpose()?;
+            let prior = prior_reading(primer.as_deref(), course.as_ref(), q, &words, passage)?;
+            let start = words.len();
+            for i in schedule(&bits, balanced) {
+                let mut tokens = pair_in(&memory, &encoder, q, &passage[i], view)?;
+                if let Some(r) = &reading {
+                    annotate(&mut tokens, start, r, &passage[i]);
+                }
+                if let Some(r) = &prior {
+                    annotate(&mut tokens, start, r, &passage[i]);
+                }
+                examples.push((tokens.clone(), tokens, &stub));
+                targets.push(bits[i]);
+            }
+        }
+        let count = targets.len();
+        let rounds = independent::switch_epochs(old_count.unwrap_or(count));
+        println!(
+            "每轮候选 {count} 其中应选 {} 最大练习轮数 {}",
+            targets.iter().filter(|&&b| b).count(),
+            rounds
+        );
+        let switch = independent::continue_switch(
+            &examples,
+            &encoder,
+            &targets,
+            seed,
+            rounds,
+            primer.as_ref().map(|r| &r.switch),
+        );
+        let mut reader = Self {
+            silent: None,
+            student: None,
+            primer,
+            memory,
+            encoder,
+            switch,
+            cycle: None,
+            course,
+            verbose: false,
+            reread: unified,
+        };
+        if hops > 0 {
+            reader.cycle = Some(bidirectional::Loop::fit(
+                &mut reader,
+                read,
+                train,
+                balanced,
+                rounds,
+                audit,
+                hops,
+                feedback && unified,
+            )?);
+        }
+        snapshot.verify(&reader.memory)?;
+        Ok(reader)
+    }
+    fn open(&self, passage: &[String]) -> Option<blocks::Opening> {
+        self.encoder
+            .book
+            .as_ref()?
+            .open(&self.memory, passage, self.encoder.seed)
+    }
+    fn answer(&self, passage: &[String], question: &str) -> Result<String> {
+        let mut out = String::new();
+        let view = self.open(passage);
+        for sentence in passage {
+            let tokens = pair_in(
+                &self.memory,
+                &self.encoder,
+                question,
+                sentence,
+                view.as_ref(),
+            )?;
+            if self.switch.predict(&tokens).is_some() {
+                out.push_str(sentence);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct Attempt {
+    silent: Option<String>,
+    original: Option<String>,
+    control: Option<(String, String)>,
+    answer: String,
+    swapped: String,
+}
+
+fn answer_all(model: &Reader, read: &Lessons, questions: &[[String; 2]]) -> Result<Vec<Attempt>> {
+    let mut by_title = BTreeMap::<&str, Vec<usize>>::new();
+    for (i, [title, _]) in questions.iter().enumerate() {
+        by_title.entry(title).or_default().push(i);
+    }
+    let mut attempts = Vec::new();
+    let mut cost = bidirectional::Cost::default();
+    cost.capture = model.student.is_some();
+    for [title, q] in questions {
+        let passage = read
+            .get(title)
+            .ok_or_else(|| format!("unknown lesson {title}"))?;
+        let mut answer = if let Some(cycle) = &model.cycle {
+            cycle.answer(model, passage, q, &mut cost)?
+        } else {
+            model.answer(passage, q)?
+        };
+        let silent = model
+            .silent
+            .as_ref()
+            .map(|s| s.apply(model, passage, q, cost.draft.as_ref().unwrap().clone()))
+            .transpose()?;
+        let original = if let Some(student) = &model.student {
+            let replay = student.apply(model, passage, q, cost.draft.take().unwrap())?;
+            Some(std::mem::replace(&mut answer, replay))
+        } else {
+            None
+        };
+        attempts.push(Attempt {
+            silent,
+            answer,
+            original,
+            control: cost.control.take(),
+            swapped: String::new(),
+        });
+    }
+    for group in by_title.values() {
+        if group.len() < 2 {
+            return Err("need two questions for rotation".into());
+        }
+        for (j, &i) in group.iter().enumerate() {
+            attempts[i].swapped = attempts[group[(j + 1) % group.len()]].answer.clone();
+        }
+    }
+    if model.cycle.is_some() {
+        cost.report();
+    }
+    Ok(attempts)
+}
+
+fn grade(
+    name: &str,
+    read: &Lessons,
+    qs: &[[String; 2]],
+    replies: &[Attempt],
+    key: &[[String; 3]],
+    verbose: bool,
+) -> Result<()> {
+    if qs.len() != key.len() || replies.len() != qs.len() {
+        return Err("incomplete grading key".into());
+    }
+    let (mut exact, mut rotated, mut changed, mut silent) = (0, 0, 0, 0);
+    let mut paired = [0usize; 5];
+    let mut outside = [0usize; 4];
+    let (mut correct, mut proposed, mut required) = (0, 0, 0);
+    for (([title, q], attempt), [book, prompt, gold]) in qs.iter().zip(replies).zip(key) {
+        if (title, q) != (book, prompt) {
+            return Err(format!("key does not match {q}").into());
+        }
+        let expected = labels(&read[title], gold)?;
+        let selected = if attempt.answer.is_empty() {
+            vec![false; expected.len()]
+        } else {
+            labels(&read[title], &attempt.answer)?
+        };
+        for (a, b) in selected.into_iter().zip(expected) {
+            correct += usize::from(a && b);
+            proposed += usize::from(a);
+            required += usize::from(b);
+        }
+        let dynamic = attempt.original.as_ref().unwrap_or(&attempt.answer);
+        if attempt.original.is_some() {
+            outside[0] += usize::from(dynamic == gold);
+            outside[1] += usize::from(dynamic != gold && &attempt.answer == gold);
+            outside[2] += usize::from(dynamic == gold && &attempt.answer != gold);
+            outside[3] += usize::from(dynamic != &attempt.answer);
+            if verbose && dynamic != &attempt.answer {
+                println!(
+                    "经验明细\t{name}\t{title}\t{q}\t{dynamic}\t{}\t{gold}",
+                    attempt.answer
+                );
+            }
+        }
+        if let Some((coarse, intact)) = &attempt.control {
+            paired[0] += usize::from(coarse == gold);
+            paired[1] += usize::from(intact == gold);
+            paired[2] += usize::from(coarse != gold && dynamic == gold);
+            paired[3] += usize::from(coarse == gold && dynamic != gold);
+            paired[4] += usize::from(intact != dynamic);
+            if verbose && (dynamic != coarse || dynamic != intact) {
+                println!(
+                    "对照明细\t{name}\t{title}\t{q}\t{coarse}\t{intact}\t{}\t{gold}",
+                    dynamic
+                );
+            }
+        }
+        silent += usize::from(attempt.answer.is_empty());
+        exact += usize::from(&attempt.answer == gold);
+        rotated += usize::from(&attempt.swapped == gold);
+        changed += usize::from(attempt.swapped != attempt.answer);
+        if verbose {
+            println!("{name}\t{title}\t{q}\t{}\t{gold}", attempt.answer);
+        }
+    }
+    let replay = replies.iter().all(|a| a.original.is_some());
+    if replies.iter().all(|a| a.silent.is_some()) {
+        let mut without = 0;
+        let mut changes = 0;
+        for (a, [_, _, gold]) in replies.iter().zip(key) {
+            let old = a.silent.as_ref().unwrap();
+            without += usize::from(old == gold);
+            changes += usize::from(old != &a.answer);
+        }
+        println!(
+            "问答对照 {name} 不问 {without} 追问 {exact} 总题 {} 改答 {changes}",
+            qs.len()
+        );
+    }
+    if replay {
+        println!(
+            "课堂对照 {name} 原答 {} 复用 {exact} 总题 {} 改对 {} 改错 {} 改答 {}",
+            outside[0],
+            qs.len(),
+            outside[1],
+            outside[2],
+            outside[3]
+        );
+    }
+    if replies.iter().all(|a| a.control.is_some()) {
+        let initial = if replay { outside[0] } else { exact };
+        println!("重读对照 {name} 初读 {} 同权重不拆 {} 动态 {initial} 总题 {} 改对 {} 改错 {} 分词改变提交 {}",paired[0],paired[1],qs.len(),paired[2],paired[3],paired[4]);
+    }
+    println!("{name} 整题 {exact}/{} 命中句 {correct} 提交 {proposed} 目标 {required} 空答 {silent} 轮换后整题 {rotated} 换问改变 {changed}",qs.len());
+    Ok(())
+}
+
+fn supplement(read: &mut Lessons, train: &mut Table<3>, with_questions: bool) -> Result<()> {
+    let extra = lessons("life/read")?;
+    if extra.keys().any(|t| read.contains_key(t)) {
+        return Err("duplicate supplemental lesson".into());
+    }
+    if with_questions {
+        let more = load::<3>("life/train")?;
+        for [title, _, a] in &more {
+            let passage = extra
+                .get(title)
+                .ok_or_else(|| format!("missing supplemental reading {title}"))?;
+            labels(passage, a)?;
+        }
+        train.extend(more);
+    }
+    read.extend(extra);
+    Ok(())
+}
+
+// Hold out every fourth passage in teaching order. The reserved text
+// and questions never enter mining, initial fitting or consolidation.
+fn classroom(
+    read: &Lessons,
+    train: &Table<3>,
+    split: bool,
+    reserve: bool,
+) -> (Lessons, Table<3>, Table<3>, Table<3>) {
+    if !split {
+        return (read.clone(), train.clone(), train.clone(), vec![]);
+    }
+    let mut titles = BTreeMap::new();
+    for [title, _, _] in train {
+        let next = titles.len();
+        titles.entry(title).or_insert(next % 4);
+    }
+    let (practice, lesson): (Table<3>, Table<3>) = train
+        .iter()
+        .cloned()
+        .partition(|[title, _, _]| titles[title] != 3);
+    let (practice, bank) = practice
+        .into_iter()
+        .partition(|[title, _, _]| !reserve || titles[title] != 2);
+    let mut book = read.clone();
+    book.retain(|title, _| {
+        titles
+            .get(title)
+            .is_none_or(|&i| i != 3 && (!reserve || i != 2))
+    });
+    (book, practice, lesson, bank)
+}
+
+pub(crate) fn run(args: &[String]) -> Result<()> {
+    let reserve = args.iter().any(|s| s == "--tutor-bank");
+    let split = reserve || args.iter().any(|s| s == "--tutor-split");
+    let tutor = split || args.iter().any(|s| s == "--tutor");
+    let verbose = args.iter().any(|s| s == "--show");
+    let balanced = args.iter().any(|s| s == "--balanced");
+    let reading = args.iter().any(|s| s == "--life-read");
+    let teaching = args.iter().any(|s| s == "--life-qa");
+    let check = args.iter().any(|s| s == "--check-context");
+    let keep = args.iter().any(|s| s == "--keep-rounds");
+    let primer = args.iter().any(|s| s == "--primer");
+    let reread = !args.iter().any(|s| s == "--no-reread");
+    let modes = args
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "--single" | "--one-hop" | "--bidirectional" | "--unified"
+            )
+        })
+        .count();
+    if modes > 1 {
+        return Err("choose one QA mode".into());
+    }
+    let hops = if args.iter().any(|s| s == "--one-hop") {
+        1
+    } else if args.iter().any(|s| s == "--single") {
+        0
+    } else {
+        2
+    };
+    let unified = modes == 0 || args.iter().any(|s| s == "--unified");
+    let audit = args.iter().any(|s| s == "--audit");
+    if tutor && (!unified || (split && keep)) {
+        return Err(
+            "whole-answer practice needs unified training and --tutor-split excludes --keep-rounds"
+                .into(),
+        );
+    }
+    if primer && !unified {
+        return Err("--primer needs unified training".into());
+    }
+    if audit && hops == 0 {
+        return Err("--audit needs a cross-sentence reader".into());
+    }
+    if keep && !teaching {
+        return Err("--keep-rounds requires --life-qa".into());
+    }
+    if reading && teaching {
+        return Err("choose either --life-read or --life-qa".into());
+    }
+    let seeds: Vec<u64> = args
+        .iter()
+        .filter(|s| {
+            !matches!(
+                s.as_str(),
+                "--show"
+                    | "--balanced"
+                    | "--life-read"
+                    | "--life-qa"
+                    | "--check-context"
+                    | "--keep-rounds"
+                    | "--bidirectional"
+                    | "--unified"
+                    | "--no-feedback"
+                    | "--no-reread"
+                    | "--tutor"
+                    | "--tutor-split"
+                    | "--tutor-bank"
+                    | "--primer"
+                    | "--single"
+                    | "--one-hop"
+                    | "--audit"
+            )
+        })
+        .map(|s| s.parse())
+        .collect::<std::result::Result<_, _>>()?;
+    let seeds = if seeds.is_empty() {
+        vec![31, 57, 101, 2048, 20261213]
+    } else {
+        seeds
+    };
+    let mut read = lessons("read")?;
+    println!("问答模式 统一训练 {unified} 跨句跳数 {hops} 全量核对 {audit}");
+    let mut train = load::<3>("train")?;
+    // The original practice score always uses exactly the same questions.
+    let original = train.len();
+    if reading || teaching {
+        supplement(&mut read, &mut train, teaching)?;
+    }
+    let practice: Vec<_> = train
+        .iter()
+        .map(|[t, q, _]| [t.clone(), q.clone()])
+        .collect();
+    for seed in seeds {
+        println!("seed {seed} 平衡练习 {balanced}");
+        let feedback = !args.iter().any(|s| s == "--no-feedback");
+        let first = if primer {
+            let book = lessons("primer/read")?;
+            let qa = load::<3>("primer/train")?;
+            println!("seed {seed} 启蒙 篇 {} 问答 {}", book.len(), qa.len());
+            let (intro, initial, drills, bank) = classroom(&book, &qa, split, reserve);
+            let mut first = Reader::learn(
+                &intro, &initial, seed, balanced, None, hops, audit, true, feedback, None,
+            )?;
+            first.reread = reread;
+            if tutor {
+                bidirectional::seminar::teach(&mut first, &book, &drills, &bank, verbose)?;
+            }
+            first.verbose = verbose;
+            let practice: Vec<_> = qa.iter().map(|[t, q, _]| [t.clone(), q.clone()]).collect();
+            let trained = answer_all(&first, &book, &practice)?;
+            let probe = lessons("primer/check_read")?;
+            let questions = load("primer/check")?;
+            let answers = answer_all(&first, &probe, &questions)?;
+            grade("启蒙练习", &book, &practice, &trained, &qa, verbose)?;
+            grade(
+                "启蒙新组合",
+                &probe,
+                &questions,
+                &answers,
+                &load("primer/check_key")?,
+                verbose,
+            )?;
+            println!("seed {seed} 一年级 阶段二");
+            Some(Box::new(first))
+        } else {
+            None
+        };
+        if reading || teaching {
+            println!("生活短读 总篇数 {} 总问答 {}", read.len(), train.len());
+        }
+        let (intro, initial, drills, bank) = classroom(&read, &train, split, reserve);
+        let mut model = Reader::learn(
+            &intro,
+            &initial,
+            seed,
+            balanced,
+            keep.then_some(original),
+            hops,
+            audit,
+            unified,
+            feedback,
+            first,
+        )?;
+        model.reread = unified && reread;
+        if tutor {
+            bidirectional::seminar::teach(&mut model, &read, &drills, &bank, verbose)?;
+        }
+        let fit = answer_all(&model, &read, &practice)?;
+        model.verbose = verbose;
+        let review = load("review")?;
+        let retest = answer_all(&model, &read, &review)?;
+        let unseen = lessons("new_read")?;
+        if unseen.keys().any(|t| read.contains_key(t)) {
+            return Err("overlapping lessons".into());
+        }
+        let transfer = load("transfer")?;
+        let exam = answer_all(&model, &unseen, &transfer)?;
+        let context = if check {
+            let texts = lessons("life/check_read")?;
+            let qs = load("life/check")?;
+            let answers = answer_all(&model, &texts, &qs)?;
+            Some((texts, qs, answers))
+        } else {
+            None
+        };
+        // The teacher opens the keys only after all predictions are final.
+        grade(
+            "训练",
+            &read,
+            &practice[..original],
+            &fit[..original],
+            &train[..original],
+            verbose,
+        )?;
+        if teaching {
+            grade(
+                "补课",
+                &read,
+                &practice[original..],
+                &fit[original..],
+                &train[original..],
+                verbose,
+            )?;
+        }
+        grade(
+            "同课",
+            &read,
+            &review,
+            &retest,
+            &load("teacher/review")?,
+            verbose,
+        )?;
+        grade(
+            "新课",
+            &unseen,
+            &transfer,
+            &exam,
+            &load("teacher/transfer")?,
+            verbose,
+        )?;
+        if let Some((texts, qs, answers)) = context {
+            grade(
+                "换位",
+                &texts,
+                &qs,
+                &answers,
+                &load("life/teacher/check")?,
+                verbose,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primer_has_independent_questions_and_extractable_answers() -> Result<()> {
+        let book = lessons("primer/read")?;
+        let qa = load::<3>("primer/train")?;
+        let prompts: BTreeSet<_> = qa.iter().map(|r| &r[1]).collect();
+        assert_eq!(prompts.len(), qa.len());
+        for [title, _, answer] in &qa {
+            let bits = labels(&book[title], answer)?;
+            assert!(bits.contains(&false));
+        }
+        for name in [
+            "primer/check",
+            "review",
+            "transfer",
+            "life/check",
+            "explain",
+        ] {
+            for [_, q] in load::<2>(name)? {
+                assert!(!prompts.contains(&q), "{q}");
+            }
+        }
+        for [_, q, _] in load::<3>("train")? {
+            assert!(!prompts.contains(&q));
+        }
+        let sentences: BTreeSet<_> = book.values().flatten().collect();
+        for name in ["primer/check_read", "read", "new_read", "life/check_read"] {
+            let other = lessons(name)?;
+            for s in other.values().flatten() {
+                assert!(!sentences.contains(s), "{s}");
+            }
+        }
+        let probe = lessons("primer/check_read")?;
+        let questions = load::<2>("primer/check")?;
+        let key = load::<3>("primer/check_key")?;
+        assert_eq!(questions.len(), key.len());
+        for ([t, q], [book, question, a]) in questions.iter().zip(&key) {
+            assert_eq!((t, q), (book, question));
+            labels(&probe[t], a)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "teacher follow-up on frozen primer readers; never train on probes"]
+    fn primer_follow_up() -> Result<()> {
+        let book = lessons("primer/read")?;
+        let qa = load::<3>("primer/train")?;
+        let texts = lessons("primer/follow_read")?;
+        let questions = load::<2>("primer/follow")?;
+        for seed in [31, 57, 101, 2048, 20261213] {
+            let reader = Reader::learn(&book, &qa, seed, false, None, 2, true, true, true, None)?;
+            let attempts = answer_all(&reader, &texts, &questions)?;
+            grade(
+                &format!("追测{seed}"),
+                &texts,
+                &questions,
+                &attempts,
+                &load("primer/follow_key")?,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_prompt_cannot_teach_itself_by_repetition() -> Result<()> {
+        let row = ["a", "x？", "日日。"].map(str::to_owned);
+        let mut data = vec![row.clone(), row];
+        let memory = SlimHippocampus::from_corpus(std::iter::empty(), 31);
+        let rows = curriculum(&data, &memory)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rest, ["日", "日日"]);
+        data[1][2] = "月。".into();
+        assert!(curriculum(&data, &memory).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_course_reads_only_local_material_and_keeps_operands_separate() -> Result<()> {
+        let data: Vec<_> = [
+            ("甲", "日月"),
+            ("乙", "日月"),
+            ("丙", "日月"),
+            ("丁", "日月"),
+            ("戊", "山川"),
+            ("己", "山川"),
+            ("庚", "山川"),
+            ("辛", "山川"),
+        ]
+        .into_iter()
+        .map(|(q, a)| ["课".into(), format!("{q}？"), format!("{a}。")])
+        .collect();
+        let memory = SlimHippocampus::from_corpus(data.iter().map(|r| r[1].as_str()), 31);
+        let course = known::Course::fit(&memory, &curriculum(&data, &memory)?, 31)?.audited(true);
+        let first = course.read(&data[0][1])?;
+        assert!(!first.tags.is_empty());
+        assert!(first.tags.iter().all(|(s, _, _)| data[0][2].contains(s)));
+        assert!(first.visited <= first.dense);
+        let _ = course.read("从未读过的问题？")?;
+        let again = course.read(&data[0][1])?;
+        assert_eq!(first.tags, again.tags);
+        assert_eq!(first.confirmed, again.confirmed);
+        assert_eq!(first.question, again.question);
+        Ok(())
+    }
+
+    #[test]
+    fn supplemental_practice_keeps_old_rows_and_excludes_tests() -> Result<()> {
+        let original = load::<3>("train")?;
+        let mut read_only = lessons("read")?;
+        let mut read_qa = read_only.clone();
+        let mut train = original.clone();
+        supplement(&mut read_only, &mut train, false)?;
+        assert_eq!(train, original);
+        supplement(&mut read_qa, &mut train, true)?;
+        assert_eq!(read_only, read_qa);
+        assert_eq!(&train[..original.len()], original.as_slice());
+        assert_eq!((read_qa.len(), train.len() - original.len()), (24, 24));
+        let prompts: BTreeSet<_> = train.iter().map(|r| &r[1]).collect();
+        assert_eq!(prompts.len(), train.len());
+        for name in ["review", "transfer", "explain", "life/check"] {
+            for [_, q] in load::<2>(name)? {
+                assert!(!prompts.contains(&q));
+            }
+        }
+        for book in [lessons("new_read")?, lessons("life/check_read")?] {
+            assert!(book.keys().all(|t| !read_qa.contains_key(t)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_probe_requires_opposite_decisions_on_shared_sentences() -> Result<()> {
+        let read = lessons("life/check_read")?;
+        let qs = load::<2>("life/check")?;
+        let key = load::<3>("life/teacher/check")?;
+        assert_eq!((qs.len(), key.len()), (4, 4));
+        for ([title, q], [t, p, a]) in qs.iter().zip(&key) {
+            assert_eq!((title, q), (t, p));
+            let bits = labels(&read[t], a)?;
+            let [other, _, answer] = key.iter().find(|[u, r, _]| u != t && r == q).unwrap();
+            let other_bits = labels(&read[other], answer)?;
+            assert!(read[t].iter().zip(&bits).any(|(s, b)| {
+                read[other]
+                    .iter()
+                    .zip(&other_bits)
+                    .any(|(x, y)| x == s && y != b)
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selection_preserves_original_order_and_multiplicity() {
+        let passage = ["甲。".into(), "乙。".into(), "丙。".into()];
+        assert_eq!(labels(&passage, "甲。丙。").unwrap(), [true, false, true]);
+        for a in ["丙。甲。", "乙。乙。", "甲。丁。", ""] {
+            assert!(labels(&passage, a).is_err());
+        }
+    }
+
+    #[test]
+    fn practice_changes_exposure_only() {
+        for bits in [
+            vec![true, false, false, false],
+            vec![true, false, true, false, false],
+        ] {
+            let ids = schedule(&bits, true);
+            assert_eq!(ids.iter().filter(|&&i| bits[i]).count() * 2, ids.len());
+            assert_eq!(
+                ids.into_iter().collect::<BTreeSet<_>>(),
+                (0..bits.len()).collect()
+            );
+        }
+    }
+
+    #[test]
+    fn new_lessons_and_questions_are_disjoint_and_keys_align() -> Result<()> {
+        let mut read = lessons("read")?;
+        let new = lessons("new_read")?;
+        assert_eq!((read.len(), new.len()), (16, 4));
+        assert!(new.keys().all(|t| !read.contains_key(t)));
+        let mut questions = BTreeSet::new();
+        let train = load::<3>("train")?;
+        assert_eq!(train.len(), 64);
+        for [t, q, a] in train {
+            labels(&read[&t], &a)?;
+            assert!(questions.insert(q));
+        }
+        let old = read.clone();
+        read.extend(new.clone());
+        for (name, book, n) in [
+            ("review", &old, 32),
+            ("transfer", &new, 16),
+            ("explain", &read, 20),
+        ] {
+            let prompts = load::<2>(name)?;
+            let key = load::<3>(&format!("teacher/{name}"))?;
+            assert_eq!((prompts.len(), key.len()), (n, n));
+            for ([t, q], [title, prompt, a]) in prompts.into_iter().zip(key) {
+                assert_eq!((&t, &q), (&title, &prompt));
+                assert!(book.contains_key(&t) && questions.insert(q));
+                if name != "explain" {
+                    labels(&book[&t], &a)?;
+                }
+            }
+        }
+        assert_eq!(questions.len(), 132);
+        Ok(())
+    }
+}

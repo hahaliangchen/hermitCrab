@@ -116,11 +116,19 @@ fn default_rng() -> FastRng {
 
 impl Dynamic3x6Engine {
     pub fn new(seed: u64) -> Self {
+        Self::with_capacity(seed, 4096, 32768)
+    }
+
+    pub(crate) fn scratch(seed: u64) -> Self {
+        Self::with_capacity(seed, 0, 0)
+    }
+
+    fn with_capacity(seed: u64, rooms: usize, words: usize) -> Self {
         Self {
-            spaces: Vec::with_capacity(4096),
+            spaces: Vec::with_capacity(rooms),
             word_to_id: FxHashMap::default(),
-            id_to_word: Vec::with_capacity(32768),
-            word_neurons: Vec::with_capacity(32768),
+            id_to_word: Vec::with_capacity(words),
+            word_neurons: Vec::with_capacity(words),
             total_dim_upgrades: 0,
             rng: FastRng::new(seed),
         }
@@ -240,6 +248,24 @@ impl Dynamic3x6Engine {
             self.set_word_vec(wid, sid, v6.to_vec());
         }
         self.spaces.push(sp);
+        sid
+    }
+
+    /// Import frozen coordinates in their own basis. IDs belong to this engine.
+    pub(crate) fn import_room<'a>(
+        &mut self,
+        anchors: impl Iterator<Item = (&'a String, &'a [f64; 3])>,
+    ) -> u32 {
+        let sid = self.add_space(String::new(), "frozen".into(), &[]);
+        for (word, &direction) in anchors {
+            let (id, _) = self.get_or_intern_word(word);
+            let local = mat6x3_mul_vec3(&self.spaces[sid as usize].m0_pinv, direction);
+            self.set_word_vec(id, sid, local.to_vec());
+            let space = &mut self.spaces[sid as usize];
+            if space.member_set.insert(id) {
+                space.members.push(id);
+            }
+        }
         sid
     }
 

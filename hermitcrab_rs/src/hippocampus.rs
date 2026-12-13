@@ -31,6 +31,8 @@ const MAX_CONTEXT_FEATURES: usize = 24;
 const MAX_POSTING_NOMINATION: usize = 512;
 const MIN_PARADIGM_FIT: f64 = 0.25;
 const HUB_DF_RATIO: f64 = 0.25;
+pub(crate) mod consolidation;
+mod frames;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceToken {
@@ -280,7 +282,10 @@ fn is_punct_char(c: char) -> bool {
 
 /// Streamlined Hippocampus (Vocab 1 + Append-Only 3D Sparse Rooms + Cloze + Structural Swap).
 pub struct SlimHippocampus {
-    lexicon: SelfMinedLexicon,
+    pub(crate) shortcuts: std::sync::Arc<consolidation::Shortcuts>,
+    pub(crate) lexicon: SelfMinedLexicon,
+    pub(crate) shared_blocks: bool,
+    pub(crate) frames: Option<frames::Frames>,
     pub word_to_id: HashMap<String, u32>,
     pub id_to_word: Vec<String>,
     pub df: Vec<u32>,
@@ -298,7 +303,10 @@ impl SlimHippocampus {
     pub fn inherit_organ1(base: &TextbookMemoryOrgan1, seed: u64) -> Self {
         let lexicon = SelfMinedLexicon::mine(base.rooms.iter().map(|r| r.text.as_str()));
         let mut h = Self {
+            shortcuts: Default::default(),
             lexicon,
+            shared_blocks: false,
+            frames: None,
             word_to_id: HashMap::new(),
             id_to_word: Vec::new(),
             df: Vec::new(),
@@ -316,15 +324,61 @@ impl SlimHippocampus {
 
     /// Build a standalone hippocampus from raw Chinese sentences (used in small unit tests).
     pub fn from_corpus<'a>(lines: impl IntoIterator<Item = &'a str>, seed: u64) -> Self {
+        Self::from_blocks(lines, seed, None, None)
+    }
+
+    pub(crate) fn from_blocks<'a>(
+        lines: impl IntoIterator<Item = &'a str>,
+        seed: u64,
+        previous: Option<&Self>,
+        blocks: Option<&BTreeSet<String>>,
+    ) -> Self {
         let collected: Vec<&str> = lines
             .into_iter()
             .map(str::trim)
             .filter(|s| s.chars().filter(|&c| is_cjk(c)).count() >= 3)
             .collect();
         let mut lexicon = SelfMinedLexicon::mine(collected.iter().copied());
+        if let Some(old) = previous {
+            lexicon.inherit(&old.lexicon);
+            for w in old.shortcuts.verified_words() {
+                if old.word_to_id.contains_key(w) {
+                    lexicon.confirm_block(w);
+                }
+            }
+        }
         Self::rescue_frame_spans(&collected, &mut lexicon, None);
-        let mut h = Self {
+        if let Some(words) = blocks {
+            for word in words {
+                lexicon.confirm_block(word);
+            }
+        }
+        let mut h = Self::with_lexicon(lexicon, seed, blocks.is_some());
+        // Keep the old ID prefix, but no old postings or artificial frequencies.
+        if let Some(old) = previous {
+            h.frames.clone_from(&old.frames);
+            for w in &old.id_to_word {
+                h.intern(w);
+            }
+            h.match_stream(&collected);
+        }
+        for line in collected {
+            h.ingest_line(line);
+        }
+        h.rebuild_interface_index();
+        h
+    }
+
+    pub(crate) fn with_lexicon(
+        lexicon: SelfMinedLexicon,
+        seed: u64,
+        shared: bool,
+    ) -> Self {
+        Self {
+            shortcuts: Default::default(),
             lexicon,
+            shared_blocks: shared,
+            frames: shared.then(frames::Frames::default),
             word_to_id: HashMap::new(),
             id_to_word: Vec::new(),
             df: Vec::new(),
@@ -332,12 +386,7 @@ impl SlimHippocampus {
             rooms: Vec::new(),
             rng: FastRng::new(seed),
             interface: InterfaceIndex::default(),
-        };
-        for line in collected {
-            h.ingest_line(line);
         }
-        h.rebuild_interface_index();
-        h
     }
 
     /// Dictionary-free frame-span admission for broken 1-char fragments sitting inside a recurring
@@ -500,13 +549,17 @@ impl SlimHippocampus {
 
     /// Segment raw Chinese text into surface tokens (words + punctuation) using the open lexicon.
     pub fn segment_surface(&self, text: &str) -> Vec<SurfaceToken> {
+        Self::segment_with(&self.lexicon, text)
+    }
+
+    pub(crate) fn segment_with(lexicon: &SelfMinedLexicon, text: &str) -> Vec<SurfaceToken> {
         let mut out = Vec::new();
         let mut buf = String::new();
         let flush_buf = |buf: &mut String, out: &mut Vec<SurfaceToken>| {
             if buf.is_empty() {
                 return;
             }
-            for w in self.lexicon.segment(buf) {
+            for w in lexicon.segment(buf) {
                 if !w.is_empty() {
                     out.push(SurfaceToken::Word(w.to_string()));
                 }
@@ -588,12 +641,28 @@ impl SlimHippocampus {
             e1,
             e2,
         });
+        if let Some(index) = &mut self.frames {
+            index.observe(&self.rooms[rid as usize]);
+        }
         Some(rid as usize)
     }
 
     /// Append one sentence into a brand-new orthogonal 3D sparse room (`0` bits touched on older rooms!).
     pub fn ingest_line(&mut self, text: &str) -> Option<usize> {
         self.ingest_line_with_axis(text, None)
+    }
+
+    fn match_stream(&mut self, lines: &[&str]) {
+        let index = self.frames.get_or_insert_with(|| {
+            let mut index = frames::Frames::default();
+            for room in &self.rooms {
+                index.observe(room);
+            }
+            index
+        });
+        for word in index.append(lines.iter().copied(), &self.word_to_id).keys() {
+            self.lexicon.confirm_block(word);
+        }
     }
 
     /// Append a batch of new sentences online: auto-rescues any recurring frame spans in the new
@@ -603,6 +672,7 @@ impl SlimHippocampus {
         if batch.is_empty() {
             return 0;
         }
+        self.match_stream(&batch);
         Self::rescue_frame_spans(&batch, &mut self.lexicon, Some((&self.word_to_id, &self.df)));
         let mut added = 0;
         for line in batch {

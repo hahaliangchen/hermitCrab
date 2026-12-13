@@ -32,7 +32,7 @@ struct Word {
     lego: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct SelfMinedLexicon {
     words: HashMap<String, Word>,
     max_len: usize,
@@ -338,7 +338,32 @@ impl SelfMinedLexicon {
         true
     }
 
+    // Course-local copy. Older scores and boundaries remain immutable.
+    pub(crate) fn inherit(&mut self, old: &Self) {
+        for (name, w) in &old.words {
+            let entry = self.words.entry(name.clone()).or_insert(*w);
+            entry.gain = entry.gain.max(w.gain);
+        }
+        self.max_len = self.max_len.max(old.max_len);
+    }
+
+    // Already supported by independent exact substitutions. No length cap.
+    pub(crate) fn confirm_block(&mut self, word: &str) {
+        self.insert_online(word);
+        if let Some(entry) = self.words.get_mut(word) {
+            entry.gain = entry.gain.max(2.0 * word.chars().count() as f64);
+        }
+    }
+
     pub fn segment<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        self.partition(text, false)
+    }
+
+    pub(crate) fn children<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        self.partition(text, true)
+    }
+
+    fn partition<'a>(&self, text: &'a str, inside: bool) -> Vec<&'a str> {
         let mut result = Vec::new();
         for (k, run) in runs(text) {
             match k {
@@ -349,13 +374,21 @@ impl SelfMinedLexicon {
                     let n = ix.len() - 1;
                     let mut best = vec![0.0; n + 1];
                     let mut next = vec![0; n];
+                    let mut coverage = vec![0usize; n + 1];
                     for i in (0..n).rev() {
                         next[i] = i + 1;
                         best[i] = best[i + 1];
+                        coverage[i] = 1 + coverage[i + 1];
                         for j in i + 2..=(i + self.max_len).min(n) {
+                            if inside && i == 0 && j == n {
+                                continue;
+                            }
                             if let Some(w) = self.words.get(&run[ix[i]..ix[j]]) {
                                 let score = w.gain + best[j];
-                                if score > best[i] {
+                                // Same evidence and coverage: prefer fewer, larger reusable blocks.
+                                let size = (j - i).pow(2) + coverage[j];
+                                if score > best[i] || (score == best[i] && size > coverage[i]) {
+                                    coverage[i] = size;
                                     next[i] = j;
                                     best[i] = score;
                                 }

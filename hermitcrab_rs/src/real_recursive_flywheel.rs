@@ -29,15 +29,105 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::time::Instant;
 
-use crate::math3d::{dot3, unit3, FastRng};
+use crate::math3d::{
+    align_so3_single, dot3, mat3x3_mul_mat3x3, mat3x3_mul_vec3, mat3x3_transpose, rodrigues_so3,
+    unit3, FastRng,
+};
 use crate::matrix81_learning_sim::Matrix81Workbench;
 use crate::real_speech_pipeline::load_pure_grade1_to_6_textbooks;
 use crate::relation_inference_sim::Highway3x3;
 use crate::school_grade1::{add3, is_cjk, scale3, sub3};
 
-const MAX_SLOTS: usize = 27;
-const DIM_81: usize = MAX_SLOTS * 3;
+pub(crate) mod self_explanation;
 
+const MAX_SLOTS: usize = 27;
+
+// One item per occurrence. Routing to a room does not merge values or
+// discard other words. Positional rotations are orthogonal, so the inverse
+// in the backward pass is the transpose.
+struct Occurrence {
+    word: String,
+    tags: Vec<usize>,
+    rotation: [[f64; 3]; 3],
+}
+
+impl Occurrence {
+    fn isolated(word: &str, tag: usize) -> Self {
+        Self {
+            word: word.to_owned(),
+            tags: vec![tag],
+            rotation: rodrigues_so3([0.0, 0.0, 1.0], 0.0),
+        }
+    }
+}
+
+fn room_index(rooms: &[RealRoom3D]) -> HashMap<String, Vec<usize>> {
+    let mut index = HashMap::<String, Vec<usize>>::new();
+    for (id, room) in rooms.iter().enumerate() {
+        for word in &room.members {
+            index.entry(word.clone()).or_default().push(id);
+        }
+    }
+    index
+}
+
+fn ordered_frame(
+    words: &[String],
+    index: &HashMap<String, Vec<usize>>,
+    addresses: &HashMap<String, [f64; 3]>,
+) -> Vec<Occurrence> {
+    // Local causal QK over lexical addresses includes unclassified tokens.
+    // Transport each learned tag into its occurrence's context independently.
+    let mut frame = Vec::with_capacity(words.len());
+    for (i, word) in words.iter().enumerate() {
+        let q = addresses[word];
+        let mut context = q;
+        let start = (i + 1).saturating_sub(MAX_SLOTS);
+        for (j, other) in words[start..i].iter().enumerate() {
+            let rotation = rodrigues_so3([0.0, 0.0, 1.0], (i - start - j) as f64);
+            // Masked room words must never leak through the context of a later source.
+            if index.contains_key(other) {
+                continue;
+            }
+            let key = mat3x3_mul_vec3(&rotation, addresses[other]);
+            context = add3(context, scale3(key, relu2(dot3(q, key))));
+        }
+        frame.push(Occurrence {
+            word: word.clone(),
+            tags: index.get(word).cloned().unwrap_or_default(),
+            rotation: mat3x3_mul_mat3x3(
+                &rodrigues_so3([0.0, 0.0, 1.0], i as f64 / MAX_SLOTS as f64),
+                &align_so3_single(q, context),
+            ),
+        });
+    }
+    frame
+}
+
+fn learning_frames(
+    corpus: &[Vec<usize>],
+    vocab: &[String],
+    index: &HashMap<String, Vec<usize>>,
+    addresses: &HashMap<String, [f64; 3]>,
+    first_trainable: usize,
+) -> Vec<Vec<Occurrence>> {
+    corpus
+        .iter()
+        .filter_map(|ids| {
+            let words: Vec<_> = ids.iter().map(|&id| vocab[id].clone()).collect();
+            let frame = ordered_frame(&words, index, addresses);
+            let mut slots = frame.iter().flat_map(|t| t.tags.iter().copied());
+            let first = slots.next()?;
+            let mut different = false;
+            let mut trainable = first >= first_trainable;
+            for slot in slots {
+                different |= slot != first;
+                trainable |= slot >= first_trainable;
+            }
+            (different && trainable).then_some(frame)
+        })
+        .collect()
+}
 fn norm3(v: [f64; 3]) -> f64 {
     dot3(v, v).sqrt()
 }
@@ -503,40 +593,43 @@ fn backprop_real_sentence(
     rooms: &mut [RealRoom3D],
     wb: &mut Matrix81Workbench,
     biases: &mut [[f64; 3]],
-    hits: &[(usize, Vec<String>)],
+    tokens: &[Occurrence],
     slot_attention: &[f64],
     lr_w: f64,
     lr_v: f64,
     group_l1: f64,
 ) -> f64 {
-    if hits.len() < 2 {
+    let mut targets = BTreeMap::<usize, Vec<&str>>::new();
+    let mut sources = Vec::new();
+    for token in tokens {
+        for &src in &token.tags {
+            targets.entry(src).or_default().push(&token.word);
+            let x = mat3x3_mul_vec3(&token.rotation, rooms[src].vectors[&token.word]);
+            sources.push((src, token, x));
+        }
+    }
+    if targets.len() < 2 {
         return 0.0;
     }
-    let mut h = [0.0; DIM_81];
-    for (slot, words) in hits {
-        let mut avg = [0.0; 3];
-        for w in words {
-            avg = add3(avg, rooms[*slot].vectors[w]);
-        }
-        let x = scale3(avg, 1.0 / (words.len().max(1) as f64));
-        for k in 0..3 {
-            h[*slot * 3 + k] = x[k];
-        }
-    }
-
     let mut total_loss = 0.0;
     let margin = 0.65;
     let mut grad_v: BTreeMap<(usize, String), [f64; 3]> = BTreeMap::new();
     let mut grad_b: Vec<(usize, [f64; 3])> = Vec::new();
     let mut grad_w: Vec<(usize, usize, [[f64; 3]; 3])> = Vec::new();
 
-    for (dst, pos_words) in hits {
+    for (dst, pos_words) in &targets {
         let attn = slot_attention.get(*dst).copied().unwrap_or(1.0);
         if attn <= 1e-9 || rooms[*dst].frozen {
             continue;
         }
-        let q_pred = add3(wb.predict_slot(&h, *dst), biases[*dst]);
-        let pos_set: HashSet<&str> = pos_words.iter().map(String::as_str).collect();
+        let mut q_pred = biases[*dst];
+        for &(src, token, x) in &sources {
+            if token.tags.contains(dst) {
+                continue;
+            }
+            q_pred = add3(q_pred, mat3x3_mul_vec3(&wb.slice_3x3(*dst, src), x));
+        }
+        let pos_set: HashSet<&str> = pos_words.iter().copied().collect();
         let neg_words: Vec<&String> = rooms[*dst]
             .members
             .iter()
@@ -546,14 +639,14 @@ fn backprop_real_sentence(
         let mut g_q = [0.0; 3];
         let n_pos = pos_words.len().max(1) as f64;
 
-        for pw in pos_words {
+        for &pw in pos_words {
             let vp = rooms[*dst].vectors[pw];
             let sp = dot3(q_pred, vp);
             let ep = sp - 1.0;
             total_loss += 0.5 * ep * ep / n_pos;
             let cp = (ep / n_pos) * attn;
             g_q = add3(g_q, scale3(vp, cp));
-            let gv_p = grad_v.entry((*dst, pw.clone())).or_insert([0.0; 3]);
+            let gv_p = grad_v.entry((*dst, pw.to_owned())).or_insert([0.0; 3]);
             *gv_p = add3(*gv_p, scale3(q_pred, cp));
 
             if !neg_words.is_empty() {
@@ -568,7 +661,7 @@ fn backprop_real_sentence(
                         g_q = add3(g_q, scale3(sub3(vn, vp), cm));
                         let gv_n = grad_v.entry((*dst, nw.clone())).or_insert([0.0; 3]);
                         *gv_n = add3(*gv_n, scale3(q_pred, cm));
-                        let gv_p2 = grad_v.entry((*dst, pw.clone())).or_insert([0.0; 3]);
+                        let gv_p2 = grad_v.entry((*dst, pw.to_owned())).or_insert([0.0; 3]);
                         *gv_p2 = add3(*gv_p2, scale3(q_pred, -cm));
                     }
                 }
@@ -579,34 +672,25 @@ fn backprop_real_sentence(
         g_q = add3(g_q, scale3(q_pred, 0.02 * attn));
         grad_b.push((*dst, g_q));
 
-        for (src, src_words) in hits {
-            if src == dst {
+        for &(src, token, x_src) in &sources {
+            if token.tags.contains(dst) {
                 continue;
             }
-            let x_src = [h[*src * 3], h[*src * 3 + 1], h[*src * 3 + 2]];
             let mut dw = [[0.0; 3]; 3];
             for r in 0..3 {
                 for c in 0..3 {
                     dw[r][c] = g_q[r] * x_src[c];
                 }
             }
-            grad_w.push((*dst, *src, dw));
-
-            if !rooms[*src].frozen {
-                let w_blk = wb.slice_3x3(*dst, *src);
-                let mut gx = [0.0; 3];
-                for c in 0..3 {
-                    gx[c] = w_blk[0][c] * g_q[0] + w_blk[1][c] * g_q[1] + w_blk[2][c] * g_q[2];
-                }
-                let inv_s = 1.0 / (src_words.len().max(1) as f64);
-                for sw in src_words {
-                    let gv_s = grad_v.entry((*src, sw.clone())).or_insert([0.0; 3]);
-                    *gv_s = add3(*gv_s, scale3(gx, inv_s));
-                }
+            grad_w.push((*dst, src, dw));
+            if !rooms[src].frozen {
+                let gx = mat3x3_mul_vec3(&mat3x3_transpose(&wb.slice_3x3(*dst, src)), g_q);
+                let grad = mat3x3_mul_vec3(&mat3x3_transpose(&token.rotation), gx);
+                let gv = grad_v.entry((src, token.word.clone())).or_insert([0.0; 3]);
+                *gv = add3(*gv, grad);
             }
         }
     }
-
     for (dst, src, dw) in grad_w {
         for r in 0..3 {
             for c in 0..3 {
@@ -620,12 +704,14 @@ fn backprop_real_sentence(
     for ((slot, w), gv) in grad_v {
         if !rooms[slot].frozen {
             let old = rooms[slot].vectors[&w];
-            rooms[slot].vectors.insert(w, unit3(sub3(old, scale3(gv, lr_v))));
+            rooms[slot]
+                .vectors
+                .insert(w, unit3(sub3(old, scale3(gv, lr_v))));
         }
     }
 
     if group_l1 > 0.0 {
-        for (dst, _) in hits {
+        for dst in targets.keys() {
             if slot_attention.get(*dst).copied().unwrap_or(1.0) <= 1e-9 || rooms[*dst].frozen {
                 continue;
             }
@@ -654,7 +740,6 @@ fn backprop_real_sentence(
     wb.step += 1;
     total_loss
 }
-
 #[allow(dead_code)]
 #[derive(Debug)]
 pub struct RealFlywheelReport {
@@ -808,31 +893,15 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
     }
     let n_w1 = rooms.len();
 
-    let mut w1_word_to_slot: HashMap<String, usize> = HashMap::new();
-    for (s, r) in rooms.iter().enumerate() {
-        for w in &r.members {
-            w1_word_to_slot.insert(w.clone(), s);
-        }
-    }
+    let mut address_rng = FastRng::new(20261214);
+    let mut addresses: HashMap<_, _> = id_to_tok
+        .iter()
+        .map(|w| (w.clone(), rand_unit3(&mut address_rng)))
+        .collect();
     let mut w1_wb = Matrix81Workbench::new(n_w1.max(1));
     let mut w1_biases = vec![[0.0; 3]; n_w1];
     let w1_attn = vec![1.0; n_w1];
-
-    let mut w1_frames: Vec<Vec<(usize, Vec<String>)>> = Vec::new();
-    for ids in &sent_ids {
-        let mut m: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-        for &tid in ids {
-            if let Some(&slot) = w1_word_to_slot.get(&id_to_tok[tid]) {
-                let e = m.entry(slot).or_default();
-                if !e.contains(&id_to_tok[tid]) {
-                    e.push(id_to_tok[tid].clone());
-                }
-            }
-        }
-        if m.len() >= 2 {
-            w1_frames.push(m.into_iter().collect());
-        }
-    }
+    let w1_frames = learning_frames(&sent_ids, &id_to_tok, &room_index(&rooms), &addresses, 0);
     for _ in 0..8 {
         for hits in w1_frames.iter().take(2500) {
             backprop_real_sentence(&mut rooms, &mut w1_wb, &mut w1_biases, hits, &w1_attn, 0.04, 0.05, 0.0005);
@@ -895,30 +964,8 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
     // STAGE 4: Wave-2 End-to-End Backprop on Reset 81x81 (W1=Read-Only Scaffold attn=0,
     //          W2=Full Random-Init Exploration attn=1 -> Destroy 81x81!)
     // =========================================================================
-    let mut all_word_to_slot: HashMap<String, usize> = HashMap::new();
-    for (s, r) in rooms.iter().enumerate() {
-        for w in &r.members {
-            all_word_to_slot.insert(w.clone(), s);
-        }
-    }
-
-    let mut w2_frames: Vec<Vec<(usize, Vec<String>)>> = Vec::new();
-    for ids in &sent_ids {
-        let mut m: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-        for &tid in ids {
-            if let Some(&slot) = all_word_to_slot.get(&id_to_tok[tid]) {
-                let e = m.entry(slot).or_default();
-                if !e.contains(&id_to_tok[tid]) {
-                    e.push(id_to_tok[tid].clone());
-                }
-            }
-        }
-        // Only train on sentences that involve at least ONE unknown Wave-2 room + another room!
-        if m.len() >= 2 && m.keys().any(|&s| s >= n_w1) {
-            w2_frames.push(m.into_iter().collect());
-        }
-    }
-
+    let word_rooms = room_index(&rooms);
+    let w2_frames = learning_frames(&sent_ids, &id_to_tok, &word_rooms, &addresses, n_w1);
     let mut wb2 = Matrix81Workbench::new(total_slots);
     let mut biases = vec![[0.0; 3]; total_slots];
     let mut slot_attention = vec![0.0; total_slots];
@@ -1011,28 +1058,25 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
 
     for &q in &probes {
         let segs = tok.segment(q);
-        let mut q_hits: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-        for w in &segs {
-            if let Some(&slot) = all_word_to_slot.get(w) {
-                let e = q_hits.entry(slot).or_default();
-                if !e.contains(w) {
-                    e.push(w.clone());
-                }
-            }
+        for word in &segs {
+            addresses
+                .entry(word.clone())
+                .or_insert_with(|| rand_unit3(&mut address_rng));
         }
-
+        let query = ordered_frame(&segs, &word_rooms, &addresses);
+        let q_hits: HashSet<_> = query.iter().flat_map(|t| t.tags.iter().copied()).collect();
         let mut lines = Vec::new();
         let mut found_2hop = false;
         let mut best_1hops: Vec<(f64, usize, usize, [f64; 3], String)> = Vec::new();
 
-        for (&src, words) in &q_hits {
-            let mut z0 = [0.0; 3];
-            for w in words {
-                z0 = add3(z0, rooms[src].vectors[w]);
-            }
-            z0 = scale3(z0, 1.0 / (words.len().max(1) as f64));
+        for (pos, token, src) in query
+            .iter()
+            .enumerate()
+            .flat_map(|(pos, t)| t.tags.iter().map(move |&s| (pos, t, s)))
+        {
+            let z0 = mat3x3_mul_vec3(&token.rotation, rooms[src].vectors[&token.word]);
             for (&(mid, s), &(bn1, hw1)) in &carved_all_to_w2 {
-                if s != src || q_hits.contains_key(&mid) {
+                if s != src || q_hits.contains(&mid) {
                     continue;
                 }
                 let q1 = add3(hw1.apply(z0), biases[mid]);
@@ -1040,9 +1084,9 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
                 if let Some((w1, _, c1)) = ranked1.first() {
                     let z1 = rooms[mid].nonlinear_readout(q1);
                     let tr1 = format!(
-                        "{}({}) --[3x3:{:.2}]--> {}({} cos={:+.2})",
+                        "{}({}@{pos}) --[3x3:{:.2}]--> {}({} cos={:+.2})",
                         rooms[src].name,
-                        words.join("/"),
+                        token.word,
                         bn1,
                         rooms[mid].name,
                         w1,
@@ -1058,7 +1102,7 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
             lines.push(format!("  1跳: {}", tr1));
             let mut best_2hop: Option<(f64, String)> = None;
             for (&(dst, m), &(bn2, hw2)) in &carved_content {
-                if m != mid || dst == src || q_hits.contains_key(&dst) {
+                if m != mid || dst == src || q_hits.contains(&dst) {
                     continue;
                 }
                 let q2 = add3(hw2.apply(z1), biases[dst]);
@@ -1202,7 +1246,46 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    #[test]
+    fn occurrence_frame_preserves_repetitions_and_source_order() {
+        let mut rng = FastRng::new(17);
+        let mut rooms = vec![
+            RealRoom3D::new_random("a".into(), vec!["a".into(), "b".into()], &mut rng),
+            RealRoom3D::new_random("b".into(), vec!["c".into(), "d".into()], &mut rng),
+        ];
+        rooms[0].frozen = true;
+        let before = rooms[0].snapshot_bits();
+        let index = room_index(&rooms);
+        let words = ["a", "x", "b", "a", "c"].map(String::from);
+        let addresses = words
+            .iter()
+            .map(|w| (w.clone(), rand_unit3(&mut rng)))
+            .collect();
+        let frame = ordered_frame(&words, &index, &addresses);
+        assert_eq!(frame.len(), words.len());
+        assert!(frame[1].tags.is_empty());
+        assert_ne!(frame[0].rotation, frame[3].rotation);
+        let mut reversed = words;
+        reversed.swap(0, 2);
+        let swapped = ordered_frame(&reversed, &index, &addresses);
+        let step = |tokens: &[Occurrence]| {
+            let mut wb = Matrix81Workbench::new(2);
+            let mut live = rooms.clone();
+            backprop_real_sentence(
+                &mut live,
+                &mut wb,
+                &mut [[0.0; 3]; 2],
+                tokens,
+                &[0.0, 1.0],
+                0.05,
+                0.07,
+                0.0,
+            );
+            assert_eq!(live[0].diff_bits(&before), 0);
+            wb.slice_3x3(1, 0)
+        };
+        assert_ne!(step(&frame), step(&swapped));
+    }
     #[test]
     fn real_17k_corpus_recursive_flywheel_peels_shell_and_learns_content_highways() {
         let rep = run_real_recursive_flywheel(false).expect("real flywheel must succeed");
