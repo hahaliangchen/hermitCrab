@@ -3,6 +3,7 @@
 use super::*;
 
 pub(crate) struct Tutor {
+    credits: BTreeMap<(String, usize), String>,
     corpus: Corpus,
     models: [Verifier; 2],
     bank: Bank,
@@ -154,6 +155,56 @@ impl Tutor {
     // Upper level only nominates conditions found on the discovery side.
     // A confirmed draft is still not a witness. Re-read the literal
     // discovery/check sources and require a separate, unassisted lower proof.
+    fn transmit(
+        lower: &Lower,
+        lex: &Lexicon,
+        credits: Option<&BTreeMap<(String, usize), String>>,
+        sink: &mut Shortcuts,
+        by_line: &BTreeMap<usize, &Observation>,
+        d: usize,
+        cues: Vec<Cue>,
+        inquiry: &Inquiry,
+        counts: &mut [usize; 4],
+    ) {
+        counts[0] += 1;
+        let receiver = lex.decoder.axes[d];
+        for (partition, lines) in inquiry.evidence.support.iter().enumerate() {
+            for line in lines {
+                let obs = by_line[line];
+                // The surface may omit punctuation. Keep the original credit key.
+                let prompt = obs.prompt.clone();
+                let Some(&position) = obs.bindings.get(&d) else {
+                    continue;
+                };
+                let raw = lower.encoder.surface(&prompt, false);
+                let anon = lower.encoder.surface(&prompt, true);
+                let Some(anchor) = raw.iter().find(|v| v.text == cues[0].0) else {
+                    continue;
+                };
+                let source = match credits {
+                    None => &prompt,
+                    Some(accepted) => match accepted.get(&(prompt.clone(), d)) {
+                        Some(sentence) => sentence,
+                        None => continue,
+                    },
+                };
+                counts[1] += 1;
+                let present = lower.independent(&raw, false)[d] == Some(position);
+                counts[2] += usize::from(present);
+                let passed = present && lower.independent(&anon, true)[d] == Some(position);
+                counts[3] += usize::from(passed);
+                sink.observe(
+                    d,
+                    &cues,
+                    anchor.raw,
+                    receiver,
+                    source,
+                    partition == 1,
+                    passed,
+                );
+            }
+        }
+    }
     pub(crate) fn descend(
         &mut self,
         lower: &Lower,
@@ -187,44 +238,17 @@ impl Tutor {
                 if cues.is_empty() || !candidates.insert((d, cues.clone())) {
                     continue;
                 }
-                counts[0] += 1;
-                let receiver = lex.decoder.axes[d];
-                for (partition, lines) in inquiry.evidence.support.iter().enumerate() {
-                    for line in lines {
-                        let obs = by_line[line];
-                        // The surface may omit punctuation. Keep the original credit key.
-                        let prompt = obs.prompt.clone();
-                        let Some(&position) = obs.bindings.get(&d) else {
-                            continue;
-                        };
-                        let raw = lower.encoder.surface(&prompt, false);
-                        let anon = lower.encoder.surface(&prompt, true);
-                        let Some(anchor) = raw.iter().find(|v| v.text == cues[0].0) else {
-                            continue;
-                        };
-                        let source = match credits {
-                            None => &prompt,
-                            Some(accepted) => match accepted.get(&(prompt.clone(), d)) {
-                                Some(sentence) => sentence,
-                                None => continue,
-                            },
-                        };
-                        counts[1] += 1;
-                        let present = lower.independent(&raw, false)[d] == Some(position);
-                        counts[2] += usize::from(present);
-                        let passed = present && lower.independent(&anon, true)[d] == Some(position);
-                        counts[3] += usize::from(passed);
-                        sink.observe(
-                            d,
-                            &cues,
-                            anchor.raw,
-                            receiver,
-                            source,
-                            partition == 1,
-                            passed,
-                        );
-                    }
-                }
+                Self::transmit(
+                    lower,
+                    lex,
+                    credits,
+                    sink,
+                    &by_line,
+                    d,
+                    cues,
+                    inquiry,
+                    &mut counts,
+                );
             }
         }
         println!(
@@ -232,6 +256,7 @@ impl Tutor {
             reviewed[0], reviewed[1], reviewed[2], reviewed[3]
         );
         feedback.learn(lower, &self.corpus, credits, self.seed);
+        self.credits = credits.cloned().unwrap_or_default();
         self.feedback = feedback;
         println!(
             "逐层反哺 条件 {} 原文提交 {} 独立读出 {} 双视图 {} 海马体闭环 {}",
@@ -302,6 +327,7 @@ impl Tutor {
         Self {
             rules,
             seed,
+            credits: Default::default(),
             feedback: Default::default(),
             corpus,
             models,
@@ -321,14 +347,16 @@ impl Tutor {
         prompt: &str,
         audit: bool,
         memory: Option<&Shortcuts>,
+        class: Option<&Classroom>,
     ) -> Reading {
+        let corpus = class.map_or(&self.corpus, |c| &c.corpus);
         let e = Event::new(lower, lex, probes, prompt);
         let mut reused = Output::new();
         let mut reopened = 0;
         // Reuse the ordinary review. Evidence is a function of the input,
         // field and position, independent of the competing drafts.
         let words: Vec<_> = e.t.iter().map(|t| t.text.clone()).collect();
-        let gaps = self.corpus.gaps(&words);
+        let gaps = corpus.gaps(&words);
         let mut checked = BTreeMap::new();
         let (t, alternatives, visited, dense) = trace(
             &e,
@@ -337,7 +365,7 @@ impl Tutor {
             audit,
             memory.map(|memory| Preflight {
                 memory,
-                corpus: &self.corpus,
+                corpus,
                 words: &words,
                 gaps: &gaps,
                 checked: &mut checked,
@@ -369,31 +397,26 @@ impl Tutor {
                 out = revised;
             }
         }
-        let review = Review::finish(
-            &self.corpus,
-            lower,
-            &self.models[1],
-            &t,
-            &out,
-            gaps,
-            checked,
-        );
+        let review = Review::finish(corpus, lower, &self.models[1], &t, &out, gaps, checked);
         if reused
             .iter()
             .any(|(d, at)| review.confirmed.get(d) != Some(at))
         {
-            let mut full = self.read(lower, lex, probes, prompt, audit, None);
+            let mut full = self.read(lower, lex, probes, prompt, audit, None, class);
             full.visited += visited;
             full.dense += dense;
             full.reopened += reopened + reused.len();
             return full;
         }
-        let question = ask::plan(&self.corpus, lower, &t.words, &out, &review)
-            .map(|q| q.text(lower, &t.words));
+        let question =
+            ask::plan(corpus, lower, &t.words, &out, &review).map(|q| q.text(lower, &t.words));
         let mut replay = self
             .rules
             .replay(lower, t.words.clone(), out, review.confirmed.clone());
-        let (branch_proposed, branch_changed) = self.feedback.replay(lower, &mut replay);
+        let (branch_proposed, branch_changed) = class
+            .and_then(|c| c.feedback.as_ref())
+            .unwrap_or(&self.feedback)
+            .replay(lower, &mut replay);
         let out = replay.picked();
         let mut tags = vec![];
         for (&d, &at) in out {
@@ -404,6 +427,8 @@ impl Tutor {
             tags.push((text, frame, lex.decoder.axes[d]));
         }
         Reading {
+            positions: out.clone(),
+            settled: reused.keys().copied().collect(),
             branch_proposed,
             branch_changed,
             tags,
@@ -415,5 +440,233 @@ impl Tutor {
             reused: reused.len(),
             reopened,
         }
+    }
+}
+
+// Session-local evidence. The ungraded control, silent classroom and
+// interactive classroom must never share a mutable witness or a route.
+pub(crate) struct Classroom {
+    corpus: Corpus,
+    credits: BTreeMap<(String, usize), String>,
+    nominations: BTreeMap<(String, usize), usize>,
+    feedback: Option<ask::Feedback>,
+    pub(crate) shortcuts: Arc<Shortcuts>,
+    pub(crate) fresh: usize,
+    pub(crate) repeated: usize,
+    pub(crate) reviewed: [usize; 4],
+    pub(crate) submitted: usize,
+    pub(crate) matched: usize,
+    pub(crate) representable: usize,
+    pub(crate) unrepresented: usize,
+    pub(crate) independent: usize,
+    pub(crate) witnessed: usize,
+    pub(crate) vetoes: usize,
+}
+impl Tutor {
+    pub(crate) fn classroom(&self, shortcuts: Arc<Shortcuts>) -> Classroom {
+        Classroom {
+            corpus: Corpus::index(self.corpus.events.clone()),
+            credits: self.credits.clone(),
+            nominations: Default::default(),
+            feedback: None,
+            shortcuts,
+            fresh: 0,
+            repeated: 0,
+            reviewed: [0; 4],
+            submitted: 0,
+            matched: 0,
+            representable: 0,
+            unrepresented: 0,
+            independent: 0,
+            witnessed: 0,
+            vetoes: 0,
+        }
+    }
+    // Only a teacher-approved whole answer, reconstructed from the actual
+    // selected originals, may extend the observations. Route ids, trial
+    // outputs and rejected submissions can never create a binding here.
+    pub(crate) fn relay(
+        &self,
+        lower: &Lower,
+        lex: &Lexicon,
+        state: &mut Classroom,
+        story: &Story,
+        claims: Vec<(usize, usize, String)>,
+        check: bool,
+    ) {
+        let mut obs = Corpus::from_examples(lower, &[], 0, std::slice::from_ref(story))
+            .events
+            .pop()
+            .unwrap();
+        let before = state.fresh;
+        if let Some(old) = state.corpus.events.iter().find(|o| o.prompt == story.event) {
+            state.repeated += 1;
+            if old.consequences != obs.consequences {
+                return;
+            }
+            obs = old.clone();
+        } else {
+            obs.line = state
+                .corpus
+                .events
+                .iter()
+                .map(|o| o.line)
+                .max()
+                .unwrap_or_default()
+                + 1;
+            obs.check = check;
+            let mut events = std::mem::take(&mut state.corpus.events);
+            events.push(obs.clone());
+            state.corpus = Corpus::index(events);
+            state.fresh += 1;
+            // A newly closed example can disprove an old shortcut even
+            // when the old field wasn't emitted on this particular input.
+            let mut failures = vec![];
+            for (d, cues) in state.shortcuts.conditions() {
+                let mut ev = Evidence::default();
+                state.corpus.find(lower, d, &cues, check, &mut ev);
+                if ev.contrary[usize::from(check)].contains(&obs.line) {
+                    failures.push((d, cues));
+                }
+            }
+            for (d, cues) in failures {
+                Arc::make_mut(&mut state.shortcuts).veto(d, &cues, story.event);
+                state.vetoes += 1;
+            }
+        }
+        // A literal match on an existing field is not a nomination. Count
+        // representation gaps separately from failed retrievals.
+        state.representable += obs.bindings.len();
+        state.unrepresented += usize::from(obs.bindings.is_empty());
+        for (d, at, source) in claims {
+            state.submitted += 1;
+            if obs.bindings.get(&d) != Some(&at) {
+                continue;
+            }
+            state.matched += 1;
+            let key = (obs.prompt.clone(), d);
+            state.credits.entry(key.clone()).or_insert(source);
+            state.nominations.insert(key, at);
+        }
+        // Re-check earlier nominations when a new independent source
+        // arrives. Replays may not turn one source into several.
+        if state.fresh != before {
+            self.review_class(lower, lex, state, None);
+        }
+    }
+    fn review_class(
+        &self,
+        lower: &Lower,
+        lex: &Lexicon,
+        state: &mut Classroom,
+        mut conflicts: Option<&mut ask::Feedback>,
+    ) {
+        state.reviewed = [0; 4];
+        state.independent = 0;
+        let by_line: BTreeMap<_, _> = state.corpus.events.iter().map(|o| (o.line, o)).collect();
+        let mut candidates = BTreeSet::new();
+        let mut counts = [0; 4];
+        for obs in &state.corpus.events {
+            let mut out = Output::new();
+            for (&d, &at) in &obs.bindings {
+                if state.nominations.get(&(obs.prompt.clone(), d)) == Some(&at) {
+                    out.insert(d, at);
+                }
+            }
+            if out.is_empty() {
+                continue;
+            }
+            let gaps = state.corpus.gaps(&obs.words);
+            for (d, at) in out {
+                let inquiry = investigate(&state.corpus, lower, &self.models[1], &obs.words, d, at);
+                if gaps.iter().any(|g| g.varying.contains(&d)) {
+                    state.reviewed[3] += 1;
+                    continue;
+                }
+                if !inquiry.evidence.verified() {
+                    if inquiry.evidence.conflicts() {
+                        state.reviewed[2] += 1;
+                        if !obs.check {
+                            if let Some(f) = conflicts.as_deref_mut() {
+                                f.record(d, &inquiry);
+                            }
+                        }
+                    } else {
+                        state.reviewed[1] += 1;
+                    }
+                    continue;
+                }
+                state.reviewed[0] += 1;
+                // A check-only occurrence cannot nominate its own route.
+                if obs.check {
+                    continue;
+                }
+                let mut cues = inquiry.selected.clone();
+                cues.sort();
+                if cues.is_empty() || !candidates.insert((d, cues.clone())) {
+                    continue;
+                }
+                Self::transmit(
+                    lower,
+                    lex,
+                    Some(&state.credits),
+                    Arc::make_mut(&mut state.shortcuts),
+                    &by_line,
+                    d,
+                    cues,
+                    &inquiry,
+                    &mut counts,
+                );
+            }
+        }
+        state.independent = counts[2];
+        state.witnessed = counts[3];
+    }
+    pub(crate) fn finish_class(&self, lower: &Lower, lex: &Lexicon, state: &mut Classroom) {
+        if state.fresh == 0 && state.nominations.is_empty() {
+            return;
+        }
+        let mut feedback = ask::Feedback::default();
+        let by_line: BTreeMap<_, _> = state.corpus.events.iter().map(|o| (o.line, o)).collect();
+        let mut checked = BTreeSet::new();
+        for t in &self.history[..self.split] {
+            let review =
+                Review::search(&state.corpus, lower, &self.models[1], t, &t.draft.answers());
+            for (&d, (status, inq)) in &review.claims {
+                if matches!(status, State::Conflict) {
+                    feedback.record(d, inq);
+                }
+                // A new check example can complete an earlier discovery.
+                // It cannot choose its own cues or turn into a new discovery.
+                if state.fresh > 0 && matches!(status, State::Supported) {
+                    let mut cues = inq.selected.clone();
+                    cues.sort();
+                    if !cues.is_empty()
+                        && checked.insert((d, cues.clone()))
+                        && inq
+                            .evidence
+                            .support
+                            .iter()
+                            .flatten()
+                            .any(|line| *line > self.corpus.events.len())
+                    {
+                        Self::transmit(
+                            lower,
+                            lex,
+                            Some(&state.credits),
+                            Arc::make_mut(&mut state.shortcuts),
+                            &by_line,
+                            d,
+                            cues,
+                            inq,
+                            &mut [0; 4],
+                        );
+                    }
+                }
+            }
+        }
+        self.review_class(lower, lex, state, Some(&mut feedback));
+        feedback.learn(lower, &state.corpus, Some(&state.credits), self.seed);
+        state.feedback = Some(feedback);
     }
 }

@@ -4,7 +4,7 @@
 use super::*;
 mod ask;
 mod tutor;
-pub(crate) use tutor::Tutor;
+pub(crate) use tutor::{Classroom, Tutor};
 
 #[derive(Debug, Clone)]
 struct Observation {

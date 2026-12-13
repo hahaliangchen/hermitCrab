@@ -3,7 +3,7 @@
 use super::*;
 mod agenda;
 mod course;
-pub(in super::super) use course::{Course, Reading};
+pub(in super::super) use course::{Classroom, Course, Reading};
 mod feedback;
 pub(in super::super) use feedback::{adjust, backtrack};
 mod grow;

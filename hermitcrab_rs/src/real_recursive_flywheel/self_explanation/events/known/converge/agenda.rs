@@ -3,6 +3,7 @@
 use super::super::explore::{anchors, window, Anchor};
 use super::*;
 mod contrast;
+pub(crate) use contrast::Classroom;
 pub(super) use contrast::Tutor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

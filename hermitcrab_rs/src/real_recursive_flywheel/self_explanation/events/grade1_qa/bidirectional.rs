@@ -11,6 +11,7 @@ struct Link {
     sources: Vec<usize>,
 }
 
+#[derive(Default)]
 struct Graph {
     rows: Vec<Vec<Token>>,
     links: Vec<Vec<Link>>,
@@ -39,6 +40,15 @@ impl Graph {
         q: &str,
         view: Option<&blocks::Opening>,
     ) -> Result<Self> {
+        Self::with_class(reader, text, q, view, None)
+    }
+    fn with_class(
+        reader: &Reader,
+        text: &[String],
+        q: &str,
+        view: Option<&blocks::Opening>,
+        class: Option<&known::Classroom>,
+    ) -> Result<Self> {
         let rows = text
             .iter()
             .map(|s| pair_in(&reader.memory, &reader.encoder, q, s, view))
@@ -49,7 +59,7 @@ impl Graph {
             view.map_or(&reader.memory.lexicon, |v| &v.memory.lexicon),
             q,
         );
-        Self::assemble(reader, text, q, view, &words, rows)
+        Self::assemble(reader, text, q, view, &words, rows, class)
     }
 
     fn assemble(
@@ -59,12 +69,13 @@ impl Graph {
         view: Option<&blocks::Opening>,
         words: &[String],
         mut rows: Vec<Vec<Token>>,
+        class: Option<&known::Classroom>,
     ) -> Result<Self> {
         let start = words.len();
         let reading = reader
             .course
             .as_ref()
-            .map(|c| c.read_in(q, Some((words, view))))
+            .map(|c| c.read_class(q, Some((words, view)), class))
             .transpose()?;
         let attached = reading.as_ref().map_or(0, |r| {
             rows.iter_mut()
@@ -286,7 +297,7 @@ impl Demand<'_> {
 #[derive(Default)]
 pub(super) struct Cost {
     pub(super) capture: bool,
-    pub(super) draft: Option<Vec<bool>>,
+    pub(super) draft: Option<(Vec<bool>, Vec<bool>)>,
     close: reread::Stats,
     pub(super) control: Option<(String, String)>,
     previous: usize,
@@ -563,6 +574,8 @@ fn credits(
 }
 
 pub(super) struct Loop {
+    guards: Vec<Lesson>,
+    feedback: bool,
     detail: Option<reread::Detail>,
     upper: Field,
     middle: Option<Field>,
@@ -680,6 +693,8 @@ impl Loop {
                     None
                 };
                 return Ok(Self {
+                    guards: lessons,
+                    feedback,
                     detail,
                     upper,
                     before,
@@ -822,6 +837,7 @@ impl Loop {
                         &mut final_bits,
                         &mut cost.close,
                         self.before.as_ref().map(|_| &graph),
+                        None,
                     )?;
                 }
             }
@@ -890,7 +906,7 @@ impl Loop {
             }
         }
         if cost.capture {
-            cost.draft = Some(final_bits.clone());
+            cost.draft = Some((final_bits.clone(), chosen));
         }
         Ok(text
             .iter()

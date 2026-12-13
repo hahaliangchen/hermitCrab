@@ -1,5 +1,6 @@
 //! Shared curriculum. The adapter supplies only observed inputs and continuations.
 //! Pending detectors are retained for practice, never admitted to the frozen graph.
+pub(in super::super::super) use super::agenda::Classroom;
 use super::*;
 
 pub(super) fn study<'a>(
@@ -41,6 +42,8 @@ pub(crate) struct Reading {
     pub(crate) confirmed: usize,
     pub(crate) reused: usize,
     pub(crate) reopened: usize,
+    pub(crate) positions: BTreeMap<usize, usize>,
+    pub(crate) settled: BTreeSet<usize>,
     pub(crate) question: Option<String>,
 }
 
@@ -149,11 +152,37 @@ impl Course {
     pub(crate) fn read(&self, prompt: &str) -> Result<Reading, Box<dyn Error>> {
         self.read_in(prompt, None)
     }
+    pub(crate) fn classroom(&self) -> Classroom {
+        self.tutor.classroom(self.shortcuts.clone())
+    }
+    pub(crate) fn relay(
+        &self,
+        state: &mut Classroom,
+        story: &Story,
+        claims: Vec<(usize, usize, String)>,
+        check: bool,
+    ) {
+        let lower = Lower::frozen(&self.student);
+        self.tutor
+            .relay(&lower, &self.lex, state, story, claims, check);
+    }
+    pub(crate) fn finish_class(&self, state: &mut Classroom) {
+        self.tutor
+            .finish_class(&Lower::frozen(&self.student), &self.lex, state);
+    }
 
     pub(in super::super::super) fn read_in(
         &self,
         prompt: &str,
         input: Option<(&[String], Option<&blocks::Opening>)>,
+    ) -> Result<Reading, Box<dyn Error>> {
+        self.read_class(prompt, input, None)
+    }
+    pub(in super::super::super) fn read_class(
+        &self,
+        prompt: &str,
+        input: Option<(&[String], Option<&blocks::Opening>)>,
+        state: Option<&Classroom>,
     ) -> Result<Reading, Box<dyn Error>> {
         let mut lower = Lower::frozen(&self.student);
         lower.input = input;
@@ -170,12 +199,13 @@ impl Course {
             &self.probes,
             prompt,
             self.audit,
-            Some(&self.shortcuts),
+            Some(state.map_or(&self.shortcuts, |c| &c.shortcuts)),
+            state,
         );
         if self.audit && answer.reused > 0 {
             let full = self
                 .tutor
-                .read(&lower, &self.lex, &self.probes, prompt, false, None);
+                .read(&lower, &self.lex, &self.probes, prompt, false, None, state);
             if full.tags != answer.tags || full.question != answer.question {
                 return Err(format!("shortcut changed the result for {prompt}").into());
             }

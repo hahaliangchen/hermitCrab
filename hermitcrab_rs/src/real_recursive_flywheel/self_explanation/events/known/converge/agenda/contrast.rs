@@ -3,6 +3,7 @@
 use super::*;
 mod equivalent;
 use equivalent::third;
+pub(crate) use third::experience::Classroom;
 pub(in super::super) use third::experience::Tutor;
 
 // Match the kth occurrence, not a set of types. Both coordinates survive

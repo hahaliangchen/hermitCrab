@@ -109,6 +109,7 @@ impl Layout {
         text: &[String],
         q: &str,
         view: Option<&blocks::Opening>,
+        class: Option<&known::Classroom>,
     ) -> Result<Graph> {
         let rows = self
             .sentences
@@ -119,7 +120,7 @@ impl Layout {
                 encode_row(&r.encoder, &words, view)
             })
             .collect();
-        Graph::assemble(r, text, q, view, &self.question, rows)
+        Graph::assemble(r, text, q, view, &self.question, rows, class)
     }
 }
 
@@ -154,7 +155,7 @@ impl Detail {
                     break;
                 };
                 layout = next;
-                views.push((layout.graph(reader, text, q, view)?, lesson));
+                views.push((layout.graph(reader, text, q, view, None)?, lesson));
             }
         }
         if views.is_empty() {
@@ -261,6 +262,7 @@ impl Detail {
         bits: &mut [bool],
         stats: &mut Stats,
         control: Option<&Graph>,
+        class: Option<&known::Classroom>,
     ) -> Result<Vec<bool>> {
         stats.requested += 1;
         let opening = r.open(text);
@@ -285,7 +287,7 @@ impl Detail {
             stats.passes += 1;
             stats.splits += cuts.len();
             layout = next;
-            let graph = layout.graph(r, text, q, view)?;
+            let graph = layout.graph(r, text, q, view, class)?;
             let proposed = self.propose(&graph, &pending, None);
             if let Some(original) = control {
                 // Matched negative control: same second workbenches, same

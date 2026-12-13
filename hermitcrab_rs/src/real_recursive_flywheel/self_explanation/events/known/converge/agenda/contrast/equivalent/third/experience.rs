@@ -2,7 +2,7 @@
 //! Teachers grade submitted texts. Only the evaluator owns expected text.
 use super::*;
 mod uncertainty;
-pub(crate) use uncertainty::Tutor;
+pub(crate) use uncertainty::{Classroom, Tutor};
 type Output = BTreeMap<usize, usize>;
 
 #[derive(Clone, Debug)]

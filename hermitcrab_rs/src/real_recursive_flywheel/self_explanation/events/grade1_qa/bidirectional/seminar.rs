@@ -2,6 +2,91 @@
 //! Routes are interventions on the real frozen workbenches. No text category,
 //! expected answer size or sentence index enters their selection.
 use super::*;
+mod cascade;
+// Distinguish an unresolved relation from a surface coincidence. Withdraw
+// one operand, leaving every position and all other 3D frames in place.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Dependency {
+    Word(String),
+    Readout(usize),
+}
+type Effects = BTreeMap<Dependency, BTreeSet<usize>>;
+fn changed(a: &[bool], b: &[bool]) -> BTreeSet<usize> {
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .filter_map(|(i, (x, y))| (x != y).then_some(i))
+        .collect()
+}
+
+fn dependencies(
+    g: &Graph,
+    rows: &[Vec<Token>],
+    upper: &Field,
+    paths: &Paths,
+    flow: &mut cascade::Flow,
+) -> Effects {
+    let mut active = Effects::new();
+    let base: Bits = rows
+        .iter()
+        .map(|row| upper.predict(row).is_some())
+        .collect();
+    for (path, without) in paths {
+        if let Route::Hide(w) = path {
+            let flipped = changed(&base, without);
+            if !flipped.is_empty() {
+                active.insert(Dependency::Word(w.clone()), flipped);
+            }
+        }
+    }
+    if let Some(r) = &g.reading {
+        flow.reopened += r.reopened;
+        for (_, frame, _) in &r.tags {
+            let d = frame / 2;
+            if !rows
+                .iter()
+                .flatten()
+                .any(|t| t.prior.iter().any(|p| p.0 == *frame))
+            {
+                continue;
+            }
+            flow.tags += 1;
+            if r.settled.contains(&d) {
+                flow.settled += 1;
+                continue;
+            }
+            if frame % 2 == 1 {
+                flow.confirmed += 1;
+                continue;
+            }
+            flow.unresolved += 1;
+            let without: Bits = rows
+                .iter()
+                .map(|row| {
+                    let mut local = row.clone();
+                    for w in &mut local {
+                        w.prior.retain(|p| p.0 != *frame);
+                    }
+                    upper.predict(&local).is_some()
+                })
+                .collect();
+            let flipped = changed(&base, &without);
+            if !flipped.is_empty() {
+                flow.effective += 1;
+                active.insert(Dependency::Readout(d), flipped);
+            }
+        }
+    }
+    active
+}
+
+// A dependency must matter to the actual disagreement in both examples.
+fn disputed(routes: &Paths) -> BTreeSet<usize> {
+    let Some(first) = routes.values().next() else {
+        return BTreeSet::new();
+    };
+    routes.values().flat_map(|b| changed(first, b)).collect()
+}
 
 type Bits = Vec<bool>;
 type Paths = BTreeMap<Route, Bits>;
@@ -88,11 +173,13 @@ mod examiner {
 }
 
 struct Trace {
-    rows: Vec<Vec<Token>>,
+    graph: Graph,
+    active: Effects,
     prompt: String,
     text: Vec<String>,
     words: BTreeSet<String>,
     initial: Bits,
+    coarse: Bits,
     paths: Paths,
 }
 // The input keeps its question boundary. A shared delimiter is not
@@ -105,18 +192,32 @@ fn anchors(lex: &crate::domain_mining::lexicon::SelfMinedLexicon, q: &str) -> BT
         .collect()
 }
 impl Trace {
-    fn observe(r: &Reader, text: &[String], q: &str, initial: Bits) -> Result<Self> {
+    fn observe(
+        r: &Reader,
+        text: &[String],
+        q: &str,
+        (initial, coarse): (Bits, Bits),
+        student: &Student,
+        flow: &mut cascade::Flow,
+    ) -> Result<Self> {
         let c = r.cycle.as_ref().unwrap();
-        let mut g = Graph::new(r, text, q)?;
+        let class = student.state.as_ref();
+        let (upper, mid, lower) = student
+            .layers
+            .as_ref()
+            .map_or((&c.upper, c.middle.as_ref(), &r.switch), |s| {
+                (&s.fields[0], Some(&s.fields[1]), &s.fields[2])
+            });
         let opening = r.open(text);
+        let mut g = Graph::with_class(r, text, q, opening.as_ref(), class)?;
         let lex = opening
             .as_ref()
             .map_or(&r.memory.lexicon, |v| &v.memory.lexicon);
         let words = anchors(lex, q);
         let mut paths = Paths::new();
-        let low = g.lower(&r.switch);
+        let low = g.lower(lower);
         paths.insert(Route::Lower, low.iter().map(|&v| v > 0.5).collect());
-        if let Some(mid) = &c.middle {
+        if let Some(mid) = mid {
             paths.insert(
                 Route::Middle,
                 (0..text.len())
@@ -128,20 +229,20 @@ impl Trace {
             Route::Detached,
             g.rows
                 .iter()
-                .map(|row| c.upper.predict(row).is_some())
+                .map(|row| upper.predict(row).is_some())
                 .collect(),
         );
         // Preserve addresses and positions. Withdraw one learned lexical
         // operand in the top decision, never a supplied word list.
         let rows: Vec<_> = (0..text.len())
-            .map(|i| g.enrich(&g.incoming(&low, c.middle.as_ref(), i), i))
+            .map(|i| g.enrich(&g.incoming(&low, mid, i), i))
             .collect();
         for w in &words {
             let hide = BTreeSet::from([w.clone()]);
             paths.insert(
                 Route::Hide(w.clone()),
                 rows.iter()
-                    .map(|row| c.upper.predict_view(row, Some(&hide)).is_some())
+                    .map(|row| upper.predict_view(row, Some(&hide)).is_some())
                     .collect(),
             );
         }
@@ -155,6 +256,7 @@ impl Trace {
                 &mut next,
                 &mut reread::Stats::default(),
                 None,
+                class,
             )?;
             paths.insert(Route::Reopen, next);
         }
@@ -164,20 +266,21 @@ impl Trace {
             .flatten()
             .map(|t| t.memory.take())
             .collect();
-        paths.insert(
-            Route::NoMemory,
-            g.dense(&r.switch, c.middle.as_ref(), &c.upper),
-        );
+        paths.insert(Route::NoMemory, g.dense(lower, mid, upper));
+        let mut priors = Vec::new();
         for (token, mem) in g.rows.iter_mut().flatten().zip(saved) {
             token.memory = mem;
-            token.prior.clear();
+            priors.push(std::mem::take(&mut token.prior));
         }
-        paths.insert(
-            Route::NoPrior,
-            g.dense(&r.switch, c.middle.as_ref(), &c.upper),
-        );
+        paths.insert(Route::NoPrior, g.dense(lower, mid, upper));
+        for (t, p) in g.rows.iter_mut().flatten().zip(priors) {
+            t.prior = p;
+        }
+        let active = dependencies(&g, &rows, upper, &paths, flow);
         Ok(Self {
-            rows,
+            coarse,
+            graph: g,
+            active,
             prompt: q.into(),
             text: text.to_vec(),
             words,
@@ -215,12 +318,15 @@ pub(in super::super) struct Student {
     bank: Vec<Trace>,
     // Local copy only. A failed replay drops the trial without changing
     // any of the course's original weights or positions.
-    learned: Option<Field>,
+    layers: Option<cascade::Layers>,
+    pub(in super::super) state: Option<known::Classroom>,
     history: Vec<Episode>,
+    // Unanswered contrasts are private requests, not evidence.
+    pending: BTreeMap<String, (BTreeSet<usize>, Vec<Dependency>)>,
     asked: BTreeSet<usize>,
     // A word is only a retrieval address. The associated intervention
     // must itself regenerate the entire answer on every matching old case.
-    rules: BTreeMap<String, BTreeSet<Route>>,
+    rules: BTreeMap<Dependency, BTreeSet<Route>>,
 }
 
 impl Student {
@@ -230,7 +336,10 @@ impl Student {
                 if b != yes {
                     continue;
                 }
-                for word in &episode.trace.words {
+                for (word, impact) in &episode.trace.active {
+                    if impact.is_disjoint(&changed(yes, &episode.trace.initial)) {
+                        continue;
+                    }
                     self.rules
                         .entry(word.clone())
                         .or_default()
@@ -245,7 +354,7 @@ impl Student {
             paths.retain(|path| {
                 self.history
                     .iter()
-                    .filter(|e| e.trace.words.contains(word))
+                    .filter(|e| e.trace.active.contains_key(word))
                     .all(|e| e.trace.paths.get(path).is_some_and(|b| e.permits(b)))
             });
             !paths.is_empty()
@@ -254,29 +363,39 @@ impl Student {
     fn replay(&self, t: &Trace) -> Bits {
         let mut proposals = BTreeSet::new();
         let trial;
-        if let Some(local) = &self.learned {
-            trial = prediction(local, t);
+        if let Some(local) = self
+            .layers
+            .as_ref()
+            .filter(|l| l.changed || self.state.as_ref().is_some_and(|c| c.fresh > 0))
+        {
+            trial = local.at(&t.graph, 0);
             if self
                 .history
                 .iter()
                 .all(|e| e.trace.prompt != t.prompt && e.trace.text != t.text)
-                && t.paths.values().any(|p| p == &trial)
+                && t.coarse != trial
+                && t.paths
+                    .iter()
+                    .any(|(k, p)| !matches!(k, Route::Hide(_)) && p == &trial)
                 && trial.contains(&true)
             {
                 proposals.insert(&trial);
             }
         }
-        for w in &t.words {
+        for (w, impact) in &t.active {
             for path in self.rules.get(w).into_iter().flatten() {
                 let Some(bits) = t.paths.get(path) else {
                     continue;
                 };
+                if impact.is_disjoint(&changed(bits, &t.initial)) {
+                    continue;
+                }
                 // No own-example replay, no multiple votes from the same
                 // exercise. Only a verified change on another text counts.
                 if self.history.iter().any(|e| {
                     e.trace.prompt != t.prompt
                         && e.trace.text != t.text
-                        && e.trace.words.contains(w)
+                        && e.trace.active.contains_key(w)
                         && e.accepted().is_some_and(|b| {
                             b != &e.trace.initial && e.trace.paths.get(path) == Some(b)
                         })
@@ -296,101 +415,14 @@ impl Student {
         r: &Reader,
         text: &[String],
         q: &str,
-        bits: Bits,
+        bits: (Bits, Bits),
     ) -> Result<String> {
-        if self.rules.is_empty() && self.learned.is_none() {
-            return Ok(render(text, &bits));
+        if self.rules.is_empty() && self.layers.is_none() {
+            return Ok(render(text, &bits.0));
         }
-        let trace = Trace::observe(r, text, q, bits)?;
+        let trace = Trace::observe(r, text, q, bits, self, &mut cascade::Flow::default())?;
         Ok(render(text, &self.replay(&trace)))
     }
-}
-
-fn prediction(f: &Field, t: &Trace) -> Bits {
-    t.rows.iter().map(|r| f.predict(r).is_some()).collect()
-}
-
-// Update only the private output row on **actually graded** positions.
-// Neither omitted positions nor internal counterfactuals supply labels.
-// The accepted whole answer is used solely as a veto on the result.
-fn adapt(old: &Field, e: &Episode, past: &[Episode]) -> Option<Field> {
-    let yes = e.accepted()?;
-    let mut evidence = e.marks.submitted.clone();
-    evidence.extend(e.retry.as_ref()?.1.submitted.iter().map(|(&i, &y)| (i, y)));
-    if prediction(old, &e.trace) == *yes {
-        return None;
-    }
-    let mut local = old.clone();
-    let assess = |f: &Field, mut grad: Option<&mut [f64]>| -> Option<Check> {
-        let mut c = Check {
-            lower: vec![],
-            upper: vec![],
-            loss: 0.,
-        };
-        for (&i, &b) in &evidence {
-            let row = &e.trace.rows[i];
-            let z = score(f, row);
-            let residual = f64::from(b) - z;
-            c.upper.push((z > 0.5) == b);
-            c.loss += residual * residual;
-            if let Some(dx) = grad.as_deref_mut() {
-                let (_, g) = independent::row_gradient(f, row, None, 0)?;
-                for (d, v) in dx.iter_mut().zip(g) {
-                    *d += residual * v;
-                }
-            }
-        }
-        Some(c)
-    };
-    for _ in 0..3 {
-        let mut dx = vec![0.; local.blocks[0].len() * 9];
-        let before = assess(&local, Some(&mut dx))?;
-        let norm = dx.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if !norm.is_finite() || norm < 1e-12 {
-            return None;
-        }
-        for x in &mut dx {
-            *x /= norm.max(1.);
-        }
-        let step = known::backtrack(|rate| {
-            let mut trial = local.clone();
-            known::adjust(&mut trial.blocks[0], &dx, rate);
-            if !assess(&trial, None).is_some_and(|c| c.preserves(&before)) {
-                return false;
-            }
-            local = trial;
-            true
-        });
-        if step == 0. {
-            return None;
-        }
-        if prediction(&local, &e.trace) == *yes {
-            // Protect old complete solutions and every previously sound
-            // partial judgment. Do not use trial outputs as observations.
-            for prev in past {
-                let after = prediction(&local, &prev.trace);
-                if let Some(ok) = prev.accepted() {
-                    if &after != ok {
-                        return None;
-                    }
-                } else {
-                    let before = prediction(old, &prev.trace);
-                    for (&i, &ok) in prev
-                        .marks
-                        .submitted
-                        .iter()
-                        .chain(prev.retry.iter().flat_map(|(_, m)| m.submitted.iter()))
-                    {
-                        if before[i] == ok && after[i] != ok {
-                            return None;
-                        }
-                    }
-                }
-            }
-            return Some(local);
-        }
-    }
-    None
 }
 
 fn protect(mut bits: Bits, marks: &Verdict) -> Bits {
@@ -406,10 +438,12 @@ struct Question {
     old: usize,
     proposal: Bits,
     separation: usize,
+    shared: Vec<Dependency>,
 }
 impl Student {
     fn ask(&self, t: &Trace, candidates: &Paths) -> Option<Question> {
         let mut best = None;
+        let here_diff = disputed(candidates);
         for (old, (trace, graded)) in self
             .bank
             .iter()
@@ -417,11 +451,27 @@ impl Student {
             .chain(self.history.iter().map(|e| (&e.trace, Some(e))))
             .enumerate()
         {
-            if self.asked.contains(&old)
-                || t.text == trace.text
-                || t.prompt == trace.prompt
-                || t.words.is_disjoint(&trace.words)
-            {
+            if self.asked.contains(&old) || t.text == trace.text || t.prompt == trace.prompt {
+                continue;
+            }
+            let other_paths: Paths = candidates
+                .keys()
+                .filter_map(|k| trace.paths.get(k).map(|v| (k.clone(), v.clone())))
+                .collect();
+            let other_diff = disputed(&other_paths);
+            let shared: Vec<_> = t
+                .active
+                .iter()
+                .filter(|(d, impact)| {
+                    !impact.is_disjoint(&here_diff)
+                        && trace
+                            .active
+                            .get(*d)
+                            .is_some_and(|p| !p.is_disjoint(&other_diff))
+                })
+                .map(|(d, _)| d.clone())
+                .collect();
+            if shared.is_empty() {
                 continue;
             }
             let mut groups = BTreeMap::<&Bits, BTreeSet<&Bits>>::new();
@@ -455,6 +505,7 @@ impl Student {
                         old,
                         proposal: b.clone(),
                         separation,
+                        shared: shared.clone(),
                     });
                 }
             }
@@ -465,10 +516,9 @@ impl Student {
 
 #[derive(Default)]
 struct Stats {
+    flow: cascade::Flow,
     prune: usize,
     novel: usize,
-    tried: usize,
-    committed: usize,
     base: usize,
     first: usize,
     final_ok: usize,
@@ -493,12 +543,13 @@ impl Student {
     fn practice(
         &mut self,
         t: Trace,
-        upper: &Field,
+        r: &Reader,
+        check: bool,
         teacher: &mut examiner::Teacher,
         stats: &mut Stats,
         may_ask: bool,
         verbose: bool,
-    ) {
+    ) -> Result<()> {
         let id = self.history.len();
         let first = self.replay(&t);
         let marks = teacher.mark(id, &first);
@@ -536,6 +587,27 @@ impl Student {
             let keep = protect(first.clone(), &marks);
             if distinct(&routes).len() > 1 {
                 stats.ambiguity += 1;
+                // Re-read the independent examples using today's memory
+                // before asking, without counting the replay as evidence.
+                if may_ask
+                    && !t.active.is_empty()
+                    && self.state.as_ref().is_some_and(|c| {
+                        c.fresh > 0 || self.layers.as_ref().is_some_and(|l| l.changed)
+                    })
+                {
+                    let mut updated = vec![];
+                    for b in &self.bank {
+                        updated.push(Trace::observe(
+                            r,
+                            &b.text,
+                            &b.prompt,
+                            (b.initial.clone(), b.coarse.clone()),
+                            self,
+                            &mut cascade::Flow::default(),
+                        )?);
+                    }
+                    self.bank = updated;
+                }
                 if let Some(question) = may_ask.then(|| self.ask(&t, &routes)).flatten() {
                     let old = question.old;
                     self.asked.insert(old);
@@ -548,12 +620,12 @@ impl Student {
                     stats.yes += usize::from(yes);
                     if verbose {
                         println!(
-                            "课堂追问\t{}\t另例「{}」的整答「{}」成立吗？\t{} 区分 {} 共词 {:?}",
+                            "课堂追问\t{}\t另例「{}」的整答「{}」成立吗？\t{} 区分 {} 有效依赖 {:?} 共词 {:?}",
                             t.prompt,
                             other.prompt,
                             render(&other.text, &question.proposal),
                             yes,
-                            question.separation,
+                            question.separation,question.shared,
                             t.words.intersection(&other.words).collect::<Vec<_>>()
                         );
                     }
@@ -567,6 +639,25 @@ impl Student {
                     stats.question_effect += usize::from(distinct(&routes).len() < before);
                 } else {
                     stats.unanswered += 1;
+                    if may_ask {
+                        let differences = disputed(&routes);
+                        let relevant: Vec<_> = t
+                            .active
+                            .iter()
+                            .filter(|(_, v)| !v.is_disjoint(&differences))
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        if verbose {
+                            println!(
+                                "课堂待查 {} 分歧原句 {:?} 待验证 {:?} 尚无独立另例",
+                                t.prompt,
+                                differences.iter().map(|&i| &t.text[i]).collect::<Vec<_>>(),
+                                relevant
+                            );
+                        }
+                        self.pending
+                            .insert(t.prompt.clone(), (differences, relevant));
+                    }
                 }
             }
             let options = distinct(&routes);
@@ -601,18 +692,12 @@ impl Student {
         };
         stats.final_ok += usize::from(episode.accepted().is_some());
         stats.failed += usize::from(episode.accepted().is_none());
-        if !episode.marks.whole && episode.accepted().is_some() {
-            stats.tried += 1;
-            if let Some(local) = adapt(
-                self.learned.as_ref().unwrap_or(upper),
-                &episode,
-                &self.history,
-            ) {
-                self.learned = Some(local);
-                stats.committed += 1;
-            }
+        self.descend(r, &episode, check, stats, verbose)?;
+        if episode.accepted().is_some() {
+            self.pending.remove(&episode.trace.prompt);
         }
         self.remember(episode);
+        Ok(())
     }
 }
 
@@ -633,7 +718,12 @@ pub(in super::super) fn teach(
         );
         r.silent = Some(silent);
     }
+    let snapshot = HippocampusPrefix::capture(&r.memory);
     let (student, _) = session(r, read, train, bank, true, verbose)?;
+    if let Some(state) = &student.state {
+        r.memory.shortcuts = state.shortcuts.clone();
+    }
+    snapshot.verify(&r.memory)?;
     r.student = Some(student);
     Ok(())
 }
@@ -649,30 +739,88 @@ fn session(
     let mut teacher = examiner::Teacher::with_bank(read, train, bank)?;
     let mut student = Student::default();
     let mut stats = Stats::default();
+    if r.cycle.as_ref().unwrap().feedback {
+        let state = r.course.as_ref().unwrap().classroom();
+        stats.flow.was = state.shortcuts.count();
+        student.state = Some(state);
+        student.layers = Some(cascade::Layers::new(r));
+    }
     let mut cost = Cost {
         capture: true,
         ..Default::default()
     };
     let mut seen = BTreeSet::new();
+    // Partition by passage before seeing results. Repetitions and
+    // corrections of one observation can never move it to the check side.
+    let mut split = BTreeMap::new();
+    for [title, _, _] in train {
+        let n = split.len();
+        split.entry(title).or_insert(n % 4 == 3);
+    }
     for [title, q, _] in bank.iter().chain(train) {
         if !seen.insert(q) {
             return Err("duplicate classroom prompt".into());
         }
         let text = &read[title];
         r.cycle.as_ref().unwrap().answer(r, text, q, &mut cost)?;
-        let trace = Trace::observe(r, text, q, cost.draft.take().unwrap())?;
+        let trace = Trace::observe(
+            r,
+            text,
+            q,
+            cost.draft.take().unwrap(),
+            &student,
+            &mut stats.flow,
+        )?;
         if student.bank.len() < bank.len() {
             student.bank.push(trace);
             continue;
         }
+        if verbose {
+            if let Some(rd) = &trace.graph.reading {
+                let grouped = |kind: usize| {
+                    rd.tags
+                        .iter()
+                        .filter_map(|(s, f, _)| {
+                            let slot = if rd.settled.contains(&(f / 2)) {
+                                0
+                            } else if f % 2 == 1 {
+                                1
+                            } else {
+                                2
+                            };
+                            (slot == kind
+                                && trace
+                                    .graph
+                                    .rows
+                                    .iter()
+                                    .flatten()
+                                    .any(|t| t.prior.iter().any(|p| p.0 == *f)))
+                            .then_some((f / 2, s))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                println!(
+                    "课堂判别 {} 熟练 {:?} 已确认 {:?} 待证 {:?} 影响 {:?}",
+                    q,
+                    grouped(0),
+                    grouped(1),
+                    grouped(2),
+                    trace.active
+                );
+            }
+        }
         student.practice(
             trace,
-            &r.cycle.as_ref().unwrap().upper,
+            r,
+            split[title],
             &mut teacher,
             &mut stats,
             may_ask,
             verbose,
-        );
+        )?;
+    }
+    if let Some(state) = &mut student.state {
+        r.course.as_ref().unwrap().finish_class(state);
     }
     // Read keys for paired reporting only after the last submission.
     stats.base = 0;
@@ -695,10 +843,36 @@ fn session(
         "课堂核验 只删错句 {} 补选正确 {} 工作台试调 {} 验收 {} 回退 {}",
         stats.prune,
         stats.novel,
-        stats.tried,
-        stats.committed,
-        stats.tried - stats.committed
+        stats.flow.trials[0],
+        stats.flow.changes[0],
+        stats.flow.trials[0] - stats.flow.changes[0]
     );
+    if let Some(c) = &student.state {
+        let f = &stats.flow;
+        println!(
+            "课堂覆盖 原句可表示位置 {} 无既有读出题 {} 未解分歧 {} 其中无有效依赖 {}",
+            c.representable,
+            c.unrepresented,
+            student.pending.len(),
+            student
+                .pending
+                .values()
+                .filter(|(_, v)| v.is_empty())
+                .count()
+        );
+        if verbose {
+            c.shortcuts.audit(|d| format!("关系#{d}"));
+        }
+        println!(
+            "课堂逐层 上中底正选 {:?} 其中纠错 {:?} 试调 {:?} 通过 {:?} 整题到关系 {} 其中纠错 {}",
+            f.passed, f.corrected, f.trials, f.changes, f.closed, f.fixed
+        );
+        println!("课堂关系 新来源 {} 旧题 {} 提名 {} 定位 {} 支持稀疏冲突缺条件 {:?} 独立 {} 双视图 {} 海马体 {} 到 {} 否决 {}",c.fresh,c.repeated,c.submitted,c.matched,c.reviewed,c.independent,c.witnessed,f.was,c.shortcuts.count(),c.vetoes);
+        println!(
+            "课堂探寻 挂接 {} 熟练 {} 已确认 {} 待证 {} 影响选句 {} 重开 {}",
+            f.tags, f.settled, f.confirmed, f.unresolved, f.effective, f.reopened
+        );
+    }
     Ok((student, stats))
 }
 
@@ -711,7 +885,9 @@ mod tests {
             text: vec![format!("{name}1"), format!("{name}2")],
             words: BTreeSet::from(["x".to_owned()]),
             initial: vec![true, false],
-            rows: vec![],
+            graph: Graph::default(),
+            coarse: vec![true, false],
+            active: Effects::from([(Dependency::Word("x".to_owned()), BTreeSet::from([0, 1]))]),
             paths: Paths::from([
                 (Route::Lower, vec![false, true]),
                 (Route::Middle, vec![true, false]),
@@ -856,6 +1032,66 @@ mod tests {
         s.asked.insert(q.old);
         assert!(s.ask(&b, &b.paths).is_none());
         assert_eq!(s.rules, verified);
+    }
+
+    #[test]
+    fn a_common_form_cannot_replace_a_shared_effect_on_the_disagreement() {
+        let mut s = Student::default();
+        let mut old = example("A");
+        let mut now = example("B");
+        s.bank.push(old);
+        now.active.clear();
+        assert!(s.ask(&now, &now.paths).is_none());
+        let d = Dependency::Readout(5);
+        now.active.insert(d.clone(), BTreeSet::from([0]));
+        assert!(s.ask(&now, &now.paths).is_none());
+        old = s.bank.pop().unwrap();
+        old.words.clear();
+        old.active = Effects::from([(d.clone(), BTreeSet::from([1]))]);
+        s.bank.push(old);
+        assert_eq!(s.ask(&now, &now.paths).unwrap().shared, vec![d]);
+        let differ_only_at_second = Paths::from([
+            (Route::Lower, vec![true, false]),
+            (Route::Middle, vec![true, true]),
+        ]);
+        assert!(s.ask(&now, &differ_only_at_second).is_none());
+    }
+
+    #[test]
+    fn classroom_feedback_reaches_memory_but_not_the_control_or_exam() -> Result<()> {
+        let read = lessons("primer/read")?;
+        let train = load("primer/train")?;
+        let (intro, first, drills, bank) = classroom(&read, &train, true, true);
+        let mut r = Reader::learn(&intro, &first, 31, false, None, 2, true, true, true, None)?;
+        let baseline = r.memory.shortcuts.clone();
+        let initial = baseline.count();
+        teach(&mut r, &read, &drills, &bank, false)?;
+        let s = r.student.as_ref().unwrap();
+        let state = s.state.as_ref().unwrap();
+        let other = r.silent.as_ref().unwrap().state.as_ref().unwrap();
+        assert!(
+            state.fresh > 0
+                && state.fresh <= s.history.iter().filter(|e| e.accepted().is_some()).count()
+        );
+        assert_eq!(state.repeated, 0);
+        assert!(state.matched > 0 && state.witnessed > 0);
+        assert!(Arc::ptr_eq(&r.memory.shortcuts, &state.shortcuts));
+        assert!(!Arc::ptr_eq(&state.shortcuts, &other.shortcuts));
+        assert_eq!(baseline.count(), initial);
+        let n = state.shortcuts.count();
+        let q = &drills[0];
+        let _ = s.apply(
+            &r,
+            &read[&q[0]],
+            &q[1],
+            (
+                s.history[0].trace.initial.clone(),
+                s.history[0].trace.coarse.clone(),
+            ),
+        )?;
+        assert_eq!(state.shortcuts.count(), n);
+        assert_eq!(s.history.len(), drills.len());
+        Ok(())
     }
 
     #[test]

@@ -111,6 +111,21 @@ impl Route {
 }
 
 impl Shortcuts {
+    pub(crate) fn conditions(&self) -> Vec<(usize, Cues)> {
+        self.routes
+            .iter()
+            .flat_map(|(&d, r)| {
+                r.iter()
+                    .filter(|(_, v)| v.failed.is_empty())
+                    .map(move |(c, _)| (d, c.clone()))
+            })
+            .collect()
+    }
+    pub(crate) fn veto(&mut self, d: usize, cues: &Cues, source: &str) {
+        if let Some(r) = self.routes.get_mut(&d).and_then(|m| m.get_mut(cues)) {
+            r.failed.insert(source.to_owned());
+        }
+    }
     // A verified route can protect its literal cues during the next lexicon
     // update. Never introduce a predicted answer or concatenate separate cues.
     pub(crate) fn verified_words(&self) -> BTreeSet<&str> {
@@ -221,6 +236,24 @@ mod tests {
         assert_eq!(lookup("b", "a"), None);
     }
 
+    #[test]
+    fn revocation_is_scoped_to_one_cue_and_one_snapshot() {
+        let mut s = Shortcuts::default();
+        let x = [1., 0., 0.];
+        let y = [0., 1., 0.];
+        for w in ["a", "b"] {
+            let cue = vec![(w.to_owned(), None)];
+            for source in ["1", "2", "3"] {
+                s.observe(7, &cue, x, y, source, source == "3", true);
+            }
+        }
+        let mut new = s.clone();
+        new.veto(7, &vec![("a".to_owned(), None)], "counterexample");
+        assert_eq!(s.count(), 2);
+        assert_eq!(new.count(), 1);
+        assert!(!new.recognizes(7, 0, y, &[("a".into(), x)]));
+        assert!(new.recognizes(7, 0, y, &[("b".into(), x)]));
+    }
     #[test]
     fn repeated_sources_cannot_consolidate_and_contradictions_reopen_one_route() {
         let mut book = Shortcuts::default();

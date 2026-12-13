@@ -4,7 +4,7 @@
 use super::*;
 
 mod converge;
-pub(super) use converge::{adjust, backtrack, Course, Reading};
+pub(super) use converge::{adjust, backtrack, Classroom, Course, Reading};
 mod explore;
 
 struct Pending {
