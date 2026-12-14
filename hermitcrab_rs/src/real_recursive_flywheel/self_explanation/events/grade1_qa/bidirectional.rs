@@ -8,16 +8,23 @@ pub(super) mod seminar;
 
 struct Link {
     at: usize,
+    frame: independent::Frame,
     sources: Vec<usize>,
 }
 
 #[derive(Default)]
 struct Graph {
     rows: Vec<Vec<Token>>,
+    /// Pre-abstraction Layer-0 rows for frozen `switch` whenever `A#k` higher-layer
+    /// abstract relations are attached to `rows` for `middle` & `upper`.
+    base_rows: Option<Vec<Vec<Token>>>,
     links: Vec<Vec<Link>>,
+    local_meta: BTreeMap<usize, blocks::RoomInfo>,
     reading: Option<known::Reading>,
     attached: usize,
     previous: usize,
+    role_bridges: usize,
+    intersection: chunks::IntersectionStats,
 }
 
 fn score(field: &Field, t: &[Token]) -> f64 {
@@ -49,17 +56,24 @@ impl Graph {
         view: Option<&blocks::Opening>,
         class: Option<&known::Classroom>,
     ) -> Result<Self> {
-        let rows = text
-            .iter()
-            .map(|s| pair_in(&reader.memory, &reader.encoder, q, s, view))
-            .collect::<Result<Vec<_>>>()?;
+        let mut rows = Vec::with_capacity(text.len());
+        let mut intersection = chunks::IntersectionStats::default();
+        for s in text {
+            let (row, st) = pair_in_stats(&reader.memory, &reader.encoder, q, s, view)?;
+            rows.push(row);
+            intersection.add(st);
+        }
         // Exclude the common question prefix. Otherwise all pairs would
         // appear connected, even if the sentences have no shared word.
         let words = blocks::words(
-            view.map_or(&reader.memory.lexicon, |v| &v.memory.lexicon),
+            view.map_or(&reader.memory.lexicon, |v| {
+                v.lexicon(&reader.memory.lexicon)
+            }),
             q,
         );
-        Self::assemble(reader, text, q, view, &words, rows, class)
+        let mut g = Self::assemble(reader, text, q, view, &words, rows, class)?;
+        g.intersection = intersection;
+        Ok(g)
     }
 
     fn assemble(
@@ -106,30 +120,66 @@ impl Graph {
             .iter()
             .enumerate()
             .map(|(i, row)| {
-                row.iter()
-                    .enumerate()
-                    .skip(start)
-                    .filter_map(|(at, w)| {
-                        let hits = &postings[w.text.as_str()];
-                        (hits.len() > 1).then(|| Link {
+                let mut out = Vec::new();
+                for (at, w) in row.iter().enumerate().skip(start) {
+                    let hits = &postings[w.text.as_str()];
+                    if hits.len() <= 1 {
+                        continue;
+                    }
+                    let prev: Vec<_> = hits.iter().copied().filter(|&s| s < i).collect();
+                    if !prev.is_empty() {
+                        out.push(Link {
                             at,
-                            sources: hits.iter().copied().filter(|&s| s != i).collect(),
-                        })
-                    })
-                    .collect()
+                            frame: independent::Frame::ReadingPrev,
+                            sources: prev,
+                        });
+                    }
+                    let next: Vec<_> = hits.iter().copied().filter(|&s| s > i).collect();
+                    if !next.is_empty() {
+                        out.push(Link {
+                            at,
+                            frame: independent::Frame::ReadingNext,
+                            sources: next,
+                        });
+                    }
+                }
+                out
             })
             .collect();
         Ok(Self {
             rows,
+            base_rows: None,
             links,
+            local_meta: view.map(|v| v.meta.clone()).unwrap_or_default(),
             reading,
             attached,
             previous,
+            role_bridges: view.map_or(0, |v| v.bridges.len()),
+            intersection: chunks::IntersectionStats::default(),
         })
     }
 
+    fn lower_rows(&self) -> &[Vec<Token>] {
+        self.base_rows.as_deref().unwrap_or(&self.rows)
+    }
+
     fn lower(&self, field: &Field) -> Vec<f64> {
-        self.rows.iter().map(|t| score(field, t)).collect()
+        self.lower_rows().iter().map(|t| score(field, t)).collect()
+    }
+
+    fn apply_abstract(&mut self, bank: &chunks::AbstractRelationBank, book: Option<&blocks::Book>) {
+        if bank.words.is_empty() {
+            return;
+        }
+        if self.base_rows.is_none() {
+            self.base_rows = Some(self.rows.clone());
+        }
+        let local_meta = &self.local_meta;
+        for row in &mut self.rows {
+            bank.apply(row, |id| {
+                local_meta.get(&id).or_else(|| book.and_then(|b| b.meta.get(&id)))
+            });
+        }
     }
 
     // Dense reference and upper training use the normal independent atom
@@ -141,7 +191,7 @@ impl Graph {
         for link in &self.links[i] {
             for &s in &link.sources {
                 t[link.at].incoming.push(words::Edge {
-                    frame: independent::Frame::Reading,
+                    frame: link.frame,
                     source: link.at,
                     depth: 0,
                     rotation: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
@@ -180,12 +230,19 @@ impl Graph {
             .collect()
     }
 
+    fn scores(&self, low: &Field, middle: Option<&Field>, upper: &Field) -> Vec<f64> {
+        let raw = self.lower(low);
+        (0..raw.len())
+            .map(|i| score(upper, &self.enrich(&self.incoming(&raw, middle, i), i)))
+            .collect()
+    }
+
     fn demand(&self, upper: &Field, i: usize) -> Demand<'_> {
         let t = &self.rows[i];
         let links = &self.links[i];
         let mut terms = Vec::new();
         for link in links {
-            let response = independent::reading_response(upper, t, link.at);
+            let response = independent::reading_response(upper, t, link.at, link.frame);
             terms.push((response, link.sources.as_slice()));
         }
         Demand {
@@ -326,11 +383,60 @@ pub(super) struct Cost {
     revised: usize,
     middle: usize,
     bottom: usize,
+    recall_asked: usize,
+    recall_eligible: usize,
+    recall_predicted: usize,
+    cross_changed: usize,
+    fold: independent::FoldStats,
+    role_bridges: usize,
+    intersection: chunks::IntersectionStats,
 }
 impl Cost {
     pub(super) fn report(&self) {
         self.close.report();
+        if self.fold.rows > 0 {
+            let rate = if self.fold.pairs_total > 0 {
+                100.0
+                    * (self.fold.pairs_total - self.fold.pairs_evaluated) as f64
+                    / self.fold.pairs_total as f64
+            } else {
+                0.0
+            };
+            println!(
+                "同房折叠 句次 {} 房总/命中/排除 {}/{}/{} 跨组总/展开/剪枝 {}/{}/{} 3D对 {}/{} 剪枝率 {:.1}% 分层早停 T0/T1/T2 {}/{}/{} 升级T2 {}(对{}) 同权重遮跨关系改选 {}",
+                self.fold.rows,
+                self.fold.same_room_total,
+                self.fold.same_room_hits,
+                self.fold.same_room_eliminated,
+                self.fold.cross_groups_total,
+                self.fold.cross_groups_unfolded,
+                self.fold.cross_groups_pruned,
+                self.fold.pairs_evaluated,
+                self.fold.pairs_total,
+                rate,
+                self.fold.t0_stops,
+                self.fold.t1_stops,
+                self.fold.t2_stops,
+                self.fold.t2_escalations,
+                self.fold.t2_pairs_evaluated,
+                self.cross_changed
+            );
+        }
+        if self.intersection.checked > 0 || self.role_bridges > 0 {
+            println!(
+                "高阶关系闭环 SO(3)角色桥 {} 交点反推 检验 {} 闭环 {} 补全底层 {} 冲突拦截 {}",
+                self.role_bridges,
+                self.intersection.checked,
+                self.intersection.closed,
+                self.intersection.recovered,
+                self.intersection.vetoed
+            );
+        }
         if self.visited > 0 {
+            println!(
+                "召回漏斗 派发 {} 准入 {} 预测 {} 挂接 {}",
+                self.recall_asked, self.recall_eligible, self.recall_predicted, self.attached
+            );
             if self.previous > 0 {
                 println!("启蒙关系挂接 {}", self.previous);
                 if self.audited > 0 {
@@ -423,11 +529,11 @@ fn rehearse(low: &mut Field, middle: Option<&Field>, upper: &Field, lessons: &[L
                 }
             }
             if let Some(delta) = descent.as_deref_mut() {
-                for (t, weight) in lesson.graph.rows.iter().zip(down) {
+                for (t, weight) in lesson.graph.lower_rows().iter().zip(down) {
                     if weight == 0. {
                         continue;
                     }
-                    let (_, g) = independent::row_gradient(trial, t, None, 0).unwrap();
+                    let (_, g) = independent::all_rows_gradient(trial, t, None).unwrap();
                     for (d, a) in delta.iter_mut().zip(g) {
                         *d += weight * a;
                     }
@@ -479,7 +585,7 @@ fn middle_check(
                         continue;
                     }
                     let (_, grad) =
-                        independent::row_gradient(mid, &g.enrich(&masked, j), None, 0).unwrap();
+                        independent::all_rows_gradient(mid, &g.enrich(&masked, j), None).unwrap();
                     for (v, d) in delta.iter_mut().zip(grad) {
                         *v += residual * weight * d;
                     }
@@ -491,8 +597,12 @@ fn middle_check(
 }
 
 fn tune(low: &mut Field, level: &str, assess: impl Fn(&Field, Option<&mut Vec<f64>>) -> Check) {
-    for round in 1..=3 {
-        let mut dx = vec![0.; low.blocks[0].len() * 9];
+    let total_params = low.blocks.len() * low.blocks.first().map_or(0, Vec::len) * 9;
+    if total_params == 0 {
+        return;
+    }
+    for round in 1..=6 {
+        let mut dx = vec![0.; total_params];
         let before = assess(low, Some(&mut dx));
         let len = dx.iter().map(|x| x * x).sum::<f64>().sqrt();
         if len < 1e-12 || !len.is_finite() {
@@ -504,7 +614,7 @@ fn tune(low: &mut Field, level: &str, assess: impl Fn(&Field, Option<&mut Vec<f6
         let mut loss = before.loss;
         let step = known::backtrack(|rate| {
             let mut trial = low.clone();
-            known::adjust(&mut trial.blocks[0], &dx, rate);
+            independent::adjust_all_rows(&mut trial, &dx, rate);
             let after = assess(&trial, None);
             if !after.preserves(&before) {
                 return false;
@@ -517,7 +627,7 @@ fn tune(low: &mut Field, level: &str, assess: impl Fn(&Field, Option<&mut Vec<f6
             "上层回传 {round} {level}步长 {step:.6} 训练误差 {:.6} -> {loss:.6}",
             before.loss
         );
-        if step == 0. {
+        if step == 0. || (before.loss - loss) < 1e-5 {
             break;
         }
     }
@@ -577,9 +687,98 @@ pub(super) struct Loop {
     guards: Vec<Lesson>,
     feedback: bool,
     detail: Option<reread::Detail>,
+    pub(super) abstract_bank: chunks::AbstractRelationBank,
+    pub(super) dual: Option<independent::DualDynamicAttn>,
     upper: Field,
     middle: Option<Field>,
     before: Option<Field>,
+}
+
+/// Verified-route exclusion + contrastive component stripping:
+/// On every positive training row already solved by `switch`, mask out settled global
+/// `D#` rooms ("已被验证过的正确关系不参加计算"). If an alternative route STILL solves it
+/// ("殊途同归"), ablate each surviving role class one by one ("找不同去成分") to extract
+/// the minimal necessary core, then abstract cross-passage invariants into `A#k (3x6·抽)`.
+fn discover_abstract_bank(
+    switch: &Field,
+    lessons: &[Lesson],
+    book: Option<&blocks::Book>,
+    train: &[[String; 3]],
+    seed: u64,
+) -> chunks::AbstractRelationBank {
+    let mut witnesses: Vec<(String, Vec<chunks::RoleClass>, usize)> = Vec::new();
+    for (lesson, [title, _, _]) in lessons.iter().zip(train) {
+        let local_meta = &lesson.graph.local_meta;
+        let room_info = |id: usize| {
+            local_meta
+                .get(&id)
+                .or_else(|| book.and_then(|b| b.meta.get(&id)))
+        };
+        for (i, row) in lesson.graph.lower_rows().iter().enumerate() {
+            if !lesson.truth[i] {
+                continue;
+            }
+            // 1. Primary route already verified correct.
+            if score(switch, row) <= 0.5 {
+                continue;
+            }
+            // 2. Exclude settled memorized rooms (D#) and verify convergence ("殊途同归").
+            let Some(alt_score) = independent::score_without_settled_ground(switch, row) else {
+                continue;
+            };
+            if alt_score <= 0.5 {
+                continue;
+            }
+            let settled_dropped: usize = row
+                .iter()
+                .flat_map(|t| t.grounded.iter())
+                .filter(|&&(slot, _)| slot < blocks::FRONTIER_GROUND_BASE)
+                .count();
+            // 3. Collect surviving transferable role classes on the alternative route.
+            let mut present_roles = BTreeSet::new();
+            for t in row {
+                for &(slot, _) in &t.grounded {
+                    if slot < blocks::FRONTIER_GROUND_BASE {
+                        continue;
+                    }
+                    if let Some(info) = room_info(slot) {
+                        if let Some(rc) = chunks::RoleClass::classify_room(info) {
+                            present_roles.insert(rc);
+                        }
+                    }
+                }
+            }
+            // 4. Component stripping ("找不同去成分"): ablate each role class one by one
+            //    with settled D# still masked; keep only role classes whose removal actually
+            //    reduces the alternative score.
+            let mut core = Vec::new();
+            let mut dispensable = 0usize;
+            for &rc in &present_roles {
+                let mut ablated = row.clone();
+                for t in &mut ablated {
+                    t.grounded.retain(|&(slot, _)| {
+                        if slot < blocks::FRONTIER_GROUND_BASE {
+                            return true;
+                        }
+                        !room_info(slot)
+                            .and_then(chunks::RoleClass::classify_room)
+                            .is_some_and(|c| c == rc)
+                    });
+                }
+                let without_rc = independent::score_without_settled_ground(switch, &ablated)
+                    .unwrap_or(alt_score);
+                if alt_score - without_rc > 1e-4 || without_rc <= 0.5 {
+                    core.push(rc);
+                } else {
+                    dispensable += 1;
+                }
+            }
+            if !core.is_empty() {
+                witnesses.push((title.clone(), core, settled_dropped + dispensable));
+            }
+        }
+    }
+    chunks::AbstractRelationBank::discover(&witnesses, seed, 4)
 }
 
 // One middle readout per sentence. Its per-source contributions are
@@ -634,6 +833,33 @@ impl Loop {
             });
         }
         let before = audit.then(|| reader.switch.clone());
+        let abstract_bank = if reader.cross {
+            let bank = discover_abstract_bank(
+                &reader.switch,
+                &lessons,
+                reader.encoder.book.as_deref(),
+                train,
+                reader.encoder.seed,
+            );
+            println!(
+                "殊途同归抽象 收敛证 {} 去成分 {} 抽象新层 {} 个{}",
+                bank.convergent_rows,
+                bank.stripped_components,
+                bank.words.len(),
+                if bank.words.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", bank.summary())
+                }
+            );
+            for l in &mut lessons {
+                l.graph
+                    .apply_abstract(&bank, reader.encoder.book.as_deref());
+            }
+            bank
+        } else {
+            chunks::AbstractRelationBank::default()
+        };
         let mut middle = None;
         for depth in 1..=hops {
             println!("反馈层 {depth}");
@@ -658,7 +884,7 @@ impl Loop {
                 }
             }
             let old = reader.primer.as_ref().and_then(|p| p.cycle.as_ref());
-            let upper = independent::continue_switch(
+            let upper = independent::continue_switch_layered(
                 &examples,
                 &reader.encoder,
                 &labels,
@@ -671,6 +897,8 @@ impl Loop {
                         c.middle.as_ref()
                     }
                 }),
+                reader.cross,
+                true,
             );
             if feedback {
                 if let Some(mid) = middle.as_mut() {
@@ -692,10 +920,105 @@ impl Loop {
                 } else {
                     None
                 };
+                // Fit Dynamic D×D Zero-Padded Residual-Free Dual-Layer Cross-Relation Attn (M1 + M2):
+                // - Inherit from primer so multi-hop relation skills carry into grade1.
+                // - Train on BOTH masked-shortcut base (hiding D# and private wb!) and full base
+                //   so M1 & M2 learn true transferable 1-hop + 2-hop cross-relation geometry!
+                let dual = if reader.cross {
+                    let mut model = reader
+                        .primer
+                        .as_ref()
+                        .and_then(|p| p.cycle.as_ref())
+                        .and_then(|c| c.dual.clone())
+                        .unwrap_or_else(independent::DualDynamicAttn::new);
+                    let book_meta = reader.encoder.book.as_deref().map(|b| &b.meta);
+                    let chunk_meta = reader.encoder.book.as_deref().map(|b| &b.chunks.meta);
+                    let mut packed = Vec::with_capacity(lessons.len());
+                    for l in &lessons {
+                        let base_full = l.graph.scores(&reader.switch, middle.as_ref(), &upper);
+                        let raw = l.graph.lower(&reader.switch);
+                        let enriched: Vec<Vec<Token>> = (0..raw.len())
+                            .map(|i| {
+                                l.graph
+                                    .enrich(&l.graph.incoming(&raw, middle.as_ref(), i), i)
+                            })
+                            .collect();
+                        let base_masked: Vec<f64> = enriched
+                            .iter()
+                            .enumerate()
+                            .map(|(i, row)| {
+                                independent::score_without_settled_ground(&upper, row)
+                                    .unwrap_or(base_full[i])
+                            })
+                            .collect();
+                        let local_meta = &l.graph.local_meta;
+                        let room_info = |id: usize| {
+                            abstract_bank
+                                .room_meta
+                                .get(&id)
+                                .or_else(|| local_meta.get(&id))
+                                .or_else(|| chunk_meta.and_then(|m| m.get(&id)))
+                                .or_else(|| book_meta.and_then(|m| m.get(&id)))
+                        };
+                        let (q_vec, s_vecs, max_ch) =
+                            independent::pack_active_passage(&enriched, room_info);
+                        model.channels = model.channels.max(max_ch);
+                        packed.push((base_full, base_masked, q_vec, s_vecs, l.truth.clone()));
+                    }
+                    let eval_suite = |m: &independent::DualDynamicAttn| -> (usize, f64) {
+                        let mut exact = 0usize;
+                        let mut masked_loss = 0.0;
+                        for (bf, bm, qv, svs, tr) in &packed {
+                            let (_, _, _, y_full) = m.forward_passage(bf, qv, svs);
+                            if y_full.iter().zip(tr).all(|(&y, &t)| (y > 0.5) == t) {
+                                exact += 1;
+                            }
+                            let (_, _, _, y_mask) = m.forward_passage(bm, qv, svs);
+                            for (&y, &t) in y_mask.iter().zip(tr) {
+                                let tgt = if t { 1.0 } else { 0.0 };
+                                masked_loss += 0.5 * (y - tgt).powi(2);
+                            }
+                        }
+                        (exact, masked_loss)
+                    };
+                    let (before_exact, before_loss) = eval_suite(&model);
+                    let mut best = model.clone();
+                    let mut best_score = (before_exact, -before_loss);
+                    for _ in 0..8 {
+                        for (bf, bm, qv, svs, tr) in &packed {
+                            model.step_passage(bm, qv, svs, tr, 0.005, 2e-2);
+                            model.step_passage(bf, qv, svs, tr, 0.008, 2e-2);
+                        }
+                        let (ex, ml) = eval_suite(&model);
+                        if ex >= best_score.0 && (ex > best_score.0 || -ml > best_score.1) {
+                            best = model.clone();
+                            best_score = (ex, -ml);
+                        }
+                    }
+                    let (after_exact, after_loss) = eval_suite(&best);
+                    println!(
+                        "双层动态D×D 活跃维 {}×{} M1块 {} M2块 {} 遮捷径误差 {:.4} -> {:.4} 训练整题 {}/{} -> {}/{}",
+                        best.active_dim(),
+                        best.active_dim(),
+                        best.m1.len(),
+                        best.m2.len(),
+                        before_loss,
+                        after_loss,
+                        before_exact,
+                        packed.len(),
+                        after_exact,
+                        packed.len(),
+                    );
+                    Some(best)
+                } else {
+                    None
+                };
                 return Ok(Self {
                     guards: lessons,
                     feedback,
                     detail,
+                    abstract_bank,
+                    dual,
                     upper,
                     before,
                     middle,
@@ -706,6 +1029,20 @@ impl Loop {
         unreachable!("at least one hop")
     }
 
+    pub(super) fn apply_lexicon_feedback(&self, memory: &mut SlimHippocampus) -> usize {
+        let Some(detail) = &self.detail else {
+            return 0;
+        };
+        let mut applied = 0usize;
+        for (parent, parts) in &detail.verified_splits {
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            if memory.feedback_split_word(parent, &refs) {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
     pub(super) fn answer(
         &self,
         reader: &Reader,
@@ -714,7 +1051,10 @@ impl Loop {
         cost: &mut Cost,
     ) -> Result<String> {
         let mut graph = Graph::new(reader, text, q)?;
+        graph.apply_abstract(&self.abstract_bank, reader.encoder.book.as_deref());
         cost.previous += graph.previous;
+        cost.role_bridges += graph.role_bridges;
+        cost.intersection.add(graph.intersection);
         if let Some(r) = &graph.reading {
             cost.reused += r.reused;
             cost.branch_proposed += usize::from(r.branch_proposed);
@@ -726,6 +1066,9 @@ impl Loop {
             }
             cost.visited += r.visited;
             cost.dense += r.dense;
+            cost.recall_asked += r.recall_asked;
+            cost.recall_eligible += r.recall_eligible;
+            cost.recall_predicted += r.recall_predicted;
             if reader.verbose {
                 println!(
                     "  提交前 {q} 片段 {:?} 原文确认 {} 挂接 {} 待问 {:?}",
@@ -776,7 +1119,7 @@ impl Loop {
             if self.middle.is_some() {
                 cache.fill(None);
             }
-            let low = |s: usize| score(&reader.switch, &graph.rows[s]);
+            let low = |s: usize| score(&reader.switch, &graph.lower_rows()[s]);
             chosen.push(d.resolve(
                 &mut cache,
                 |j| {
@@ -802,6 +1145,33 @@ impl Loop {
         .iter()
         .flatten()
         .count();
+        let base_chosen = chosen.clone();
+        let mut dual_eval_cache: Option<(Vec<f64>, independent::ActiveDVec, Vec<independent::ActiveDVec>)> =
+            None;
+        if let Some(dual) = &self.dual {
+            let base_scores = graph.scores(&reader.switch, self.middle.as_ref(), &self.upper);
+            let raw = graph.lower(&reader.switch);
+            let enriched: Vec<Vec<Token>> = (0..raw.len())
+                .map(|i| {
+                    graph.enrich(&graph.incoming(&raw, self.middle.as_ref(), i), i)
+                })
+                .collect();
+            let book_meta = reader.encoder.book.as_deref().map(|b| &b.meta);
+            let chunk_meta = reader.encoder.book.as_deref().map(|b| &b.chunks.meta);
+            let local_meta = &graph.local_meta;
+            let room_info = |id: usize| {
+                self.abstract_bank
+                    .room_meta
+                    .get(&id)
+                    .or_else(|| local_meta.get(&id))
+                    .or_else(|| chunk_meta.and_then(|m| m.get(&id)))
+                    .or_else(|| book_meta.and_then(|m| m.get(&id)))
+            };
+            let (q_vec, s_vecs, _) = independent::pack_active_passage(&enriched, room_info);
+            let (_, _, _, y2) = dual.forward_passage(&base_scores, &q_vec, &s_vecs);
+            chosen = y2.iter().map(|&v| v > 0.5).collect();
+            dual_eval_cache = Some((base_scores, q_vec, s_vecs));
+        }
         let mut final_bits = chosen.clone();
         let mut intact = chosen.clone();
         if reader.reread {
@@ -822,7 +1192,7 @@ impl Loop {
                                         return false;
                                     }
                                     cost.bottom += 1;
-                                    score(&reader.switch, &graph.rows[i]) <= 0.5
+                                    score(&reader.switch, &graph.lower_rows()[i]) <= 0.5
                                 },
                                 |g| (g > 0.25) != yes,
                             )
@@ -853,8 +1223,32 @@ impl Loop {
             // Separate diagnostics only. Neither reference can change the
             // answer, its search budget, or the teacher's training batch.
             let dense = graph.dense(&reader.switch, self.middle.as_ref(), &self.upper);
-            if dense != chosen {
+            if dense != base_chosen {
                 return Err(format!("sparse/dense disagreement on {q}").into());
+            }
+            if reader.cross {
+                let raw = graph.lower(&reader.switch);
+                for (i, &want) in base_chosen.iter().enumerate() {
+                    let row = graph.enrich(&graph.incoming(&raw, self.middle.as_ref(), i), i);
+                    let folded = independent::predict_folded(&self.upper, &row, None, &mut cost.fold)
+                        .ok_or_else(|| format!("folded evaluation failed on {q}"))?;
+                    if folded != want {
+                        return Err(format!("folded/dense disagreement on {q} row {i}").into());
+                    }
+                    if let Some(no_cross) = independent::score_without_cross(&self.upper, &row) {
+                        if (no_cross > 0.5) != want {
+                            cost.cross_changed += 1;
+                        }
+                    }
+                }
+                if let (Some(dual), Some((base_scores, q_vec, s_vecs))) =
+                    (&self.dual, &dual_eval_cache)
+                {
+                    let dual_folded = dual.predict_passage_folded(base_scores, q_vec, s_vecs);
+                    if dual_folded != chosen {
+                        return Err(format!("dual folded/dense disagreement on {q}").into());
+                    }
+                }
             }
             cost.audited += text.len();
             cost.changed += chosen
@@ -913,6 +1307,197 @@ impl Loop {
             .zip(final_bits)
             .filter_map(|(s, yes)| yes.then_some(s.as_str()))
             .collect())
+    }
+
+    pub(super) fn trace_question(
+        &self,
+        reader: &Reader,
+        split_name: &str,
+        title: &str,
+        text: &[String],
+        q: &str,
+        gold_answer: &str,
+        pred_answer: &str,
+    ) -> Result<independent::VizQuestion> {
+        let opening = reader.open(text);
+        let mut graph = Graph::with_view(reader, text, q, opening.as_ref())?;
+        graph.apply_abstract(&self.abstract_bank, reader.encoder.book.as_deref());
+        let raw = graph.lower(&reader.switch);
+        let gold_bits = labels(text, gold_answer)?;
+        let book_meta = reader.encoder.book.as_ref().map(|b| &b.meta);
+        let open_meta = opening.as_ref().map(|o| &o.meta);
+        let room_info = |id: usize| {
+            self.abstract_bank
+                .room_meta
+                .get(&id)
+                .or_else(|| open_meta.and_then(|m| m.get(&id)))
+                .or_else(|| book_meta.and_then(|m| m.get(&id)))
+        };
+        let mut q_room_ids = BTreeSet::new();
+        let mut s_room_ids = BTreeSet::new();
+        let mut rows = Vec::with_capacity(text.len());
+        for (i, sentence) in text.iter().enumerate() {
+            let enriched = graph.enrich(&graph.incoming(&raw, self.middle.as_ref(), i), i);
+            let row = independent::trace_folded(
+                &self.upper,
+                &enriched,
+                i,
+                sentence,
+                gold_bits[i],
+                room_info,
+            )
+            .ok_or_else(|| format!("trace failed on {q}"))?;
+            for tok in &row.tokens {
+                for atom in &tok.atoms {
+                    if atom.kind == "Ground" {
+                        if let Some(rid) = atom.room_id {
+                            if tok.side == "Q" {
+                                q_room_ids.insert(rid);
+                            } else {
+                                s_room_ids.insert(rid);
+                            }
+                        }
+                    }
+                }
+            }
+            rows.push(row);
+        }
+        if let Some(dual) = &self.dual {
+            let enriched: Vec<Vec<Token>> = (0..raw.len())
+                .map(|i| graph.enrich(&graph.incoming(&raw, self.middle.as_ref(), i), i))
+                .collect();
+            let base_scores: Vec<f64> = rows.iter().map(|r| r.final_score).collect();
+            let (q_vec, s_vecs, _) = independent::pack_active_passage(&enriched, room_info);
+            let (y1, _, z2, y2) = dual.forward_passage(&base_scores, &q_vec, &s_vecs);
+            for (i, row) in rows.iter_mut().enumerate() {
+                let m1_delta = y1[i] - base_scores[i];
+                let m2_delta = z2[i];
+                let ord = row.steps.len();
+                row.steps.push(independent::VizStep {
+                    order: ord,
+                    kind: "dual_m1",
+                    q_group: format!("D×D·M1({}维)", dual.active_dim()),
+                    s_group: "前沿全维".into(),
+                    q_tokens: vec![],
+                    s_tokens: vec![],
+                    pairs: dual.m1.len(),
+                    lo: m1_delta,
+                    hi: m1_delta,
+                    status: "unfolded",
+                    exact_delta: Some(m1_delta),
+                    value_after: y1[i],
+                    interval_lo: y1[i],
+                    interval_hi: y1[i],
+                });
+                row.steps.push(independent::VizStep {
+                    order: ord + 1,
+                    kind: "dual_m2",
+                    q_group: format!("D×D·M2({}维)", dual.active_dim()),
+                    s_group: "无残差接力".into(),
+                    q_tokens: vec![],
+                    s_tokens: vec![],
+                    pairs: dual.m2.len(),
+                    lo: m2_delta,
+                    hi: m2_delta,
+                    status: "unfolded",
+                    exact_delta: Some(m2_delta),
+                    value_after: y2[i],
+                    interval_lo: y2[i],
+                    interval_hi: y2[i],
+                });
+                row.final_score = y2[i];
+                row.predicted = y2[i] > 0.5;
+            }
+        }
+        let all_ids: BTreeSet<_> = q_room_ids.union(&s_room_ids).copied().collect();
+        let rooms = all_ids
+            .into_iter()
+            .filter_map(|id| {
+                room_info(id).map(|info| independent::VizRoomSummary {
+                    slot: info.slot,
+                    label: info.label.clone(),
+                    dim: info.dim.clone(),
+                    members: info.members.clone(),
+                    in_question: q_room_ids.contains(&id),
+                    in_passage: s_room_ids.contains(&id),
+                })
+            })
+            .collect();
+        Ok(independent::VizQuestion {
+            split_name: split_name.to_owned(),
+            title: title.to_owned(),
+            question: q.to_owned(),
+            gold_answer: gold_answer.to_owned(),
+            pred_answer: pred_answer.to_owned(),
+            exact_match: pred_answer == gold_answer,
+            rooms,
+            rows,
+        })
+    }
+
+    pub(super) fn explain_paths(
+        &self,
+        reader: &Reader,
+        title: &str,
+        text: &[String],
+        q: &str,
+        gold_answer: &str,
+        pred_answer: &str,
+    ) -> Result<Vec<String>> {
+        let viz = self.trace_question(reader, "解释", title, text, q, gold_answer, pred_answer)?;
+        let mut lines = Vec::new();
+        let pv_rooms: Vec<String> = viz
+            .rooms
+            .iter()
+            .filter(|r| {
+                r.label.starts_with("A#")
+                    || r.label.starts_with("P#")
+                    || r.label.starts_with("PQ#")
+                    || r.label.starts_with("PV#")
+                    || r.label.starts_with("PS#")
+                    || r.label.starts_with("K#")
+            })
+            .map(|r| format!("{}({})", r.label, r.dim))
+            .collect();
+        if !pv_rooms.is_empty() {
+            lines.push(format!("  [关系房] {}", pv_rooms.join(", ")));
+        }
+        for row in &viz.rows {
+            let mut paths = Vec::new();
+            for st in &row.steps {
+                if let Some(d) = st.exact_delta {
+                    if st.status == "unfolded" || d.abs() >= 0.005 {
+                        let tag = match st.kind {
+                            "dual_m1" => format!("M1·D×D({:+.3})", d),
+                            "dual_m2" => format!("M2·接力({:+.3})", d),
+                            "same_room" if st.status == "unfolded" => {
+                                format!("同房:{}({:+.3})", st.q_group, d)
+                            }
+                            "same_room" => format!("同房O(1):{}({:+.3})", st.q_group, d),
+                            "abstract_old" => {
+                                format!("高阶:{}×{}({:+.3})", st.q_group, st.s_group, d)
+                            }
+                            _ => format!("跨房:{}×{}({:+.3})", st.q_group, st.s_group, d),
+                        };
+                        paths.push(tag);
+                    }
+                }
+            }
+            if paths.is_empty() {
+                paths.push("纯81×81多行直接早停".into());
+            }
+            let mark = if row.predicted { "选" } else { "弃" };
+            let gold_mark = if row.gold { "标" } else { "非" };
+            lines.push(format!(
+                "  S{}[{mark}/{gold_mark}] 81×81={:+.3} -> 终分={:+.3} | 路径: {} | {}",
+                row.sentence_idx,
+                row.row0_score,
+                row.final_score,
+                paths.into_iter().take(8).collect::<Vec<_>>().join(" -> "),
+                row.sentence
+            ));
+        }
+        Ok(lines)
     }
 }
 

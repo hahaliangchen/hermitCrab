@@ -95,6 +95,7 @@ enum Route {
     Lower,
     Middle,
     Detached,
+    NoCross,
     NoPrior,
     NoMemory,
     Reopen,
@@ -210,9 +211,10 @@ impl Trace {
             });
         let opening = r.open(text);
         let mut g = Graph::with_class(r, text, q, opening.as_ref(), class)?;
+        g.apply_abstract(&c.abstract_bank, r.encoder.book.as_deref());
         let lex = opening
             .as_ref()
-            .map_or(&r.memory.lexicon, |v| &v.memory.lexicon);
+            .map_or(&r.memory.lexicon, |v| v.lexicon(&r.memory.lexicon));
         let words = anchors(lex, q);
         let mut paths = Paths::new();
         let low = g.lower(lower);
@@ -237,6 +239,16 @@ impl Trace {
         let rows: Vec<_> = (0..text.len())
             .map(|i| g.enrich(&g.incoming(&low, mid, i), i))
             .collect();
+        if r.cross {
+            paths.insert(
+                Route::NoCross,
+                rows.iter()
+                    .map(|row| {
+                        independent::score_without_cross(upper, row).is_some_and(|s| s > 0.5)
+                    })
+                    .collect(),
+            );
+        }
         for w in &words {
             let hide = BTreeSet::from([w.clone()]);
             paths.insert(

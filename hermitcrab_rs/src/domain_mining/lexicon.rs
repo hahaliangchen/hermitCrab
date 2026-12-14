@@ -1,5 +1,5 @@
 //! Corpus-derived lexicon and non-overlapping, read-only token view.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::school_grade1::{is_cjk, TextbookMemoryOrgan1};
 
@@ -35,6 +35,7 @@ struct Word {
 #[derive(Default, Clone)]
 pub(crate) struct SelfMinedLexicon {
     words: HashMap<String, Word>,
+    suppressed: HashSet<String>,
     max_len: usize,
     min_support: usize,
     nominations: usize,
@@ -344,15 +345,32 @@ impl SelfMinedLexicon {
             let entry = self.words.entry(name.clone()).or_insert(*w);
             entry.gain = entry.gain.max(w.gain);
         }
+        self.suppressed.extend(old.suppressed.iter().cloned());
         self.max_len = self.max_len.max(old.max_len);
     }
 
     // Already supported by independent exact substitutions. No length cap.
     pub(crate) fn confirm_block(&mut self, word: &str) {
+        self.suppressed.remove(word);
         self.insert_online(word);
         if let Some(entry) = self.words.get_mut(word) {
             entry.gain = entry.gain.max(2.0 * word.chars().count() as f64);
         }
+    }
+
+    /// Reasoning-layer reverse feedback ("这个词该这样分"): break a glued composite
+    /// block into verified sub-pieces without mutating any frozen memory rooms.
+    pub(crate) fn confirm_split(&mut self, word: &str, parts: &[&str]) -> bool {
+        if word.chars().count() < 2 || parts.len() < 2 || parts.concat() != word {
+            return false;
+        }
+        let changed = self.suppressed.insert(word.to_owned());
+        for &part in parts {
+            if part.chars().count() >= 2 {
+                self.confirm_block(part);
+            }
+        }
+        changed
     }
 
     pub fn segment<'a>(&self, text: &'a str) -> Vec<&'a str> {
@@ -383,7 +401,11 @@ impl SelfMinedLexicon {
                             if inside && i == 0 && j == n {
                                 continue;
                             }
-                            if let Some(w) = self.words.get(&run[ix[i]..ix[j]]) {
+                            let cand = &run[ix[i]..ix[j]];
+                            if self.suppressed.contains(cand) {
+                                continue;
+                            }
+                            if let Some(w) = self.words.get(cand) {
                                 let score = w.gain + best[j];
                                 // Same evidence and coverage: prefer fewer, larger reusable blocks.
                                 let size = (j - i).pow(2) + coverage[j];
@@ -645,5 +667,20 @@ mod tests {
         assert!(!lex.insert_online("锚新"));
         assert!(!lex.insert_online("锚1"));
         assert_eq!(lex.segment("已有锚新"), ["已有", "锚新"]);
+    }
+
+    #[test]
+    fn confirm_split_feedback_breaks_glued_block_and_preserves_parts() {
+        let mut lex = SelfMinedLexicon::default();
+        lex.confirm_block("圆池");
+        lex.confirm_block("慢慢走开");
+        assert_eq!(lex.segment("小雀在圆池边"), ["小", "雀", "在", "圆池", "边"]);
+        assert!(lex.confirm_split("圆池", &["圆", "池"]));
+        assert_eq!(lex.segment("小雀在圆池边"), ["小", "雀", "在", "圆", "池", "边"]);
+        assert!(lex.confirm_split("慢慢走开", &["慢慢", "走开"]));
+        assert_eq!(lex.segment("慢慢走开"), ["慢慢", "走开"]);
+        // A later explicit confirm_block can re-admit a block if ever verified as atomic.
+        lex.confirm_block("圆池");
+        assert_eq!(lex.segment("小雀在圆池边"), ["小", "雀", "在", "圆池", "边"]);
     }
 }

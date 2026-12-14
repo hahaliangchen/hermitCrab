@@ -81,6 +81,7 @@ struct Reader {
     course: Option<known::Course>,
     verbose: bool,
     reread: bool,
+    cross: bool,
 }
 
 // Different prompts are different observations. Repeating a character,
@@ -165,14 +166,14 @@ fn prior_reading(
     Ok(Some(reading))
 }
 
-fn pair_in(
+fn pair_in_stats(
     memory: &SlimHippocampus,
     enc: &Encoder,
     question: &str,
     sentence: &str,
     view: Option<&blocks::Opening>,
-) -> Result<Vec<Token>> {
-    let lex = view.map_or(&memory.lexicon, |v| &v.memory.lexicon);
+) -> Result<(Vec<Token>, chunks::IntersectionStats)> {
+    let lex = view.map_or(&memory.lexicon, |v| v.lexicon(&memory.lexicon));
     let mut words = blocks::words(lex, question);
     words.extend(blocks::words(lex, sentence));
     if words.is_empty() || words.len() > MAX_SLOTS {
@@ -182,10 +183,24 @@ fn pair_in(
         )
         .into());
     }
-    Ok(encode_row(enc, &words, view))
+    Ok(encode_row_stats(enc, &words, view))
 }
 
-fn encode_row(enc: &Encoder, words: &[String], view: Option<&blocks::Opening>) -> Vec<Token> {
+fn pair_in(
+    memory: &SlimHippocampus,
+    enc: &Encoder,
+    question: &str,
+    sentence: &str,
+    view: Option<&blocks::Opening>,
+) -> Result<Vec<Token>> {
+    Ok(pair_in_stats(memory, enc, question, sentence, view)?.0)
+}
+
+fn encode_row_stats(
+    enc: &Encoder,
+    words: &[String],
+    view: Option<&blocks::Opening>,
+) -> (Vec<Token>, chunks::IntersectionStats) {
     let mut tokens = enc.occurrences(words, false);
     if let Some(book) = &enc.book {
         for t in &mut tokens {
@@ -197,7 +212,15 @@ fn encode_row(enc: &Encoder, words: &[String], view: Option<&blocks::Opening>) -
     if let Some(view) = view {
         view.apply(&mut tokens);
     }
-    tokens
+    let stats = enc
+        .book
+        .as_ref()
+        .map_or_else(Default::default, |book| book.chunks.apply(&mut tokens));
+    (tokens, stats)
+}
+
+fn encode_row(enc: &Encoder, words: &[String], view: Option<&blocks::Opening>) -> Vec<Token> {
+    encode_row_stats(enc, words, view).0
 }
 
 // Each positive is paired once with each negative from the same question.
@@ -214,6 +237,7 @@ fn schedule(bits: &[bool], balanced: bool) -> Vec<usize> {
 }
 
 impl Reader {
+    #[cfg(test)]
     fn learn(
         read: &Lessons,
         train: &[[String; 3]],
@@ -224,6 +248,35 @@ impl Reader {
         audit: bool,
         unified: bool,
         feedback: bool,
+        primer: Option<Box<Reader>>,
+    ) -> Result<Self> {
+        Self::learn_with_cross(
+            read,
+            train,
+            seed,
+            balanced,
+            keep_rounds_for,
+            hops,
+            audit,
+            unified,
+            feedback,
+            unified,
+            primer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn learn_with_cross(
+        read: &Lessons,
+        train: &[[String; 3]],
+        seed: u64,
+        balanced: bool,
+        keep_rounds_for: Option<usize>,
+        hops: usize,
+        audit: bool,
+        unified: bool,
+        feedback: bool,
+        cross: bool,
         primer: Option<Box<Reader>>,
     ) -> Result<Self> {
         let lines = read
@@ -282,7 +335,10 @@ impl Reader {
                 .as_ref()
                 .and_then(|b| b.open(&memory, passage, seed));
             let view = opening.as_ref();
-            let words = blocks::words(view.map_or(&memory.lexicon, |v| &v.memory.lexicon), q);
+            let words = blocks::words(
+                view.map_or(&memory.lexicon, |v| v.lexicon(&memory.lexicon)),
+                q,
+            );
             let reading = course
                 .as_ref()
                 .map(|c| c.read_in(q, Some((&words, view))))
@@ -308,13 +364,14 @@ impl Reader {
             targets.iter().filter(|&&b| b).count(),
             rounds
         );
-        let switch = independent::continue_switch(
+        let switch = independent::continue_switch_cross(
             &examples,
             &encoder,
             &targets,
             seed,
             rounds,
             primer.as_ref().map(|r| &r.switch),
+            cross,
         );
         let mut reader = Self {
             silent: None,
@@ -327,6 +384,7 @@ impl Reader {
             course,
             verbose: false,
             reread: unified,
+            cross,
         };
         if hops > 0 {
             reader.cycle = Some(bidirectional::Loop::fit(
@@ -585,6 +643,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let keep = args.iter().any(|s| s == "--keep-rounds");
     let primer = args.iter().any(|s| s == "--primer");
     let reread = !args.iter().any(|s| s == "--no-reread");
+    let no_cross = args.iter().any(|s| s == "--no-cross");
+    let viz_path: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--viz")
+        .map(|w| w[1].clone());
     let modes = args
         .iter()
         .filter(|s| {
@@ -624,39 +687,50 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     if reading && teaching {
         return Err("choose either --life-read or --life-qa".into());
     }
-    let seeds: Vec<u64> = args
-        .iter()
-        .filter(|s| {
-            !matches!(
-                s.as_str(),
-                "--show"
-                    | "--balanced"
-                    | "--life-read"
-                    | "--life-qa"
-                    | "--check-context"
-                    | "--keep-rounds"
-                    | "--bidirectional"
-                    | "--unified"
-                    | "--no-feedback"
-                    | "--no-reread"
-                    | "--tutor"
-                    | "--tutor-split"
-                    | "--tutor-bank"
-                    | "--primer"
-                    | "--single"
-                    | "--one-hop"
-                    | "--audit"
-            )
-        })
-        .map(|s| s.parse())
-        .collect::<std::result::Result<_, _>>()?;
+    let mut seeds: Vec<u64> = Vec::new();
+    let mut skip_next = false;
+    for s in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if s == "--viz" {
+            skip_next = true;
+            continue;
+        }
+        if matches!(
+            s.as_str(),
+            "--show"
+                | "--balanced"
+                | "--life-read"
+                | "--life-qa"
+                | "--check-context"
+                | "--keep-rounds"
+                | "--bidirectional"
+                | "--unified"
+                | "--no-feedback"
+                | "--no-reread"
+                | "--no-cross"
+                | "--tutor"
+                | "--tutor-split"
+                | "--tutor-bank"
+                | "--primer"
+                | "--single"
+                | "--one-hop"
+                | "--audit"
+        ) {
+            continue;
+        }
+        seeds.push(s.parse()?);
+    }
     let seeds = if seeds.is_empty() {
         vec![31, 57, 101, 2048, 20261213]
     } else {
         seeds
     };
+    let cross = unified && !no_cross;
     let mut read = lessons("read")?;
-    println!("问答模式 统一训练 {unified} 跨句跳数 {hops} 全量核对 {audit}");
+    println!("问答模式 统一训练 {unified} 跨句跳数 {hops} 跨关系3D {cross} 全量核对 {audit}");
     let mut train = load::<3>("train")?;
     // The original practice score always uses exactly the same questions.
     let original = train.len();
@@ -667,7 +741,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         .iter()
         .map(|[t, q, _]| [t.clone(), q.clone()])
         .collect();
-    for seed in seeds {
+    for (seed_idx, &seed) in seeds.iter().enumerate() {
+        let mut viz_questions: Vec<independent::VizQuestion> = Vec::new();
+        let capture_viz = viz_path.is_some() && seed_idx == 0;
         println!("seed {seed} 平衡练习 {balanced}");
         let feedback = !args.iter().any(|s| s == "--no-feedback");
         let first = if primer {
@@ -675,8 +751,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let qa = load::<3>("primer/train")?;
             println!("seed {seed} 启蒙 篇 {} 问答 {}", book.len(), qa.len());
             let (intro, initial, drills, bank) = classroom(&book, &qa, split, reserve);
-            let mut first = Reader::learn(
-                &intro, &initial, seed, balanced, None, hops, audit, true, feedback, None,
+            let mut first = Reader::learn_with_cross(
+                &intro, &initial, seed, balanced, None, hops, audit, true, feedback, cross, None,
             )?;
             first.reread = reread;
             if tutor {
@@ -688,15 +764,39 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let probe = lessons("primer/check_read")?;
             let questions = load("primer/check")?;
             let answers = answer_all(&first, &probe, &questions)?;
+            let primer_key = load::<3>("primer/check_key")?;
             grade("启蒙练习", &book, &practice, &trained, &qa, verbose)?;
             grade(
                 "启蒙新组合",
                 &probe,
                 &questions,
                 &answers,
-                &load("primer/check_key")?,
+                &primer_key,
                 verbose,
             )?;
+            if capture_viz {
+                if let Some(cycle) = &first.cycle {
+                    for (([t, q], a), [_, _, gold]) in
+                        questions.iter().zip(&answers).zip(&primer_key).take(6)
+                    {
+                        viz_questions.push(cycle.trace_question(
+                            &first,
+                            "启蒙新组合",
+                            t,
+                            &probe[t],
+                            q,
+                            gold,
+                            &a.answer,
+                        )?);
+                    }
+                }
+            }
+            if let Some(cycle) = &first.cycle {
+                let applied = cycle.apply_lexicon_feedback(&mut first.memory);
+                if applied > 0 {
+                    println!("阶段间推理反哺海马体 拆块边界 {applied} 个");
+                }
+            }
             println!("seed {seed} 一年级 阶段二");
             Some(Box::new(first))
         } else {
@@ -706,7 +806,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             println!("生活短读 总篇数 {} 总问答 {}", read.len(), train.len());
         }
         let (intro, initial, drills, bank) = classroom(&read, &train, split, reserve);
-        let mut model = Reader::learn(
+        let mut model = Reader::learn_with_cross(
             &intro,
             &initial,
             seed,
@@ -716,6 +816,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             audit,
             unified,
             feedback,
+            cross,
             first,
         )?;
         model.reread = unified && reread;
@@ -759,31 +860,85 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 verbose,
             )?;
         }
-        grade(
-            "同课",
-            &read,
-            &review,
-            &retest,
-            &load("teacher/review")?,
-            verbose,
-        )?;
-        grade(
-            "新课",
-            &unseen,
-            &transfer,
-            &exam,
-            &load("teacher/transfer")?,
-            verbose,
-        )?;
+        let review_key = load::<3>("teacher/review")?;
+        grade("同课", &read, &review, &retest, &review_key, verbose)?;
+        let transfer_key = load::<3>("teacher/transfer")?;
+        grade("新课", &unseen, &transfer, &exam, &transfer_key, verbose)?;
         if let Some((texts, qs, answers)) = context {
-            grade(
-                "换位",
-                &texts,
-                &qs,
-                &answers,
-                &load("life/teacher/check")?,
-                verbose,
-            )?;
+            let check_key = load::<3>("life/teacher/check")?;
+            grade("换位", &texts, &qs, &answers, &check_key, verbose)?;
+            if verbose {
+                if let Some(cycle) = &model.cycle {
+                    for (([t, q], a), [_, _, gold]) in
+                        qs.iter().zip(&answers).zip(&check_key)
+                    {
+                        println!("路径解释\t换位\t{t}\t{q}");
+                        for line in cycle.explain_paths(&model, t, &texts[t], q, gold, &a.answer)? {
+                            println!("{line}");
+                        }
+                    }
+                }
+            }
+            if capture_viz {
+                if let Some(cycle) = &model.cycle {
+                    for (([t, q], a), [_, _, gold]) in
+                        qs.iter().zip(&answers).zip(&check_key)
+                    {
+                        viz_questions.push(cycle.trace_question(
+                            &model,
+                            "换位",
+                            t,
+                            &texts[t],
+                            q,
+                            gold,
+                            &a.answer,
+                        )?);
+                    }
+                }
+            }
+        }
+        if capture_viz {
+            if let Some(cycle) = &model.cycle {
+                for (([t, q], a), [_, _, gold]) in
+                    review.iter().zip(&retest).zip(&review_key).take(8)
+                {
+                    viz_questions.push(cycle.trace_question(
+                        &model,
+                        "同课",
+                        t,
+                        &read[t],
+                        q,
+                        gold,
+                        &a.answer,
+                    )?);
+                }
+                for (([t, q], a), [_, _, gold]) in
+                    transfer.iter().zip(&exam).zip(&transfer_key).take(6)
+                {
+                    viz_questions.push(cycle.trace_question(
+                        &model,
+                        "新课",
+                        t,
+                        &unseen[t],
+                        q,
+                        gold,
+                        &a.answer,
+                    )?);
+                }
+            }
+            if let Some(path) = &viz_path {
+                let report = independent::VizReport {
+                    seed,
+                    questions: viz_questions,
+                };
+                if let Some(parent) = Path::new(path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
+                println!("已导出 3D 运算轨迹图数据 -> {path} ({} 题)", report.questions.len());
+            }
         }
     }
     Ok(())

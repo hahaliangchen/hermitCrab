@@ -129,6 +129,8 @@ pub(super) struct Detail {
     upper: Field,
     // Strongest incorrect agreement on teaching rows, by direction.
     veto: [f64; 2],
+    // Training-verified split cuts ("这个词该这样分") for reverse feedback to Hippocampus.
+    pub(super) verified_splits: Cuts,
 }
 impl Detail {
     pub(super) fn fit(
@@ -143,7 +145,9 @@ impl Detail {
             let text = &read[title];
             let opening = reader.open(text);
             let view = opening.as_ref();
-            let lex = view.map_or(&reader.memory.lexicon, |v| &v.memory.lexicon);
+            let lex = view.map_or(&reader.memory.lexicon, |v| {
+                v.lexicon(&reader.memory.lexicon)
+            });
             let mut layout = Layout::new(lex, text, q);
             let all = vec![true; text.len()];
             loop {
@@ -155,7 +159,7 @@ impl Detail {
                     break;
                 };
                 layout = next;
-                views.push((layout.graph(reader, text, q, view, None)?, lesson));
+                views.push((layout.graph(reader, text, q, view, None)?, lesson, cuts));
             }
         }
         if views.is_empty() {
@@ -168,7 +172,7 @@ impl Detail {
         let practice = |lower: Option<&Field>| {
             let mut examples = Vec::new();
             let mut targets = Vec::new();
-            for (g, l) in &views {
+            for (g, l, _) in &views {
                 let raw = lower.map(|f| g.lower(f));
                 for &i in &l.order {
                     let t = match &raw {
@@ -179,12 +183,14 @@ impl Detail {
                     targets.push(l.truth[i]);
                 }
             }
-            independent::switch_for_epochs(
+            independent::switch_for_epochs_layered(
                 &examples,
                 &reader.encoder,
                 &targets,
                 reader.encoder.seed,
                 rounds,
+                reader.cross,
+                lower.is_some(),
             )
         };
         let lower = practice(None);
@@ -193,23 +199,55 @@ impl Detail {
             lower,
             upper,
             veto: [0.; 2],
+            verified_splits: Cuts::new(),
         };
         // Replaying one source at many resolutions may veto a readout,
         // but never increases its support.
-        for (g, l) in &views {
+        let mut errored_cuts = BTreeSet::new();
+        for (g, l, cuts) in &views {
             let raw = g.lower(&detail.lower);
             for (i, &label) in l.truth.iter().enumerate() {
                 if let Some((b, gap)) = detail.agreement(g, &raw, i, None) {
                     if b != label {
                         detail.veto[b as usize] = detail.veto[b as usize].max(gap);
+                        for k in cuts.keys() {
+                            errored_cuts.insert(k.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for (g, l, cuts) in &views {
+            let base_raw = l.graph.lower(&reader.switch);
+            let raw = g.lower(&detail.lower);
+            let mut fixed_error = false;
+            for (i, &label) in l.truth.iter().enumerate() {
+                let base_pred = base_raw[i] > 0.5;
+                if base_pred != label {
+                    if let Some((b, gap)) = detail.agreement(g, &raw, i, None) {
+                        if b == label && gap > detail.veto[b as usize] {
+                            fixed_error = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if fixed_error {
+                for (parent, parts) in cuts {
+                    if !errored_cuts.contains(parent) {
+                        detail
+                            .verified_splits
+                            .entry(parent.clone())
+                            .or_insert_with(|| parts.clone());
                     }
                 }
             }
         }
         println!(
-            "局部重读 训练视图 {} 错误边界 {:?}",
+            "局部重读 训练视图 {} 错误边界 {:?} 验证拆块反哺 {}",
             views.len(),
-            detail.veto
+            detail.veto,
+            detail.verified_splits.len()
         );
         Ok(Some(detail))
     }
@@ -267,7 +305,7 @@ impl Detail {
         stats.requested += 1;
         let opening = r.open(text);
         let view = opening.as_ref();
-        let lex = view.map_or(&r.memory.lexicon, |v| &v.memory.lexicon);
+        let lex = view.map_or(&r.memory.lexicon, |v| v.lexicon(&r.memory.lexicon));
         let mut layout = Layout::new(lex, text, q);
         let initial = bits.to_vec();
         let mut intact = initial.clone();

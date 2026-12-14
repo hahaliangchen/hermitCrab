@@ -439,6 +439,9 @@ impl Tutor {
             question,
             reused: reused.len(),
             reopened,
+            recall_asked: e.asked.len(),
+            recall_eligible: probes.eligible(&e.t, &e.asked, &Path::new()).len(),
+            recall_predicted: t.draft.answers().len(),
         }
     }
 }

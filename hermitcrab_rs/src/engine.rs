@@ -251,6 +251,76 @@ impl Dynamic3x6Engine {
         sid
     }
 
+    /// Create a 3x6 Slot-Attribute Space for mutually exclusive fillers of the same
+    /// structural slot (e.g. `{小雀, 小燕}` or `{圆, 方}`): members are placed at maximally
+    /// separated unit 3D directions (antipodal for 2, 120° for 3, tetrahedron for 4,
+    /// Fibonacci sphere for 5+) so same-filler dot == +1 while contrasting fillers give < 0.
+    pub fn add_slot_space(&mut self, name: String, provenance: String, token_ids: &[u32]) -> u32 {
+        let sid = self.spaces.len() as u32;
+        let m0 = self.rng.rand_orthonormal_3x6();
+        let m0_pinv = pinv3x6(&m0);
+        let rot = self.rng.rand_orthonormal_3x3();
+        let center = unit3(rot[0]);
+
+        let mut unique = Vec::with_capacity(token_ids.len());
+        let mut seen = FxHashSet::default();
+        for &wid in token_ids {
+            if seen.insert(wid) {
+                unique.push(wid);
+            }
+        }
+        let k = unique.len();
+        let base_dirs: Vec<[f64; 3]> = match k {
+            0 => Vec::new(),
+            1 => vec![[1.0, 0.0, 0.0]],
+            2 => vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+            3 => {
+                let s = (3.0_f64).sqrt() * 0.5;
+                vec![[1.0, 0.0, 0.0], [-0.5, s, 0.0], [-0.5, -s, 0.0]]
+            }
+            4 => vec![
+                unit3([1.0, 1.0, 1.0]),
+                unit3([1.0, -1.0, -1.0]),
+                unit3([-1.0, 1.0, -1.0]),
+                unit3([-1.0, -1.0, 1.0]),
+            ],
+            _ => {
+                let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+                (0..k)
+                    .map(|i| {
+                        let y = 1.0 - (2.0 * (i as f64) + 1.0) / (k as f64);
+                        let r = (1.0 - y * y).max(0.0).sqrt();
+                        let theta = golden * (i as f64);
+                        unit3([theta.cos() * r, y, theta.sin() * r])
+                    })
+                    .collect()
+            }
+        };
+
+        let mut sp = MemorySpace {
+            space_id: sid,
+            name,
+            provenance,
+            m0,
+            m0_pinv,
+            center,
+            ext_blocks: Vec::new(),
+            ext_pinvs: Vec::new(),
+            members: Vec::with_capacity(k),
+            member_set: FxHashSet::default(),
+            hit_count: 1,
+        };
+        for (&wid, local_dir) in unique.iter().zip(base_dirs.into_iter()) {
+            let y_dir = unit3(mat3x3_mul_vec3(&rot, local_dir));
+            let v6 = mat6x3_mul_vec3(&m0_pinv, y_dir);
+            self.set_word_vec(wid, sid, v6.to_vec());
+            sp.member_set.insert(wid);
+            sp.members.push(wid);
+        }
+        self.spaces.push(sp);
+        sid
+    }
+
     /// Import frozen coordinates in their own basis. IDs belong to this engine.
     pub(crate) fn import_room<'a>(
         &mut self,
@@ -433,12 +503,36 @@ impl Dynamic3x6Engine {
         crowding_ratio: usize,
         max_in_dim: usize,
     ) -> LearnResult {
+        self.learn_stream_item_checked(
+            token_ids,
+            name,
+            provenance,
+            merge_threshold,
+            crowding_ratio,
+            max_in_dim,
+            |_| false,
+        )
+    }
+
+    /// Streaming online learning with Door-1 V-conflict splitting: skips any overlapping
+    /// candidate space where `conflicts_with(space_id)` holds, splitting into a fresh 3x6
+    /// fact room whenever all overlapping rooms conflict!
+    pub fn learn_stream_item_checked(
+        &mut self,
+        token_ids: &[u32],
+        name: String,
+        provenance: String,
+        merge_threshold: f64,
+        crowding_ratio: usize,
+        max_in_dim: usize,
+        mut conflicts_with: impl FnMut(u32) -> bool,
+    ) -> LearnResult {
         if token_ids.is_empty() {
             return LearnResult { space_id: 0, merged: false, upgraded: false, new_words: 0 };
         }
         if merge_threshold > 0.0 && !self.spaces.is_empty() {
-            let hits = self.recall_candidates(token_ids, 1, merge_threshold);
-            if let Some(h) = hits.first() {
+            let hits = self.recall_candidates(token_ids, 6, merge_threshold);
+            if let Some(h) = hits.into_iter().find(|h| !conflicts_with(h.space_id)) {
                 let sid = h.space_id;
                 let dim_before = self.spaces[sid as usize].in_dim();
                 self.spaces[sid as usize].hit_count += 1;

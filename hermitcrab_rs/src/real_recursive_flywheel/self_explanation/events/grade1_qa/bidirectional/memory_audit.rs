@@ -355,7 +355,9 @@ fn trace_primer_oov() -> Result<()> {
             for t in &graph.rows[0][..width] {
                 if let Some(v) = &opened {
                     if !h.word_to_id.contains_key(&t.text)
-                        && v.memory.word_to_id.contains_key(&t.text)
+                        && v.memory
+                            .as_ref()
+                            .is_some_and(|m| m.word_to_id.contains_key(&t.text))
                     {
                         println!(
                             "临时定位 {} 坐标 {:?} 记忆 {:?}",
@@ -383,7 +385,7 @@ fn trace_primer_oov() -> Result<()> {
                     v.coords.clear();
                     let no_coords =
                         scores(&reader, &Graph::with_view(&reader, passage, &q, Some(v))?);
-                    v.index = LocalIndex::default();
+                    v.index = None;
                     let split_only =
                         scores(&reader, &Graph::with_view(&reader, passage, &q, Some(v))?);
                     let frozen = scores(&reader, &Graph::with_view(&reader, passage, &q, None)?);

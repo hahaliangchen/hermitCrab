@@ -38,7 +38,7 @@ impl Layers {
     }
     fn input(&self, g: &Graph, stage: usize) -> Vec<Vec<Token>> {
         if stage == 2 {
-            return g.rows.clone();
+            return g.lower_rows().to_vec();
         }
         let raw = g.lower(&self.fields[2]);
         (0..raw.len())
@@ -56,7 +56,7 @@ impl Layers {
             0 => g.dense(&self.fields[2], Some(&self.fields[1]), &self.fields[0]),
             1 => g.dense(&self.fields[2], None, &self.fields[1]),
             _ => g
-                .rows
+                .lower_rows()
                 .iter()
                 .map(|r| self.fields[2].predict(r).is_some())
                 .collect(),
@@ -98,7 +98,7 @@ impl Layers {
                 c.upper.push((z > 0.5) == b);
                 c.loss += residual * residual;
                 if let Some(dx) = grad.as_deref_mut() {
-                    let (_, g) = independent::row_gradient(f, row, None, 0)?;
+                    let (_, g) = independent::all_rows_gradient(f, row, None)?;
                     for (d, v) in dx.iter_mut().zip(g) {
                         *d += residual * v;
                     }
@@ -106,8 +106,12 @@ impl Layers {
             }
             Some(c)
         };
-        for _ in 0..3 {
-            let mut dx = vec![0.; f.blocks[0].len() * 9];
+        let total_params = f.blocks.len() * f.blocks.first().map_or(0, Vec::len) * 9;
+        if total_params == 0 {
+            return None;
+        }
+        for _ in 0..6 {
+            let mut dx = vec![0.; total_params];
             let before = assess(f, Some(&mut dx))?;
             let norm = dx.iter().map(|x| x * x).sum::<f64>().sqrt();
             if !norm.is_finite() || norm < 1e-12 {
@@ -118,7 +122,7 @@ impl Layers {
             }
             let step = known::backtrack(|rate| {
                 let mut trial = f.clone();
-                known::adjust(&mut trial.blocks[0], &dx, rate);
+                independent::adjust_all_rows(&mut trial, &dx, rate);
                 if !assess(&trial, None).is_some_and(|c| c.preserves(&before)) {
                     return false;
                 }

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 mod binding;
 mod blocks;
+mod chunks;
 mod fusion;
 pub(crate) mod grade1_qa;
 mod independent;
@@ -172,7 +173,7 @@ impl Encoder {
     ) -> Self {
         let book = memory
             .shared_blocks
-            .then(|| Arc::new(blocks::Book::new(memory, brain)));
+            .then(|| Arc::new(blocks::Book::new(memory, brain, seed)));
         let copied: BTreeSet<_> = families.values().flatten().cloned().collect();
         let vocab = if book.is_some() {
             memory.id_to_word.iter().cloned().collect()
@@ -334,7 +335,8 @@ impl Encoder {
         let Some(view) = view else {
             return self.surface(text, anon);
         };
-        let mut t = self.occurrences(&blocks::words(&view.memory.lexicon, text), anon);
+        let fallback = &self.book.as_ref().unwrap().lex;
+        let mut t = self.occurrences(&blocks::words(view.lexicon(fallback), text), anon);
         view.apply_event(&mut t);
         t
     }

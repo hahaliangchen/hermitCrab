@@ -238,6 +238,40 @@ pub struct StructuralRelationSet {
     pub members: Vec<(String, f64)>,
 }
 
+/// One contrasting slot aligned between two clauses sharing a structural skeleton.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotContrast {
+    pub skeleton_key: String,
+    pub anchor_frame: (Option<String>, Option<String>),
+    pub left_span: Vec<String>,
+    pub right_span: Vec<String>,
+}
+
+/// Result of Door-1 hippocampal parallel clause comparison (same skeleton vs different slots).
+#[derive(Clone, Debug)]
+pub struct ParallelContrast {
+    #[allow(dead_code)]
+    pub skeleton: Vec<String>,
+    pub slots: Vec<SlotContrast>,
+}
+
+/// Aggregated slot-attribute equivalence group discovered from parallel V-conflicts.
+#[derive(Clone, Debug)]
+pub struct SlotGroup {
+    pub skeleton_key: String,
+    pub anchor_frame: (Option<String>, Option<String>),
+    pub members: BTreeSet<String>,
+}
+
+/// Door-1 passage-level comparison: which sentences have V-conflicts, which slot-attribute
+/// groups emerge, and any boundary split hints from contrasting glued spans.
+#[derive(Clone, Debug, Default)]
+pub struct PassageComparison {
+    pub conflicts: BTreeSet<(usize, usize)>,
+    pub slot_groups: Vec<SlotGroup>,
+    pub split_hints: Vec<(String, Vec<String>)>,
+}
+
 /// Normalized two-sided distributional interface feature key (strictly corpus-derived).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CtxKey {
@@ -545,6 +579,311 @@ impl SlimHippocampus {
     /// Online dynamic vocabulary admission (zero `<UNK>`, zero mutation of existing rooms!).
     pub fn admit_online_word(&mut self, word: &str) -> bool {
         self.lexicon.insert_online(word)
+    }
+
+    /// Reverse feedback from the reasoning layer ("这个词该这样分"): split a glued composite
+    /// block in the open lexicon without mutating a single bit of frozen past rooms.
+    pub fn feedback_split_word(&mut self, word: &str, parts: &[&str]) -> bool {
+        self.lexicon.confirm_split(word, parts)
+    }
+
+    /// Reverse feedback from the reasoning layer: confirm a verified multi-character block
+    /// into the open lexicon without mutating frozen past rooms.
+    #[allow(dead_code)]
+    pub fn feedback_confirm_word(&mut self, word: &str) -> bool {
+        let had = self.lexicon.segment(word).len() == 1;
+        self.lexicon.confirm_block(word);
+        !had
+    }
+
+    /// Door-1 mechanical multi-slot clause comparison (zero hardcoding):
+    /// aligns two token sequences by LCS and detects whether they share a structural
+    /// skeleton while differing in one or more aligned substitution slots (V-conflict).
+    pub fn compare_token_sequences(a: &[String], b: &[String]) -> Option<ParallelContrast> {
+        let a: Vec<&String> = a.iter().filter(|w| w.as_str() != "？").collect();
+        let b: Vec<&String> = b.iter().filter(|w| w.as_str() != "？").collect();
+        let na = a.len();
+        let nb = b.len();
+        if na < 2 || nb < 2 || a == b {
+            return None;
+        }
+        let mut dp = vec![vec![0usize; nb + 1]; na + 1];
+        for i in (0..na).rev() {
+            for j in (0..nb).rev() {
+                dp[i][j] = if a[i] == b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let k = dp[0][0];
+        if k == 0 {
+            return None;
+        }
+        let mut anchors = Vec::with_capacity(k);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < na && j < nb {
+            if a[i] == b[j] {
+                anchors.push((i, j));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        let skeleton_chars: usize = anchors.iter().map(|&(ia, _)| a[ia].chars().count()).sum();
+        if skeleton_chars < 2 {
+            return None;
+        }
+
+        let mut paired = Vec::<(usize, Vec<String>, Vec<String>)>::new();
+        let mut indels = 0usize;
+        let mut pattern_parts = Vec::<String>::new();
+        let mut prev_a = 0usize;
+        let mut prev_b = 0usize;
+        let mut gap_idx = 0usize;
+
+        for &(ia, ib) in &anchors {
+            let ga = &a[prev_a..ia];
+            let gb = &b[prev_b..ib];
+            if !ga.is_empty() && !gb.is_empty() {
+                if ga.len() > 3 || gb.len() > 3 {
+                    return None;
+                }
+                let va: Vec<String> = ga.iter().map(|s| (*s).clone()).collect();
+                let vb: Vec<String> = gb.iter().map(|s| (*s).clone()).collect();
+                if va == vb {
+                    return None;
+                }
+                paired.push((gap_idx, va, vb));
+                pattern_parts.push(format!("[{gap_idx}]"));
+                gap_idx += 1;
+            } else if !ga.is_empty() || !gb.is_empty() {
+                if ga.len().max(gb.len()) > 2 {
+                    return None;
+                }
+                indels += 1;
+            }
+            pattern_parts.push(a[ia].clone());
+            prev_a = ia + 1;
+            prev_b = ib + 1;
+        }
+        // Trailing gap after the last anchor
+        let ga = &a[prev_a..na];
+        let gb = &b[prev_b..nb];
+        if !ga.is_empty() && !gb.is_empty() {
+            if ga.len() > 3 || gb.len() > 3 {
+                return None;
+            }
+            let va: Vec<String> = ga.iter().map(|s| (*s).clone()).collect();
+            let vb: Vec<String> = gb.iter().map(|s| (*s).clone()).collect();
+            if va == vb {
+                return None;
+            }
+            paired.push((gap_idx, va, vb));
+            pattern_parts.push(format!("[{gap_idx}]"));
+        } else if !ga.is_empty() || !gb.is_empty() {
+            if ga.len().max(gb.len()) > 2 {
+                return None;
+            }
+            indels += 1;
+        }
+
+        let max_len = na.max(nb) as f64;
+        let skel_ratio = k as f64 / max_len;
+        let is_multi_slot = paired.len() >= 2 && indels <= 1 && skel_ratio >= 0.25;
+        let is_single_slot = paired.len() == 1
+            && indels == 0
+            && skeleton_chars >= 2
+            && skel_ratio >= 0.50
+            && paired[0].1.len() == 1
+            && paired[0].2.len() == 1;
+        if !is_multi_slot && !is_single_slot {
+            return None;
+        }
+
+        let base_pattern = pattern_parts.concat();
+        let skeleton: Vec<String> = anchors.iter().map(|&(ia, _)| a[ia].clone()).collect();
+        let mut slots = Vec::with_capacity(paired.len());
+
+        // Map each gap index back to its immediate left/right skeleton anchor tokens.
+        let mut anchor_pos_for_gap = Vec::new();
+        let mut pa = 0usize;
+        let mut pb = 0usize;
+        for (ai, &(ia, ib)) in anchors.iter().enumerate() {
+            let ga = &a[pa..ia];
+            let gb = &b[pb..ib];
+            if !ga.is_empty() && !gb.is_empty() {
+                let left = ai.checked_sub(1).map(|p| a[anchors[p].0].clone());
+                let right = Some(a[ia].clone());
+                anchor_pos_for_gap.push((left, right));
+            }
+            pa = ia + 1;
+            pb = ib + 1;
+        }
+        if prev_a < na && prev_b < nb {
+            let left = anchors.last().map(|&(ia, _)| a[ia].clone());
+            anchor_pos_for_gap.push((left, None));
+        }
+
+        for ((g_idx, left_span, right_span), anchor_frame) in
+            paired.into_iter().zip(anchor_pos_for_gap.into_iter())
+        {
+            slots.push(SlotContrast {
+                skeleton_key: format!("{base_pattern}#{g_idx}"),
+                anchor_frame,
+                left_span,
+                right_span,
+            });
+        }
+
+        Some(ParallelContrast { skeleton, slots })
+    }
+
+    /// Door-1 passage-level structural comparison: splits sentences into clauses using the
+    /// open lego lexicon, discovers all parallel V-conflicts, aggregates slot-attribute
+    /// equivalence groups, and collects glued-block split hints when shared affixes appear
+    /// standalone in the passage.
+    pub(crate) fn compare_passage_with_lexicon(
+        lexicon: &SelfMinedLexicon,
+        sentences: &[String],
+    ) -> PassageComparison {
+        let mut clauses_by_sent: Vec<Vec<Vec<String>>> = Vec::with_capacity(sentences.len());
+        let mut standalone: HashSet<String> = HashSet::new();
+        for s in sentences {
+            let toks = Self::segment_with(lexicon, s);
+            let mut clauses = Vec::new();
+            let mut cur = Vec::new();
+            for t in &toks {
+                if t.is_word() {
+                    let w = t.as_str().to_owned();
+                    standalone.insert(w.clone());
+                    cur.push(w);
+                } else if !cur.is_empty() {
+                    clauses.push(std::mem::take(&mut cur));
+                }
+            }
+            if !cur.is_empty() {
+                clauses.push(cur);
+            }
+            // Also keep the full sentence word sequence when a sentence has multiple clauses.
+            let full: Vec<String> = toks
+                .iter()
+                .filter(|t| t.is_word())
+                .map(|t| t.as_str().to_owned())
+                .collect();
+            if clauses.len() > 1 && full.len() >= 3 {
+                clauses.push(full);
+            }
+            clauses_by_sent.push(clauses);
+        }
+
+        let mut conflicts = BTreeSet::new();
+        let mut group_map: BTreeMap<String, SlotGroup> = BTreeMap::new();
+        let mut split_seen: BTreeSet<String> = BTreeSet::new();
+        let mut split_hints: Vec<(String, Vec<String>)> = Vec::new();
+
+        for i in 0..sentences.len() {
+            for j in (i + 1)..sentences.len() {
+                let mut found_contrast = false;
+                for ca in &clauses_by_sent[i] {
+                    for cb in &clauses_by_sent[j] {
+                        let Some(contrast) = Self::compare_token_sequences(ca, cb) else {
+                            continue;
+                        };
+                        found_contrast = true;
+                        for slot in contrast.slots {
+                            // Check glued-block split hints when two 1-token contrasting spans
+                            // share a suffix/prefix that appears standalone or via lego children.
+                            if slot.left_span.len() == 1 && slot.right_span.len() == 1 {
+                                let wa = &slot.left_span[0];
+                                let wb = &slot.right_span[0];
+                                Self::collect_span_split_hints(
+                                    lexicon,
+                                    &standalone,
+                                    wa,
+                                    wb,
+                                    &mut split_seen,
+                                    &mut split_hints,
+                                );
+                            }
+                            let entry = group_map
+                                .entry(slot.skeleton_key.clone())
+                                .or_insert_with(|| SlotGroup {
+                                    skeleton_key: slot.skeleton_key.clone(),
+                                    anchor_frame: slot.anchor_frame.clone(),
+                                    members: BTreeSet::new(),
+                                });
+                            if slot.left_span.len() == 1 {
+                                entry.members.insert(slot.left_span[0].clone());
+                            } else {
+                                entry.members.insert(slot.left_span.concat());
+                            }
+                            if slot.right_span.len() == 1 {
+                                entry.members.insert(slot.right_span[0].clone());
+                            } else {
+                                entry.members.insert(slot.right_span.concat());
+                            }
+                        }
+                    }
+                }
+                if found_contrast {
+                    conflicts.insert((i, j));
+                }
+            }
+        }
+
+        let slot_groups = group_map
+            .into_values()
+            .filter(|g| g.members.len() >= 2)
+            .collect();
+        PassageComparison {
+            conflicts,
+            slot_groups,
+            split_hints,
+        }
+    }
+
+    fn collect_span_split_hints(
+        lexicon: &SelfMinedLexicon,
+        standalone: &HashSet<String>,
+        wa: &str,
+        wb: &str,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<(String, Vec<String>)>,
+    ) {
+        let ca: Vec<char> = wa.chars().collect();
+        let cb: Vec<char> = wb.chars().collect();
+        if ca.len() < 2 || cb.len() < 2 || wa == wb {
+            return;
+        }
+        // Check shared suffix (e.g. "圆池" vs "方池" -> shared "池")
+        let mut suf_len = 0usize;
+        while suf_len + 1 < ca.len().min(cb.len())
+            && ca[ca.len() - 1 - suf_len] == cb[cb.len() - 1 - suf_len]
+        {
+            suf_len += 1;
+        }
+        if suf_len >= 1 {
+            let suf: String = ca[ca.len() - suf_len..].iter().collect();
+            let ha: String = ca[..ca.len() - suf_len].iter().collect();
+            let hb: String = cb[..cb.len() - suf_len].iter().collect();
+            let lego_ok = lexicon.children(wa).len() >= 2 || lexicon.children(wb).len() >= 2;
+            if !ha.is_empty()
+                && !hb.is_empty()
+                && (standalone.contains(&suf) || lego_ok)
+            {
+                if seen.insert(wa.to_owned()) {
+                    out.push((wa.to_owned(), vec![ha, suf.clone()]));
+                }
+                if seen.insert(wb.to_owned()) {
+                    out.push((wb.to_owned(), vec![hb, suf]));
+                }
+            }
+        }
     }
 
     /// Segment raw Chinese text into surface tokens (words + punctuation) using the open lexicon.
@@ -1990,5 +2329,67 @@ mod tests {
             s_title.contains(&"丞相") && s_title.contains(&"留侯"),
             "title relation set missing peers: {s_title:?}"
         );
+    }
+
+    #[test]
+    fn door1_parallel_comparison_splits_multi_slot_v_conflict_and_refines_glued_blocks() {
+        let mut lex = SelfMinedLexicon::default();
+        lex.confirm_block("小雀");
+        lex.confirm_block("小燕");
+        lex.confirm_block("圆池");
+        lex.confirm_block("方池");
+        let sentences = vec![
+            "小雀在圆池边。".to_string(),
+            "小燕在方池边。".to_string(),
+            "这个池很深。".to_string(),
+            "小雀在喝水。".to_string(),
+        ];
+        let cmp = SlimHippocampus::compare_passage_with_lexicon(&lex, &sentences);
+        // Sentence 0 vs 1 must trigger V-conflict; sentence 0 vs 3 (elaboration) must NOT!
+        assert!(cmp.conflicts.contains(&(0, 1)));
+        assert!(!cmp.conflicts.contains(&(0, 3)));
+        // Glued "圆池"/"方池" share standalone suffix "池" -> emit split hints!
+        assert!(
+            cmp.split_hints.iter().any(|(w, parts)| w == "圆池" && parts == &["圆", "池"]),
+            "expected split hint for 圆池, got {:?}",
+            cmp.split_hints
+        );
+        // Applying reverse feedback refines segmentation cleanly and discovers both slots!
+        for (w, parts) in &cmp.split_hints {
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            lex.confirm_split(w, &refs);
+        }
+        let cmp2 = SlimHippocampus::compare_passage_with_lexicon(&lex, &sentences);
+        assert!(cmp2.conflicts.contains(&(0, 1)));
+        let has_actor_slot = cmp2
+            .slot_groups
+            .iter()
+            .any(|g| g.members.contains("小雀") && g.members.contains("小燕"));
+        let has_shape_slot = cmp2
+            .slot_groups
+            .iter()
+            .any(|g| g.members.contains("圆") && g.members.contains("方"));
+        assert!(has_actor_slot, "expected 小雀/小燕 slot group, got {:?}", cmp2.slot_groups);
+        assert!(has_shape_slot, "expected 圆/方 slot group, got {:?}", cmp2.slot_groups);
+    }
+
+    #[test]
+    fn reverse_feedback_into_hippocampus_preserves_zero_drift_on_frozen_rooms() {
+        let mut h = SlimHippocampus::from_corpus(
+            ["小雀在圆池边。", "小燕在方池边。", "这个池很深。"],
+            31,
+        );
+        let snap = HippocampusPrefix::capture(&h);
+        assert!(h.feedback_confirm_word("木头小船"));
+        h.feedback_confirm_word("圆池");
+        assert!(h.feedback_split_word("圆池", &["圆", "池"]));
+        assert_eq!(snap.verify(&h), Ok(0));
+        let toks: Vec<String> = h
+            .segment_surface("木头小船在圆池边。")
+            .into_iter()
+            .filter(|t| t.is_word())
+            .map(|t| t.as_str().to_owned())
+            .collect();
+        assert_eq!(toks, ["木头小船", "在", "圆", "池边"]);
     }
 }
