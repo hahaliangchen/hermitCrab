@@ -3,6 +3,12 @@
 //! The nonlinearity is inside the pair loop. No pooled token states.
 use super::*;
 use serde::Serialize;
+#[cfg(test)]
+pub(super) mod attenuation;
+#[cfg(test)]
+pub(super) mod direction;
+pub(super) mod mistakes;
+use mistakes::{ErrorMemory, Hop};
 
 #[derive(Serialize)]
 pub(super) struct VizAtom {
@@ -2189,7 +2195,7 @@ impl ActiveDVec {
 
 /// Map an active/frontier room to its role-aligned 3D channel slot inside the dynamic D×D matrix.
 /// Returns `None` for settled old `D#` rooms (Invariant 12: settled rooms DO NOT occupy attention!).
-fn frontier_channel_for_room(
+pub(super) fn frontier_channel_for_room(
     slot: usize,
     info: Option<&blocks::RoomInfo>,
     overflow: &mut BTreeMap<usize, usize>,
@@ -2234,16 +2240,26 @@ pub(super) fn pack_active_passage<'a>(
     rows: &[Vec<Token>],
     room_info: impl Fn(usize) -> Option<&'a blocks::RoomInfo>,
 ) -> (ActiveDVec, Vec<ActiveDVec>, usize) {
+    pack_with_origins(rows, room_info, |_, _, _, _, _| {})
+}
+
+/// Report active operands at the point where their real (including overflow)
+/// channel is assigned. The question is packed once, independent of row count.
+pub(super) fn pack_with_origins<'a>(
+    rows: &[Vec<Token>],
+    room_info: impl Fn(usize) -> Option<&'a blocks::RoomInfo>,
+    mut observe: impl FnMut(Option<usize>, usize, usize, usize, Vector),
+) -> (ActiveDVec, Vec<ActiveDVec>, usize) {
     let mut overflow = BTreeMap::<usize, usize>::new();
     let mut q_vec = ActiveDVec::default();
     let mut s_vecs = Vec::with_capacity(rows.len());
     let mut q_packed = false;
     let mut max_ch = DUAL_BASE_CHANNELS;
 
-    for row in rows {
+    for (row_id, row) in rows.iter().enumerate() {
         let split = split_boundary(row).unwrap_or(0);
         if !q_packed && split > 0 {
-            for tok in &row[..split] {
+            for (at, tok) in row[..split].iter().enumerate() {
                 if tok.text == "？" {
                     continue;
                 }
@@ -2253,6 +2269,9 @@ pub(super) fn pack_active_passage<'a>(
                     if let Some(ch) = frontier_channel_for_room(slot, room_info(slot), &mut overflow)
                     {
                         q_vec.push(ch, v);
+                        if crate::math3d::norm3(v) > 1e-9 {
+                            observe(None, at, slot, ch, v);
+                        }
                     }
                 }
             }
@@ -2260,12 +2279,15 @@ pub(super) fn pack_active_passage<'a>(
             q_packed = true;
         }
         let mut sv = ActiveDVec::default();
-        for tok in &row[split..] {
+        for (at, tok) in row[split..].iter().enumerate() {
             sv.push(0, tok.raw);
             sv.lex_seq.push(tok.raw);
             for &(slot, v) in &tok.grounded {
                 if let Some(ch) = frontier_channel_for_room(slot, room_info(slot), &mut overflow) {
                     sv.push(ch, v);
+                    if crate::math3d::norm3(v) > 1e-9 {
+                        observe(Some(row_id), at, slot, ch, v);
+                    }
                 }
             }
             for e in &tok.incoming {
@@ -2300,6 +2322,17 @@ fn eval_dual_matrix(
     scale: f64,
     allow_lex: bool,
 ) -> f64 {
+    evaluate_pairs(blocks, src, dst, scale, allow_lex, None)
+}
+
+fn evaluate_pairs(
+    blocks: &BTreeMap<(usize, usize), Matrix>,
+    src: &ActiveDVec,
+    dst: &ActiveDVec,
+    scale: f64,
+    allow_lex: bool,
+    memory: Option<(&ErrorMemory, Hop)>,
+) -> f64 {
     let mut total = 0.0;
     for (&r, sv) in &src.channels {
         for (&c, dv) in &dst.channels {
@@ -2307,7 +2340,8 @@ fn eval_dual_matrix(
                 continue;
             }
             if let Some(w) = blocks.get(&(r, c)) {
-                total += scale * cell(w, sv, dv);
+                let gate = memory.and_then(|(m, h)| m.get(h, r, c));
+                total += scale * mistakes::gated_cell(w, sv, dv, gate);
             }
         }
     }
@@ -2496,6 +2530,7 @@ fn accum_q_gate_grad(
 ///   (`q_gate_fwd(Q)` / `q_gate_bwd(Q)`).
 #[derive(Clone, Debug)]
 pub(super) struct DualDynamicAttn {
+    pub(super) mistakes: ErrorMemory,
     pub(super) channels: usize,
     pub(super) m1: BTreeMap<(usize, usize), Matrix>,
     /// Relative word-order 3×3 kernels (`far_before, adj_before, aligned, adj_after, far_after`).
@@ -2533,6 +2568,7 @@ impl DualDynamicAttn {
             m2_bwd.insert((ch, ch), diag(0.06));
         }
         Self {
+            mistakes: ErrorMemory::default(),
             channels: DUAL_BASE_CHANNELS,
             m1,
             rel_m1: [[[0.; 3]; 3]; 5],
@@ -2550,6 +2586,48 @@ impl DualDynamicAttn {
         self.channels * 3
     }
 
+    // Each old active channel keeps its basis and its exact blocks at
+    // even addresses. Odd addresses are independent +3D observations
+    // from deeper relationship paths. No lexical positions are added.
+    pub(super) fn with_relation_ports(&self) -> Self {
+        let mut model = self.clone();
+        for blocks in [&mut model.m1, &mut model.m2, &mut model.m2_bwd] {
+            *blocks = std::mem::take(blocks)
+                .into_iter()
+                .map(|((r, c), w)| ((2 * r, 2 * c), w))
+                .collect();
+        }
+        model.channels *= 2;
+        model
+    }
+
+    /// Positive evidence and its direction in the destination basis. Use
+    /// the very same learned blocks, centering and inhibition as forward_passage.
+    pub(super) fn interaction(
+        &self,
+        hop: Hop,
+        (r, u): (usize, Vector),
+        (c, v): (usize, Vector),
+    ) -> Option<(f64, Vector)> {
+        let (blocks, scale) = match hop {
+            Hop::First => (&self.m1, DUAL_SCALE_L1),
+            Hop::Forward => (&self.m2, DUAL_SCALE_L2),
+            Hop::Backward => (&self.m2_bwd, DUAL_SCALE_L2),
+        };
+        let w = blocks.get(&(r, c))?;
+        let value = scale * mistakes::gated_cell(w, &[u], &[v], self.mistakes.get(hop, r, c));
+        (value.is_finite() && value > 0.).then(|| {
+            (value, mat3x3_mul_vec3(&mat3x3_transpose(w), u))
+        })
+    }
+
+    pub(super) fn intent(&self, q: &ActiveDVec) -> [f64; 2] {
+        [
+            eval_q_gate(self.q_gate_fwd_w, self.q_gate_fwd_bias, &q.lex_seq),
+            eval_q_gate(self.q_gate_bwd_w, self.q_gate_bwd_bias, &q.lex_seq),
+        ]
+    }
+
     /// Exact dense forward pass returning `(y1, alpha1, z2, y2)` across all sentences of a passage.
     pub(super) fn forward_passage(
         &self,
@@ -2561,14 +2639,13 @@ impl DualDynamicAttn {
         let mut y1 = Vec::with_capacity(n);
         let mut alpha1 = Vec::with_capacity(n);
         for s in 0..n {
-            let z1 = eval_dual_matrix(&self.m1, q_vec, &s_vecs[s], DUAL_SCALE_L1, true)
+            let z1 = self.relation_score(Hop::First, q_vec, &s_vecs[s])
                 + eval_rel_order(&self.rel_m1, &q_vec.lex_seq, &s_vecs[s].lex_seq, DUAL_SCALE_L1 * 0.5);
             let v1 = base_scores[s] + z1;
             y1.push(v1);
             alpha1.push(relu2(v1 - self.tau1));
         }
-        let g_fwd = eval_q_gate(self.q_gate_fwd_w, self.q_gate_fwd_bias, &q_vec.lex_seq);
-        let g_bwd = eval_q_gate(self.q_gate_bwd_w, self.q_gate_bwd_bias, &q_vec.lex_seq);
+        let [g_fwd, g_bwd] = self.intent(q_vec);
         let mut z2 = vec![0.0; n];
         let mut y2 = Vec::with_capacity(n);
         for s in 0..n {
@@ -2580,17 +2657,11 @@ impl DualDynamicAttn {
                 if sp < s {
                     relay += g_fwd
                         * alpha1[sp]
-                        * eval_dual_matrix(&self.m2, &s_vecs[sp], &s_vecs[s], DUAL_SCALE_L2, false);
+                        * self.relation_score(Hop::Forward, &s_vecs[sp], &s_vecs[s]);
                 } else {
                     relay += g_bwd
                         * alpha1[sp]
-                        * eval_dual_matrix(
-                            &self.m2_bwd,
-                            &s_vecs[sp],
-                            &s_vecs[s],
-                            DUAL_SCALE_L2,
-                            false,
-                        );
+                        * self.relation_score(Hop::Backward, &s_vecs[sp], &s_vecs[s]);
                 }
             }
             z2[s] = relay;
@@ -2608,8 +2679,7 @@ impl DualDynamicAttn {
         s_vecs: &[ActiveDVec],
     ) -> Vec<bool> {
         let (y1, alpha1, _, _) = self.forward_passage(base_scores, q_vec, s_vecs);
-        let g_fwd = eval_q_gate(self.q_gate_fwd_w, self.q_gate_fwd_bias, &q_vec.lex_seq);
-        let g_bwd = eval_q_gate(self.q_gate_bwd_w, self.q_gate_bwd_bias, &q_vec.lex_seq);
+        let [g_fwd, g_bwd] = self.intent(q_vec);
         let n = base_scores.len();
         let mut out = Vec::with_capacity(n);
         for s in 0..n {
@@ -2639,6 +2709,12 @@ impl DualDynamicAttn {
                         let g_dst = BallGroup::from_vecs(dv.clone());
                         let wt = mat3x3_transpose(w);
                         let (lo, hi) = g_src.bounds(&g_dst, w, &wt, frobenius(w), eff_scale);
+                        // The gate scales each signed contribution separately.
+                        // An aggregate ungated ball may hide cancellation.
+                        let (lo, hi) = if let Some(g) = self.mistakes.get(Hop::relay(is_fwd), r, c) {
+                            let exact = eff_scale * mistakes::gated_cell(w, sv, dv, Some(g));
+                            (exact, exact)
+                        } else { (lo, hi) };
                         lo_sum += lo;
                         hi_sum += hi;
                         terms.push((hi - lo, lo, hi, sp, r, c, is_fwd));
@@ -2667,7 +2743,10 @@ impl DualDynamicAttn {
                 let exact = gate
                     * alpha1[sp]
                     * DUAL_SCALE_L2
-                    * cell(w, &s_vecs[sp].channels[&r], &s_vecs[s].channels[&c]);
+                    * mistakes::gated_cell(
+                        w, &s_vecs[sp].channels[&r], &s_vecs[s].channels[&c],
+                        self.mistakes.get(Hop::relay(is_fwd), r, c),
+                    );
                 cur_lo += exact - lo;
                 cur_hi += exact - hi;
                 if cur_lo > 0.5 {
@@ -2695,6 +2774,32 @@ impl DualDynamicAttn {
         lr: f64,
         decay: f64,
     ) -> f64 {
+        self.step_blocks(base_scores, q_vec, s_vecs, truth, lr, decay, false)
+    }
+
+    pub(super) fn step_relations(
+        &mut self,
+        base_scores: &[f64],
+        q_vec: &ActiveDVec,
+        s_vecs: &[ActiveDVec],
+        truth: &[bool],
+        lr: f64,
+    ) -> f64 {
+        self.step_blocks(base_scores, q_vec, s_vecs, truth, lr, 0., true)
+    }
+
+    fn step_blocks(
+        &mut self,
+        base_scores: &[f64],
+        q_vec: &ActiveDVec,
+        s_vecs: &[ActiveDVec],
+        truth: &[bool],
+        lr: f64,
+        decay: f64,
+        relations_only: bool,
+    ) -> f64 {
+        // Credit assignment to frozen old blocks is the last training phase.
+        assert!(self.mistakes.is_empty(), "fit relation blocks before error memory");
         let max_ch = s_vecs
             .iter()
             .map(|v| v.max_channel)
@@ -2703,8 +2808,7 @@ impl DualDynamicAttn {
 
         let n = base_scores.len();
         let (y1, alpha1, _, y2) = self.forward_passage(base_scores, q_vec, s_vecs);
-        let g_fwd = eval_q_gate(self.q_gate_fwd_w, self.q_gate_fwd_bias, &q_vec.lex_seq);
-        let g_bwd = eval_q_gate(self.q_gate_bwd_w, self.q_gate_bwd_bias, &q_vec.lex_seq);
+        let [g_fwd, g_bwd] = self.intent(q_vec);
         let mut e2 = Vec::with_capacity(n);
         let mut loss = 0.0;
         for s in 0..n {
@@ -2795,6 +2899,27 @@ impl DualDynamicAttn {
                 e1[s],
                 DUAL_SCALE_L1 * 0.5,
             );
+        }
+
+        if relations_only {
+            // A gradient is writable only if at least one operand was
+            // discovered on reread. The old path and intent gates are frozen.
+            let mut largest = 0.0_f64;
+            for grad in [&mut g_m1, &mut g_m2_fwd, &mut g_m2_bwd] {
+                grad.retain(|&(r, c), _| (r | c) & 1 == 1);
+                for w in grad.values() {
+                    largest = largest.max(frobenius(w));
+                }
+            }
+            if largest > 1e-12 {
+                // Use the existing block radius as the initial trust region.
+                // The caller reduces this step against whole-question loss.
+                let rate = lr * 0.75 / largest.min(1.);
+                apply_block_step(&mut self.m1, &g_m1, rate, 0., 0.75);
+                apply_block_step(&mut self.m2, &g_m2_fwd, rate, 0., 0.75);
+                apply_block_step(&mut self.m2_bwd, &g_m2_bwd, rate, 0., 0.75);
+            }
+            return loss;
         }
 
         let mut g_fwd_w = [0.; 3];

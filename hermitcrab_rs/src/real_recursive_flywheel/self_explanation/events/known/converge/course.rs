@@ -51,6 +51,32 @@ pub(crate) struct Reading {
 }
 
 impl Course {
+    /// Replay the exact training prompts on the frozen lower level. Readout
+    /// names are annotations only. Grouping sees indices and occurrences.
+    #[cfg(test)]
+    pub(crate) fn audit_convergence(&self, prompts: &[&str]) -> serde_json::Value {
+        use serde_json::json;
+        let lower = Lower::frozen(&self.student);
+        let stories: Vec<_> = prompts.iter().map(|&event| Story { event, rest: vec![] }).collect();
+        let rows = observe(&lower, &stories);
+        let cut = rows.len() * 3 / 4;
+        let n = lower.fields.len();
+        let candidates = discover(&rows[..cut], n);
+        let observed: Vec<_> = rows.iter().map(|r| json!([r.raw,r.anon,r.truth])).collect();
+        let words = &self.lex.words;
+        let external: Vec<Vec<_>> = words.iter().map(|w| {
+            (0..n).filter(|d| !words.iter().any(|z| z.members.contains(d)))
+                .filter(|&d| w.members.iter().all(|&b| guaranteed(&rows[..cut], b, d)))
+                .collect()
+        }).collect();
+        json!({
+            "names":(0..n).map(|d|lower.name(d)).collect::<Vec<_>>(),
+            "cut":cut,"rows":observed,"candidates":candidates,
+            "H":words.iter().map(|w| &w.members).collect::<Vec<_>>(),
+            "outgoing":external,"G":self.lex.higher.verified()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn inspect(&self) -> &Encoder {
         let lower = Lower::frozen(&self.student);

@@ -122,6 +122,7 @@ pub(super) struct Book {
 }
 
 pub(super) struct Opening {
+    pub contrasts: Vec<([usize; 2], Vec<crate::hippocampus::SlotContrast>)>,
     pub memory: Option<SlimHippocampus>,
     pub index: Option<LocalIndex>,
     pub lexicon: Option<SelfMinedLexicon>,
@@ -933,6 +934,7 @@ impl Book {
         }
 
         Some(Opening {
+            contrasts: cmp.contrasts,
             memory,
             index,
             lexicon: refined_lex,
@@ -955,6 +957,50 @@ pub(super) fn words(lex: &SelfMinedLexicon, s: &str) -> Vec<String> {
 }
 
 impl Opening {
+    /// Report both sides separately, using the production boundary comparison.
+    #[cfg(test)]
+    pub(super) fn anchor_evidence(
+        global: &SlotRoomMeta,
+        local: &SlotGroup,
+    ) -> [bool; 3] {
+        let a = &global.anchor_frame;
+        let b = &local.anchor_frame;
+        [
+            anchor_side_matches(a.0.as_deref(), b.0.as_deref(), true),
+            anchor_side_matches(a.1.as_deref(), b.1.as_deref(), false),
+            anchor_frames_match(a, b),
+        ]
+    }
+
+    /// Read-only audit of the same eligibility conditions used at opening.
+    #[cfg(test)]
+    pub(super) fn bridge_audit(&self, book: &Book) -> [usize; 6] {
+        let mut rooms = 0;
+        let mut pairs = 0;
+        let mut anchored = 0;
+        let mut transferable = 0;
+        for (i, group) in self.slot_groups.iter().enumerate() {
+            let label = format!("PS#{i}");
+            let Some(local) = self.meta.values().find(|room| room.label == label) else {
+                continue;
+            };
+            rooms += 1;
+            for global in &book.slot_rooms {
+                pairs += 1;
+                if local.members.iter().any(|w| global.members.contains(w))
+                    || anchor_frames_match(&global.anchor_frame, &group.anchor_frame)
+                {
+                    anchored += 1;
+                    if global.vectors.keys().any(|w| !local.members.contains(w)) {
+                        transferable += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(self.bridges.len(), transferable);
+        [self.slot_groups.len(), rooms, book.slot_rooms.len(), pairs, anchored, transferable]
+    }
+
     pub fn lexicon<'a>(&'a self, fallback: &'a SelfMinedLexicon) -> &'a SelfMinedLexicon {
         self.lexicon
             .as_ref()

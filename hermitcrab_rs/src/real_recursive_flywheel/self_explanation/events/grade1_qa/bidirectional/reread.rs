@@ -3,6 +3,8 @@
 //! receive a lesson id, a key, a semantic class or a preferred answer count.
 use super::*;
 use crate::domain_mining::lexicon::SelfMinedLexicon;
+#[cfg(test)]
+mod trace;
 
 #[derive(Default)]
 pub(super) struct Stats {
@@ -10,21 +12,23 @@ pub(super) struct Stats {
     opened: usize,
     passes: usize,
     splits: usize,
-    changed: usize,
+    pub(super) changed: usize,
     full: usize,
-    probes: usize,
-    flips: usize,
+    atoms: usize,
 }
 impl Stats {
+    #[cfg(test)]
+    pub(super) fn audit_counts(&self) -> [usize; 5] {
+        [self.opened, self.passes, self.splits, self.atoms, self.full]
+    }
+
     pub(super) fn report(&self) {
         if self.requested > 0 {
             println!(
                 "局部重读 请求 {} 展开题 {} 层次 {} 拆块 {} 改答 {} 超窗回退 {}",
                 self.requested, self.opened, self.passes, self.splits, self.changed, self.full
             );
-            if self.probes > 0 {
-                println!("子词遮盖 {} 次 影响选句 {} 次", self.probes, self.flips);
-            }
+            println!("反哺新增关系原子 {}", self.atoms);
         }
     }
 }
@@ -129,6 +133,7 @@ pub(super) struct Detail {
     upper: Field,
     // Strongest incorrect agreement on teaching rows, by direction.
     veto: [f64; 2],
+    pub(super) relations: Option<independent::DualDynamicAttn>,
     // Training-verified split cuts ("这个词该这样分") for reverse feedback to Hippocampus.
     pub(super) verified_splits: Cuts,
 }
@@ -199,6 +204,7 @@ impl Detail {
             lower,
             upper,
             veto: [0.; 2],
+            relations: None,
             verified_splits: Cuts::new(),
         };
         // Replaying one source at many resolutions may veto a readout,
@@ -267,6 +273,7 @@ impl Detail {
         Some((low > 0., low.abs().min(high.abs())))
     }
 
+    #[cfg(test)]
     fn propose(
         &self,
         g: &Graph,
@@ -290,92 +297,9 @@ impl Detail {
             })
             .collect()
     }
-
-    pub(super) fn resolve(
-        &self,
-        r: &Reader,
-        text: &[String],
-        q: &str,
-        disputed: &[bool],
-        bits: &mut [bool],
-        stats: &mut Stats,
-        control: Option<&Graph>,
-        class: Option<&known::Classroom>,
-    ) -> Result<Vec<bool>> {
-        stats.requested += 1;
-        let opening = r.open(text);
-        let view = opening.as_ref();
-        let lex = view.map_or(&r.memory.lexicon, |v| v.lexicon(&r.memory.lexicon));
-        let mut layout = Layout::new(lex, text, q);
-        let initial = bits.to_vec();
-        let mut intact = initial.clone();
-        let mut pending = disputed.to_vec();
-        let mut depth = 0;
-        while pending.contains(&true) {
-            let cuts = layout.differences(lex, &pending);
-            if cuts.is_empty() {
-                break;
-            }
-            let Some(next) = layout.expand(&cuts) else {
-                stats.full += 1;
-                break;
-            };
-            depth += 1;
-            stats.opened += usize::from(depth == 1);
-            stats.passes += 1;
-            stats.splits += cuts.len();
-            layout = next;
-            let graph = layout.graph(r, text, q, view, class)?;
-            let proposed = self.propose(&graph, &pending, None);
-            if let Some(original) = control {
-                // Matched negative control: same second workbenches, same
-                // disputed rows, no change of word boundaries. Read only.
-                if depth == 1 {
-                    for (b, v) in intact
-                        .iter_mut()
-                        .zip(self.propose(original, disputed, None))
-                    {
-                        if let Some(value) = v {
-                            *b = value;
-                        }
-                    }
-                }
-                // Hold addresses, raw 3D and graph links fixed. Only withhold
-                // the learned lexeme weight, in both workbenches.
-                for child in cuts.values().flatten().collect::<BTreeSet<_>>() {
-                    let missing =
-                        self.propose(&graph, &pending, Some(&BTreeSet::from([child.clone()])));
-                    stats.probes += 1;
-                    let changed: Vec<_> = proposed
-                        .iter()
-                        .zip(missing)
-                        .enumerate()
-                        .filter_map(|(i, (a, b))| {
-                            (a.unwrap_or(bits[i]) != b.unwrap_or(bits[i])).then_some(i + 1)
-                        })
-                        .collect();
-                    if !changed.is_empty() {
-                        stats.flips += 1;
-                        if r.verbose {
-                            println!("遮盖轨迹 {q} 层 {depth} 词形 {child} 影响句 {changed:?}");
-                        }
-                    }
-                }
-            }
-            for (i, p) in proposed.into_iter().enumerate() {
-                if let Some(value) = p {
-                    bits[i] = value;
-                    pending[i] = false;
-                }
-            }
-            if r.verbose {
-                println!("重读轨迹 {q} 层 {depth} 拆分 {cuts:?} 原选 {initial:?} 待查 {disputed:?} 现选 {bits:?}");
-            }
-        }
-        stats.changed += usize::from(initial != bits);
-        Ok(intact)
-    }
 }
+mod relations;
+pub(super) use relations::Evidence;
 
 #[cfg(test)]
 mod tests {

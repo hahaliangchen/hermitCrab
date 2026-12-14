@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>寄居蟹 · 关系路径诊断</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f4;color:#192c36;font:14px/1.55 "Microsoft YaHei UI","PingFang SC",sans-serif}header{padding:19px 3vw;display:flex;gap:18px;align-items:center;color:#f1fcfa;background:#123337}header b{font-size:19px}header span{color:#b5d4d0}main{max-width:1550px;margin:20px auto;padding:0 2vw}.tools{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-bottom:14px}input,select,button{font:inherit;color:inherit;background:white;padding:7px 11px;border-radius:7px;border:1px solid #c8d6d4;max-width:100%}input{flex:1;min-width:170px}button,select,summary{cursor:pointer}button:hover{border-color:#238476}button:disabled{opacity:.5;cursor:default}#case{flex:1;min-width:0}.columns{display:grid;grid-template-columns:1fr 1fr;gap:14px}section,details{background:white;border-radius:10px;padding:15px 19px;margin-bottom:14px;border:1px solid #dce5e3;min-width:0}h1{font-size:21px;margin:4px 0 13px}h2,summary{font-size:16px;font-weight:bold;margin:0 0 9px}details:not([open]) summary{margin:0}.hint,small{color:#526a76;font-size:13px}.tag{background:#e1f3ef;color:#096356;border-radius:4px;padding:3px 8px;display:inline-block}strong,.bad{color:#ab491c}.ok{color:#097466}table{font:13px/1.6 "Microsoft YaHei",sans-serif;min-width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{padding:7px 10px;border-bottom:1px solid #e8eeee;text-align:right;white-space:nowrap}th{background:#e9efee;color:#36555c;font-weight:600;position:sticky;top:0;z-index:1}td:first-child,th:first-child{text-align:left}tr:hover td{background:#eef8f5}.grid{max-height:390px;overflow:auto}#sents td:first-child{min-width:185px;max-width:340px;white-space:normal}.flow{display:flex;gap:6px;flex-wrap:wrap;margin:13px 0}.flow div{flex:1;padding:9px 12px;border-bottom:3px solid #aec1c2;background:#f5f7f7;min-width:105px}.flow .hit{border-color:#148571;background:#f0f9f6}.flow b{display:block;margin-top:4px;font-size:15px}.warn{background:#fff3e7}.metrics{display:flex;gap:9px;flex-wrap:wrap}.metric{flex:1;background:#fff;border:1px solid #dce5e3;padding:12px 15px;min-width:130px;border-radius:8px;margin-bottom:14px}.metric b{font-size:22px;display:block}#pick{margin-bottom:8px}#meta{margin-left:auto}.hint{margin:7px 0}#count{min-width:95px}footer{margin:16px 0 32px}p{margin:8px 0}#detail{min-width:0} @media(max-width:880px){.columns{display:block}header{flex-wrap:wrap}main{padding:0 10px}section,details{padding:12px}#case{min-width:100%}header span{display:none}}
+</style>
+<header><b>寄居蟹　/　关系路径诊断</b><span>按题回看原始提交、复查和受控干预</span><span id="meta"></span></header>
+<main>
+<div class="tools">
+<select aria-label="题组" id="split"><option>留出</option><option>同课</option><option>新课</option><option>换位</option><option>训练</option><option>全部</option></select>
+<select aria-label="筛选条件" id="status"><option>所有作答</option><option>全部错答</option><option>双侧</option><option>空答</option><option>多选</option><option>漏选</option><option>全对</option><option>重读改对</option><option>重读改错</option><option>仅联合改对</option><option>最少三个节点</option><option>组合均未改对</option><option>未复查</option><option>复查未展开</option><option>展开无新增</option><option>有新增</option><option>门控命中</option></select>
+<select aria-label="种子" id="seed"><option>所有种子</option></select>
+<input id="search" type="search" placeholder="搜索课文、问题或编号" aria-label="搜索课文、问题或编号">
+<button id="reset">重置</button>
+</div>
+<div class="metrics" id="metrics"></div>
+<div class="tools"><button id="prev">← 上一题</button><select id="case" aria-label="题目"></select><button id="next">下一题 →</button><span id="count"></span></div>
+<div id="detail"></div>
+<footer class="hint">独立离线报告　·　同题跨种子重复计数　·　阈值严格大于 0.5　·　诊断结果不写入模型。绿色为符合整题标准或正确的判断，橙色为误判。分数按显示精度四舍五入。</footer>
+</main>
+<script id="payload" type="application/json">__TRACE__</script>
+<script>
+const data=JSON.parse(document.querySelector('#payload').textContent);
+const $=s=>document.getElementById(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const f=v=>v.toFixed(5), delta=v=>(v>0?'+':'')+f(v);
+const ans=v=>v.flatMap((s,i)=>s>0.5?['S'+(i+1)]:[]).join(' ')||'空';
+const table=(head,body)=>'<div class="grid"><table><thead><tr>'+head.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+body.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+const paint=(s,ok)=>'<b class="'+(ok?'ok':'bad')+'">'+esc(s)+'</b>';
+let list=[];
+$('status').add(new Option('争议外改判'));
+$('meta').textContent=data.length+' 次作答 · 离线快照';
+for(const s of new Set(data.map(x=>x.id.split('-')[0]))) $('seed').add(new Option(s,s));
+function refresh(){
+ const g=$('split').value, s=$('status').value, q=$('search').value.trim(), seed=$('seed').value;
+ list=data.filter(x=>(g==='全部'||(g==='留出'?x.set!=='训练':x.set===g))&&
+ (seed==='所有种子'||x.id.split('-')[0]===seed)&&
+ (s==='所有作答'||s===x.stage||s===x.result||s==='重读'+x.outcome||s==='全部错答'&&x.result!=='全对'||s==='仅联合改对'&&x.minimum>=2||s==='最少三个节点'&&x.minimum===3||s==='组合均未改对'&&x.minimum===null||s==='门控命中'&&x.gates||s==='争议外改判'&&x.outside.some(Boolean))&&
+ (x.title+x.q+x.id).includes(q));
+ const metric=(label,fn)=>'<div class="metric"><small>'+label+'</small><b>'+list.filter(fn).length+'</b></div>';
+ $('metrics').innerHTML=metric('当前题次',()=>true)+metric('初读全对',x=>x.scores[2]===ans(x.truth))+metric('发现新关系',x=>x.counts[3])+metric('重读改对',x=>x.outcome==='改对')+metric('重读改错',x=>x.outcome==='改错')+metric('提交全对',x=>x.result==='全对');
+ $('case').replaceChildren(...list.map(x=>new Option(x.id+'　'+x.title+' · '+x.q+'　'+x.result,x.id)));
+ draw();
+}
+function draw(){
+ const i=$('case').selectedIndex;
+ $('prev').disabled=i<=0;$('next').disabled=i<0||i===list.length-1;
+ $('count').textContent=(i+1)+' / '+list.length;
+ if(i<0){$('detail').innerHTML='<section>无匹配记录，请调整筛选条件。</section>';return}
+ const x=list[i],t=ans(x.truth),p=x.pre,b=x.post;
+ const flow=['局部供分','第一跳后','初读含接力','复算第一跳','复算含接力','最终提交'].map((label,j)=>'<div class="'+(x.scores[j]===t?'hit':'')+'"><small>'+label+'</small><b>'+esc(x.scores[j])+'</b></div>').join('');
+ const sent=x.text.map((v,j)=>['S'+(j+1)+'　'+esc(v),x.truth[j]?'应选':'—',f(p.low[j]),f(p.base[j]),f(p.m1[j]),f(p.alpha[j]),f(p.m2[j]),f(p.y2[j]),x.disputed[j]?'是':'—',delta(b.m1[j]-p.m1[j]),delta(b.m2[j]-p.m2[j]),paint(f(x.final[j]),(x.final[j]>.5)===x.truth[j])]);
+ const links=b.edges.filter(a=>Math.abs(a[2])>1e-9||Math.abs(p.edges.find(e=>e[0]===a[0]&&e[1]===a[1])[2])>1e-9).sort((a,b)=>Math.abs(b[2])-Math.abs(a[2])).map(a=>{
+ let prev=p.edges.find(e=>e[0]===a[0]&&e[1]===a[1])[2];
+ return ['S'+(a[0]+1)+' → S'+(a[1]+1),f(b.alpha[a[0]]),delta(prev),delta(a[2]),delta(a[2]-prev)]});
+ const labels=Object.fromEntries(x.atoms.map(a=>[a[0].split(' ')[0],a[0]]));
+ const gated=x.gatePairs.map(([i,j,k,z])=>[esc(labels['#'+i]),esc(labels['#'+j]),f(k),delta(z),delta(z*k)]);
+ $('detail').innerHTML=`
+ <section><span class="tag">${esc(x.set+' · '+x.id)}</span>　${esc(x.title)}　${esc(x.stage)}　${esc(x.outcome)}
+ <h1>${esc(x.q)}</h1>
+ <div>标准选句　<b>${esc(t)}</b>　　 实际提交　${paint(ans(x.final),x.result==='全对')}　　 ${esc(x.result)}</div>
+ <div class="flow">${flow}</div>
+ ${x.outside.some(Boolean)?'<p class="tag">争议句　'+ans(x.disputed)+'　　争议范围外发生改判　'+ans(x.outside)+'</p>':''}
+ <div class="hint">每格显示该节点按同一阈值选出的句子。复算列是替代路径，未复查时与初读相同。</div>
+ ${x.minimum===null?'<p class="hint">六个节点的 64 种保留组合均未改对。</p>':x.minimum?'<p class="tag">本题最少减半 '+x.minimum+' 个节点可改对　'+esc(x.repairs.join(' / '))+'</p>':''}
+ </section>
+ <section id="sents"><h2>沿候选句追分</h2>
+ ${table(['原文','标准','底层','基础分','第一跳增量','接力强度','接力增量','初读分','争议','复算Δ第一跳','复算Δ接力','最终分'],sent)}
+ <div class="hint">第一跳增量含相对词序。初读分 = 基础分 + 第一跳增量 + 接力增量。复算空答会回退到初读分。</div></section>
+ <div class="columns"><section><h2>发现与复查</h2>
+ ${table(['观察点','实际记录'],[['临时房 / 角色桥',x.rooms+' / '+x.bridges],['局部槽组 / PS 房 / 全局槽房',x.bridgeTrace?x.bridgeTrace.slice(0,3).join(' / '):'—'],['比较 / 锚点匹配 / 成桥',x.bridgeTrace?x.bridgeTrace.slice(3).join(' / '):'—'],['问侧仅后续行出现的 A# 次数',x.queryExtra],['记忆访问 / 原文确认',x.read?x.read.visited+' / '+x.read.confirmed:'—'],['争议句',ans(x.disputed)],['展开层次 / 拆分数',x.counts[1]+' / '+x.counts[2]],['新增原子 / 非平凡门控原子对',x.counts[3]+' / '+x.gates],['超窗停止次数',x.counts[4]]])}
+ <div class="hint">未发现可读原子只能说明本次没有看到，不能据此判定知识不存在。</div></section>
+ <section><h2>哪一句在提供接力</h2>${links.length?table(['方向','复算强度','初读贡献','复算贡献','变化'],links):'<p class="hint">本题没有超过 10⁻⁹ 的非零接力贡献。</p>'}</section></div>
+ ${gated.length?'<details><summary>查看门控命中的 '+gated.length+' 对关系</summary><div class="hint">固定本次接力强度，按门控前后贡献差的绝对值排列。整题影响见下方“仅新增关系”与“当前路径”的对照。</div>'+table(['来源','目标','保留比例','门控前','门控后'],gated)+'</details>':''}
+ <details open><summary>逐个原子保留 50%　·　${x.atoms.length} 个</summary>
+ <div class="hint">固定原争议范围，独立复算每次干预。按整题损失变化从小到大排列，负值为降损。以下增量只看选定的目标句，不能把多个原子的变化直接相加。Q 为问侧，S 为候选行。</div>
+ <div class="tools"><select id="pick" aria-label="选择观察句"></select><input type="search" id="atomfilter" aria-label="筛选原子" placeholder="搜索词、房或原子编号"></div><div id="atoms"></div></details>
+ <details open><summary>单节点与联合干预</summary>
+ <div class="hint">前五项直接对比复查路径。中间各项把指定作用量减半，最后一项给各行补入该行额外的问侧 A#。固定列沿用原争议句，重调度列重新决定是否复查及拆分范围。损失按重调度计算，绿色表示本次整题全对。逐题查看这些对照属于事后诊断。</div>
+ ${table(['干预','固定复查','重新调度','整题损失'],x.controls.map(([k,f,d,l])=>[esc(k),paint(f,f===t),paint(d,d===t),l.toFixed(6)]))}</details>`;
+ $('pick').replaceChildren(...x.text.map((s,j)=>new Option('S'+(j+1)+'　'+s,j)));
+ $('pick').selectedIndex=Math.max(0,x.truth.findIndex((yes,j)=>yes!==(x.final[j]>.5)));
+ function update(){
+  let j=$('pick').selectedIndex, filter=$('atomfilter').value.toLowerCase();
+  const a=x.atoms.filter(a=>(a[0]+a[1]).toLowerCase().includes(filter));
+  $('atoms').innerHTML=table(['原子与关系','位置','整题Δ损失','Δ基础分','Δ第一跳','Δ接力','Δ最终分','干预后选句'],a.map(([label,loc,l,sel,base,m1,m2,y])=>[esc(label),esc(loc),delta(l),delta(base[j]),delta(m1[j]),delta(m2[j]),delta(y[j]),paint(sel,sel===t)]));
+ }
+ $('pick').onchange=update;$('atomfilter').oninput=update;update();
+}
+$('case').onchange=draw;
+$('next').onclick=()=>{$('case').selectedIndex++;draw()};
+$('prev').onclick=()=>{$('case').selectedIndex--;draw()};
+for (const id of ['split','status','seed']) $(id).onchange=refresh;
+$('search').oninput=refresh;
+$('reset').onclick=()=>{for (const id of ['split','status','seed']) $(id).selectedIndex=0;$('search').value='';refresh()};
+refresh();
+</script></html>

@@ -3,7 +3,15 @@
 //! Inference pulls lower scores on demand. Training differentiates the
 //! upper decision through the same links into the lower 81x81 row.
 use super::*;
+pub(super) mod assembly;
+pub(super) mod inference;
 mod reread;
+#[cfg(test)]
+mod attenuation;
+#[cfg(test)]
+mod bridge_probe;
+#[cfg(test)]
+mod direction;
 pub(super) mod seminar;
 
 struct Link {
@@ -353,6 +361,8 @@ impl Demand<'_> {
 
 #[derive(Default)]
 pub(super) struct Cost {
+    pub(super) route: Option<assembly::Trace>,
+    dual_rows: [usize; 3],
     pub(super) capture: bool,
     pub(super) draft: Option<(Vec<bool>, Vec<bool>)>,
     close: reread::Stats,
@@ -392,7 +402,38 @@ pub(super) struct Cost {
     intersection: chunks::IntersectionStats,
 }
 impl Cost {
+    fn route_answer(
+        &mut self,
+        trace: assembly::Trace,
+        text: &[String],
+        q: &str,
+        verbose: bool,
+    ) -> Result<Option<String>> {
+        if verbose && (trace.accepted() || trace.inference.is_none()) {
+            println!("关系装配轨迹 {q} {}", serde_json::to_string(&trace)?);
+        }
+        let answer = trace.bits(text.len());
+        self.route = Some(trace);
+        let Some(bits) = answer else { return Ok(None) };
+        if self.capture {
+            self.draft = Some((bits.clone(), bits.clone()));
+        }
+        self.control = None;
+        Ok(Some(
+            text.iter()
+                .zip(bits)
+                .filter_map(|(s, yes)| yes.then_some(s.as_str()))
+                .collect(),
+        ))
+    }
+
     pub(super) fn report(&self) {
+        if self.dual_rows[0] > 0 {
+            println!(
+                "双层输入另算 底层 {} 中层 {} 上层 {}",
+                self.dual_rows[0], self.dual_rows[1], self.dual_rows[2]
+            );
+        }
         self.close.report();
         if self.fold.rows > 0 {
             let rate = if self.fold.pairs_total > 0 {
@@ -683,6 +724,19 @@ fn credits(
     accepted
 }
 
+type TrainingPassage = (
+    Vec<f64>,
+    Vec<f64>,
+    independent::ActiveDVec,
+    Vec<independent::ActiveDVec>,
+    Vec<bool>,
+);
+type MainRead = (
+    Vec<f64>,
+    independent::ActiveDVec,
+    Vec<independent::ActiveDVec>,
+);
+
 pub(super) struct Loop {
     guards: Vec<Lesson>,
     feedback: bool,
@@ -810,6 +864,104 @@ impl Middle<'_> {
     }
 }
 
+fn sparse_read(
+    reader: &Reader,
+    graph: &Graph,
+    middle: Option<&Field>,
+    demands: &[Demand<'_>],
+    cost: &mut Cost,
+) -> (Vec<bool>, Vec<Option<f64>>) {
+    let mut cache = vec![None; graph.rows.len()];
+    let mut reached = vec![false; graph.rows.len()];
+    for links in &graph.links {
+        for link in links {
+            for &s in &link.sources {
+                reached[s] = true;
+            }
+        }
+    }
+    cost.linked += if middle.is_some() {
+        graph
+            .links
+            .iter()
+            .map(|links| {
+                links
+                    .iter()
+                    .flat_map(|l| l.sources.iter())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            })
+            .sum::<usize>()
+    } else {
+        reached.iter().filter(|&&x| x).count()
+    };
+    cost.rows += graph.rows.len();
+    let mut mids = BTreeMap::new();
+    let mut bottom = vec![None; graph.rows.len()];
+    let mut chosen = vec![];
+    for (i, d) in demands.iter().enumerate() {
+        // Middle predictions depend on the excluded destination. The
+        // lower scores and the middle blocks themselves do not.
+        if middle.is_some() {
+            cache.fill(None);
+        }
+        let low = |s: usize| score(&reader.switch, &graph.lower_rows()[s]);
+        chosen.push(d.resolve(
+            &mut cache,
+            |j| {
+                let Some(mid) = middle else {
+                    return low(j);
+                };
+                mids.entry(j)
+                    .or_insert_with(|| Middle {
+                        demand: graph.demand(mid, j),
+                        parts: BTreeMap::new(),
+                    })
+                    .excluding(i, &mut bottom, low)
+            },
+            cost,
+        ));
+    }
+    cost.middle += mids.len();
+    cost.bottom += (if middle.is_some() { &bottom } else { &cache })
+        .iter()
+        .flatten()
+        .count();
+    (chosen, bottom)
+}
+
+fn disputed_rows(
+    reader: &Reader,
+    graph: &Graph,
+    chosen: &[bool],
+    demands: &[Demand<'_>],
+    bottom: &[Option<f64>],
+    cost: &mut Cost,
+) -> Vec<bool> {
+    let empty = !chosen.iter().any(|&b| b);
+    chosen
+        .iter()
+        .zip(demands)
+        .enumerate()
+        .map(|(i, (&yes, d))| {
+            empty
+                || (d.base > 0.5) != yes
+                || bottom[i].map_or_else(
+                    || {
+                        // A selected root may not have been requested
+                        // as a source by any other sentence.
+                        if !yes {
+                            return false;
+                        }
+                        cost.bottom += 1;
+                        score(&reader.switch, &graph.lower_rows()[i]) <= 0.5
+                    },
+                    |g| (g > 0.25) != yes,
+                )
+        })
+        .collect()
+}
+
 impl Loop {
     pub(super) fn fit(
         reader: &mut Reader,
@@ -915,7 +1067,7 @@ impl Loop {
                         course.consolidate(&mut reader.memory, Some(&approved));
                     }
                 }
-                let detail = if reader.reread {
+                let mut detail = if reader.reread {
                     reread::Detail::fit(reader, read, train, &lessons, rounds)?
                 } else {
                     None
@@ -963,6 +1115,8 @@ impl Loop {
                         let (q_vec, s_vecs, max_ch) =
                             independent::pack_active_passage(&enriched, room_info);
                         model.channels = model.channels.max(max_ch);
+                        #[cfg(test)]
+                        direction::early::alternative(&upper, &enriched);
                         packed.push((base_full, base_masked, q_vec, s_vecs, l.truth.clone()));
                     }
                     let eval_suite = |m: &independent::DualDynamicAttn| -> (usize, f64) {
@@ -985,8 +1139,12 @@ impl Loop {
                     let mut best = model.clone();
                     let mut best_score = (before_exact, -before_loss);
                     for _ in 0..8 {
-                        for (bf, bm, qv, svs, tr) in &packed {
+                        for (_i, (bf, bm, qv, svs, tr)) in packed.iter().enumerate() {
+                            #[cfg(test)]
+                            direction::early::observe(&model, _i, &packed[_i], true);
                             model.step_passage(bm, qv, svs, tr, 0.005, 2e-2);
+                            #[cfg(test)]
+                            direction::early::observe(&model, _i, &packed[_i], false);
                             model.step_passage(bf, qv, svs, tr, 0.008, 2e-2);
                         }
                         let (ex, ml) = eval_suite(&model);
@@ -1009,6 +1167,19 @@ impl Loop {
                         after_exact,
                         packed.len(),
                     );
+                    if let Some(detail) = &mut detail {
+                        detail.fit_relations(
+                            reader,
+                            read,
+                            train,
+                            &lessons,
+                            &abstract_bank,
+                            &upper,
+                            middle.as_ref(),
+                            &best,
+                            &packed,
+                        )?;
+                    }
                     Some(best)
                 } else {
                     None
@@ -1043,6 +1214,88 @@ impl Loop {
         applied
     }
 
+    fn pack(
+        &self,
+        reader: &Reader,
+        graph: &Graph,
+        enriched: &[Vec<Token>],
+    ) -> (independent::ActiveDVec, Vec<independent::ActiveDVec>) {
+        self.pack_with_origins(reader, graph, enriched, |_, _, _, _, _| {})
+    }
+
+    fn pack_with_origins(
+        &self,
+        reader: &Reader,
+        graph: &Graph,
+        enriched: &[Vec<Token>],
+        observe: impl FnMut(Option<usize>, usize, usize, usize, Vector),
+    ) -> (independent::ActiveDVec, Vec<independent::ActiveDVec>) {
+        let book_meta = reader.encoder.book.as_deref().map(|b| &b.meta);
+        let chunk_meta = reader.encoder.book.as_deref().map(|b| &b.chunks.meta);
+        let local_meta = &graph.local_meta;
+        let room_info = |id: usize| {
+            self.abstract_bank
+                .room_meta
+                .get(&id)
+                .or_else(|| local_meta.get(&id))
+                .or_else(|| chunk_meta.and_then(|m| m.get(&id)))
+                .or_else(|| book_meta.and_then(|m| m.get(&id)))
+        };
+        let (q_vec, s_vecs, _) = independent::pack_with_origins(enriched, room_info, observe);
+        (q_vec, s_vecs)
+    }
+
+    fn reconsider(
+        &self,
+        main: &MainRead,
+        initial: &[bool],
+        evidence: &reread::Evidence,
+        audit: bool,
+    ) -> Result<(Vec<bool>, Vec<bool>)> {
+        self.reconsider_with_inference(main, initial, evidence, audit, None)
+    }
+
+    fn reconsider_with_inference(
+        &self,
+        main: &MainRead,
+        initial: &[bool],
+        evidence: &reread::Evidence,
+        audit: bool,
+        inferred: Option<(&independent::DualDynamicAttn, &mut inference::Report)>,
+    ) -> Result<(Vec<bool>, Vec<bool>)> {
+        let unchanged = || (initial.to_vec(), initial.to_vec());
+        let Some(model) = self.detail.as_ref().and_then(|d| d.relations.as_ref()) else {
+            return Ok(unchanged());
+        };
+        if evidence.is_empty() && model.mistakes.is_empty() {
+            return Ok(unchanged());
+        }
+        let (base, query, sentences) = main;
+        let (mut q, mut ss) = evidence.extend(query, sentences);
+        let model = if let Some((joint, report)) = inferred.filter(|(_, r)| r.count() > 0) {
+            inference::bind_review(&mut q, &mut ss, report);
+            joint
+        } else {
+            model
+        };
+        // Only relation operands change. The caller's original base, lexical
+        // order and unmodified question-intent gate remain in force.
+        let scores = model.forward_passage(base, &q, &ss).3;
+        if !scores.iter().all(|s| s.is_finite()) {
+            return Ok(unchanged());
+        }
+        let bits: Vec<_> = scores.iter().map(|&s| s > 0.5).collect();
+        if audit && model.predict_passage_folded(base, &q, &ss) != bits {
+            return Err("relation feedback folded/dense disagreement".into());
+        }
+        let accepted = if bits.contains(&true) {
+            bits.clone()
+        } else {
+            initial.to_vec()
+        };
+        Ok((bits, accepted))
+    }
+
     pub(super) fn answer(
         &self,
         reader: &Reader,
@@ -1050,7 +1303,8 @@ impl Loop {
         q: &str,
         cost: &mut Cost,
     ) -> Result<String> {
-        let mut graph = Graph::new(reader, text, q)?;
+        let opening = reader.open(text);
+        let mut graph = Graph::with_view(reader, text, q, opening.as_ref())?;
         graph.apply_abstract(&self.abstract_bank, reader.encoder.book.as_deref());
         cost.previous += graph.previous;
         cost.role_bridges += graph.role_bridges;
@@ -1084,131 +1338,81 @@ impl Loop {
             cost.attached += graph.attached;
             cost.requests += usize::from(r.question.is_some());
         }
+        if reader.assemble && reader.inference.is_none() {
+            let trace = assembly::resolve(&graph, opening.as_ref());
+            if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
+                return Ok(answer);
+            }
+        }
         let demands = graph.compile(&self.upper);
-        let mut cache = vec![None; text.len()];
-        let mut reached = vec![false; text.len()];
-        for links in &graph.links {
-            for link in links {
-                for &s in &link.sources {
-                    reached[s] = true;
-                }
-            }
-        }
-        cost.linked += if self.middle.is_some() {
-            graph
-                .links
-                .iter()
-                .map(|links| {
-                    links
-                        .iter()
-                        .flat_map(|l| l.sources.iter())
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                })
-                .sum::<usize>()
-        } else {
-            reached.iter().filter(|&&x| x).count()
-        };
-        cost.rows += text.len();
-        let mut mids = BTreeMap::new();
-        let mut bottom = vec![None; text.len()];
-        let mut chosen = vec![];
-        for (i, d) in demands.iter().enumerate() {
-            // Middle predictions depend on the excluded destination. The
-            // lower scores and the middle blocks themselves do not.
-            if self.middle.is_some() {
-                cache.fill(None);
-            }
-            let low = |s: usize| score(&reader.switch, &graph.lower_rows()[s]);
-            chosen.push(d.resolve(
-                &mut cache,
-                |j| {
-                    let Some(mid) = &self.middle else {
-                        return low(j);
-                    };
-                    mids.entry(j)
-                        .or_insert_with(|| Middle {
-                            demand: graph.demand(mid, j),
-                            parts: BTreeMap::new(),
-                        })
-                        .excluding(i, &mut bottom, low)
-                },
-                cost,
-            ));
-        }
-        cost.middle += mids.len();
-        cost.bottom += (if self.middle.is_some() {
-            &bottom
-        } else {
-            &cache
-        })
-        .iter()
-        .flatten()
-        .count();
+        let (mut chosen, bottom) =
+            sparse_read(reader, &graph, self.middle.as_ref(), &demands, cost);
         let base_chosen = chosen.clone();
-        let mut dual_eval_cache: Option<(Vec<f64>, independent::ActiveDVec, Vec<independent::ActiveDVec>)> =
-            None;
+        let mut inferred = None;
+        let mut first_bits = None;
+        let mut dual_eval_cache: Option<MainRead> = None;
         if let Some(dual) = &self.dual {
-            let base_scores = graph.scores(&reader.switch, self.middle.as_ref(), &self.upper);
             let raw = graph.lower(&reader.switch);
+            cost.dual_rows[0] += raw.len();
+            if self.middle.is_some() {
+                cost.dual_rows[1] += raw.len() * raw.len().saturating_sub(1);
+            }
+            cost.dual_rows[2] += raw.len();
             let enriched: Vec<Vec<Token>> = (0..raw.len())
-                .map(|i| {
-                    graph.enrich(&graph.incoming(&raw, self.middle.as_ref(), i), i)
-                })
+                .map(|i| graph.enrich(&graph.incoming(&raw, self.middle.as_ref(), i), i))
                 .collect();
-            let book_meta = reader.encoder.book.as_deref().map(|b| &b.meta);
-            let chunk_meta = reader.encoder.book.as_deref().map(|b| &b.chunks.meta);
-            let local_meta = &graph.local_meta;
-            let room_info = |id: usize| {
-                self.abstract_bank
-                    .room_meta
-                    .get(&id)
-                    .or_else(|| local_meta.get(&id))
-                    .or_else(|| chunk_meta.and_then(|m| m.get(&id)))
-                    .or_else(|| book_meta.and_then(|m| m.get(&id)))
+            let base_scores: Vec<_> = enriched.iter().map(|row| score(&self.upper, row)).collect();
+            let (q_vec, s_vecs) = if reader.inference.is_some() {
+                let (query, rows, report) = self.pack_inference(reader, &graph, &enriched);
+                inferred = Some(report);
+                (query, rows)
+            } else {
+                self.pack(reader, &graph, &enriched)
             };
-            let (q_vec, s_vecs, _) = independent::pack_active_passage(&enriched, room_info);
             let (_, _, _, y2) = dual.forward_passage(&base_scores, &q_vec, &s_vecs);
             chosen = y2.iter().map(|&v| v > 0.5).collect();
+            if let (Some(model), Some(report)) = (&reader.inference, &mut inferred) {
+                first_bits = Some(chosen);
+                chosen = model.consume(
+                    &base_scores, &q_vec, &s_vecs, &y2, report, self.before.is_some(),
+                )?;
+            }
             dual_eval_cache = Some((base_scores, q_vec, s_vecs));
         }
+        if reader.inference.is_some() {
+            let trace = assembly::resolve_with_inference(&graph, opening.as_ref(), inferred);
+            if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
+                return Ok(answer);
+            }
+        }
         let mut final_bits = chosen.clone();
-        let mut intact = chosen.clone();
+        let mut candidate = chosen.clone();
         if reader.reread {
-            if let Some(detail) = &self.detail {
-                let empty = !chosen.iter().any(|&b| b);
-                let disputed: Vec<_> = chosen
-                    .iter()
-                    .zip(&demands)
-                    .enumerate()
-                    .map(|(i, (&yes, d))| {
-                        empty
-                            || (d.base > 0.5) != yes
-                            || bottom[i].map_or_else(
-                                || {
-                                    // A selected root may not have been requested
-                                    // as a source by any other sentence.
-                                    if !yes {
-                                        return false;
-                                    }
-                                    cost.bottom += 1;
-                                    score(&reader.switch, &graph.lower_rows()[i]) <= 0.5
-                                },
-                                |g| (g > 0.25) != yes,
-                            )
-                    })
-                    .collect();
+            if let (Some(_), Some(main)) = (&self.detail, &dual_eval_cache) {
+                let disputed = disputed_rows(reader, &graph, &chosen, &demands, &bottom, cost);
                 if disputed.iter().any(|&b| b) {
-                    intact = detail.resolve(
+                    let audit = self.before.is_some();
+                    let evidence = reread::Detail::discover(
                         reader,
                         text,
                         q,
+                        &graph,
+                        &self.abstract_bank,
                         &disputed,
-                        &mut final_bits,
                         &mut cost.close,
-                        self.before.as_ref().map(|_| &graph),
                         None,
                     )?;
+                    let joint = reader.inference.as_ref().and_then(|m| m.joint.as_ref())
+                        .zip(cost.route.as_mut().and_then(|t| t.inference.as_mut()));
+                    (candidate, final_bits) = self.reconsider_with_inference(
+                        main, &chosen, &evidence, audit, joint,
+                    )?;
+                    cost.close.changed += usize::from(final_bits != chosen);
+                    if reader.verbose && !evidence.is_empty() {
+                        println!(
+                            "反哺复算 {q} 初读 {chosen:?} 复算 {candidate:?} 提交 {final_bits:?}"
+                        );
+                    }
                 }
             }
         }
@@ -1219,7 +1423,7 @@ impl Loop {
                     .filter_map(|(s, b)| b.then_some(s.as_str()))
                     .collect::<String>()
             };
-            cost.control = Some((render(&chosen), render(&intact)));
+            cost.control = Some((render(&chosen), render(&candidate)));
             // Separate diagnostics only. Neither reference can change the
             // answer, its search budget, or the teacher's training batch.
             let dense = graph.dense(&reader.switch, self.middle.as_ref(), &self.upper);
@@ -1245,7 +1449,7 @@ impl Loop {
                     (&self.dual, &dual_eval_cache)
                 {
                     let dual_folded = dual.predict_passage_folded(base_scores, q_vec, s_vecs);
-                    if dual_folded != chosen {
+                    if &dual_folded != first_bits.as_ref().unwrap_or(&chosen) {
                         return Err(format!("dual folded/dense disagreement on {q}").into());
                     }
                 }
@@ -1297,6 +1501,11 @@ impl Loop {
                     .zip(graph.dense(&reader.switch, self.middle.as_ref(), &self.upper))
                     .filter(|(b, old)| **b != *old)
                     .count();
+            }
+        }
+        if reader.verbose && reader.inference.is_some() {
+            if let Some(trace) = &cost.route {
+                println!("关系装配轨迹 {q} {}", serde_json::to_string(trace)?);
             }
         }
         if cost.capture {
@@ -1489,7 +1698,7 @@ impl Loop {
             let mark = if row.predicted { "选" } else { "弃" };
             let gold_mark = if row.gold { "标" } else { "非" };
             lines.push(format!(
-                "  S{}[{mark}/{gold_mark}] 81×81={:+.3} -> 终分={:+.3} | 路径: {} | {}",
+                "  S{}[{mark}/{gold_mark}] 81×81={:+.3} -> 初读分={:+.3} | 路径: {} | {}",
                 row.sentence_idx,
                 row.row0_score,
                 row.final_score,

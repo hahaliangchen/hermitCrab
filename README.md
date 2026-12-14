@@ -1,5 +1,9 @@
 # BERT Simple（三维关系与动态 Q/K 实验版）
 
+**寄居蟹设计与实现对照**　先读[核心设计基准](docs/HERMITCRAB_CLOSED_LOOP_SPEC.md#0-核心设计基准)和[实现差距与验证方案](docs/HERMITCRAB_DESIGN_AUDIT.md)。关系作锚，全部参与词位上升至共同空间，确认顶层关系后再分支下潜。下文保留历史实验，现行约束以 [AGENTS.md](AGENTS.md) 和核心规格为准。
+
+**寄居蟹重读交接**　[当前由谁选择路径、实验结论和下一步实现](docs/MATRIX_REREAD_HANDOFF.md)解释大矩阵提名、重读取证、反哺与高层关系抽象的衔接。
+
 [训练与开发交接](docs/TRAIN_SCHOOL_HANDOFF.md)收录构建、训练、复试命令和代码入口，以及下一轮验证步骤。[整题课堂实验](data/grade1_qa/CLASSROOM.md)记录老师批改、另例追问和迁移的对照结果。
 
 **当前寄居蟹训练主线**　[模型架构、逐层反哺与 V 型冲突分房](docs/HERMITCRAB_TRAIN_SCHOOL_ARCHITECTURE.md)覆盖 `train-school` 的实现、验证条件、已知边界和复现实验。修改训练入口前请同时阅读 [AGENTS.md](AGENTS.md)。

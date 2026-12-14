@@ -241,6 +241,8 @@ pub struct StructuralRelationSet {
 /// One contrasting slot aligned between two clauses sharing a structural skeleton.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotContrast {
+    /// Offsets into the two original word streams. Equal spellings may recur.
+    pub starts: [usize; 2],
     pub skeleton_key: String,
     pub anchor_frame: (Option<String>, Option<String>),
     pub left_span: Vec<String>,
@@ -267,6 +269,7 @@ pub struct SlotGroup {
 /// groups emerge, and any boundary split hints from contrasting glued spans.
 #[derive(Clone, Debug, Default)]
 pub struct PassageComparison {
+    pub contrasts: Vec<([usize; 2], Vec<SlotContrast>)>,
     pub conflicts: BTreeSet<(usize, usize)>,
     pub slot_groups: Vec<SlotGroup>,
     pub split_hints: Vec<(String, Vec<String>)>,
@@ -719,20 +722,21 @@ impl SlimHippocampus {
             if !ga.is_empty() && !gb.is_empty() {
                 let left = ai.checked_sub(1).map(|p| a[anchors[p].0].clone());
                 let right = Some(a[ia].clone());
-                anchor_pos_for_gap.push((left, right));
+                anchor_pos_for_gap.push(([pa, pb], (left, right)));
             }
             pa = ia + 1;
             pb = ib + 1;
         }
         if prev_a < na && prev_b < nb {
             let left = anchors.last().map(|&(ia, _)| a[ia].clone());
-            anchor_pos_for_gap.push((left, None));
+            anchor_pos_for_gap.push(([prev_a, prev_b], (left, None)));
         }
 
-        for ((g_idx, left_span, right_span), anchor_frame) in
+        for ((g_idx, left_span, right_span), (starts, anchor_frame)) in
             paired.into_iter().zip(anchor_pos_for_gap.into_iter())
         {
             slots.push(SlotContrast {
+                starts,
                 skeleton_key: format!("{base_pattern}#{g_idx}"),
                 anchor_frame,
                 left_span,
@@ -751,7 +755,7 @@ impl SlimHippocampus {
         lexicon: &SelfMinedLexicon,
         sentences: &[String],
     ) -> PassageComparison {
-        let mut clauses_by_sent: Vec<Vec<Vec<String>>> = Vec::with_capacity(sentences.len());
+        let mut clauses_by_sent = Vec::with_capacity(sentences.len());
         let mut standalone: HashSet<String> = HashSet::new();
         for s in sentences {
             let toks = Self::segment_with(lexicon, s);
@@ -769,6 +773,12 @@ impl SlimHippocampus {
             if !cur.is_empty() {
                 clauses.push(cur);
             }
+            let mut offset = 0;
+            let mut clauses: Vec<_> = clauses.into_iter().map(|clause| {
+                let start = offset;
+                offset += clause.len();
+                (start, clause)
+            }).collect();
             // Also keep the full sentence word sequence when a sentence has multiple clauses.
             let full: Vec<String> = toks
                 .iter()
@@ -776,26 +786,29 @@ impl SlimHippocampus {
                 .map(|t| t.as_str().to_owned())
                 .collect();
             if clauses.len() > 1 && full.len() >= 3 {
-                clauses.push(full);
+                clauses.push((0, full));
             }
             clauses_by_sent.push(clauses);
         }
 
         let mut conflicts = BTreeSet::new();
         let mut group_map: BTreeMap<String, SlotGroup> = BTreeMap::new();
+        let mut contrasts = Vec::new();
         let mut split_seen: BTreeSet<String> = BTreeSet::new();
         let mut split_hints: Vec<(String, Vec<String>)> = Vec::new();
 
         for i in 0..sentences.len() {
             for j in (i + 1)..sentences.len() {
                 let mut found_contrast = false;
-                for ca in &clauses_by_sent[i] {
-                    for cb in &clauses_by_sent[j] {
-                        let Some(contrast) = Self::compare_token_sequences(ca, cb) else {
+                for (oa, ca) in &clauses_by_sent[i] {
+                    for (ob, cb) in &clauses_by_sent[j] {
+                        let Some(mut contrast) = Self::compare_token_sequences(ca, cb) else {
                             continue;
                         };
                         found_contrast = true;
-                        for slot in contrast.slots {
+                        for slot in &mut contrast.slots {
+                            slot.starts[0] += oa;
+                            slot.starts[1] += ob;
                             // Check glued-block split hints when two 1-token contrasting spans
                             // share a suffix/prefix that appears standalone or via lego children.
                             if slot.left_span.len() == 1 && slot.right_span.len() == 1 {
@@ -828,6 +841,7 @@ impl SlimHippocampus {
                                 entry.members.insert(slot.right_span.concat());
                             }
                         }
+                        contrasts.push(([i, j], contrast.slots));
                     }
                 }
                 if found_contrast {
@@ -841,6 +855,7 @@ impl SlimHippocampus {
             .filter(|g| g.members.len() >= 2)
             .collect();
         PassageComparison {
+            contrasts,
             conflicts,
             slot_groups,
             split_hints,

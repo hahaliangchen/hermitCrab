@@ -258,19 +258,22 @@ impl Trace {
                     .collect(),
             );
         }
-        if let Some(detail) = c.detail.as_ref().filter(|_| r.reread) {
-            let mut next = initial.clone();
-            detail.resolve(
+        if r.reread && c.dual.is_some() && c.detail.is_some() {
+            let (query, sentences) = c.pack(r, &g, &rows);
+            let base = rows.iter().map(|row| score(upper, row)).collect::<Vec<_>>();
+            let main = (base, query, sentences);
+            let evidence = reread::Detail::discover(
                 r,
                 text,
                 q,
+                &g,
+                &c.abstract_bank,
                 &vec![true; text.len()],
-                &mut next,
                 &mut reread::Stats::default(),
-                None,
                 class,
             )?;
-            paths.insert(Route::Reopen, next);
+            let (_, verified) = c.reconsider(&main, &coarse, &evidence, c.before.is_some())?;
+            paths.insert(Route::Reopen, verified);
         }
         let saved: Vec<_> = g
             .rows

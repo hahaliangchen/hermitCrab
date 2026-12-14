@@ -4,6 +4,8 @@
 
 这份文档用于修改和核查当前代码。先读[仓库约束](../AGENTS.md)。[架构白皮书](HERMITCRAB_ARCHITECTURE_AND_MATH.md)和[动态 3D 设计](DYNAMIC_3D_RELATION_TREE_DESIGN.md)保留设计背景。这里以 [train_school](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events.rs) 真实调用链为准。新增教材要复用这条链，单独运行某个实验不能证明主线已经接通它。
 
+> 2026-12-14 补记　本文保留阶段性实现记录。目标和当前缺口见[核心设计基准](HERMITCRAB_CLOSED_LOOP_SPEC.md#0-核心设计基准)与[逐项复盘](HERMITCRAB_DESIGN_AUDIT.md)。第 11 节的句级复查属于历史路径。当前 B16/B17 按关系复算，非争议句也可能改变，见[全链路诊断](CHAIN_AUDIT.md)。
+
 ## 1. 先分清四种“房”
 
 | 对象 | 作用 | 怎样产生 | 在哪里检查 |

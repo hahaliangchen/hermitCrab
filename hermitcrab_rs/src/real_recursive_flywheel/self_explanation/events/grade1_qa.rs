@@ -71,6 +71,8 @@ fn labels(passage: &[String], answer: &str) -> Result<Vec<bool>> {
 }
 
 struct Reader {
+    assemble: bool,
+    inference: Option<bidirectional::inference::Model>,
     silent: Option<bidirectional::seminar::Student>,
     student: Option<bidirectional::seminar::Student>,
     primer: Option<Box<Reader>>,
@@ -374,6 +376,8 @@ impl Reader {
             cross,
         );
         let mut reader = Self {
+            assemble: false,
+            inference: None,
             silent: None,
             student: None,
             primer,
@@ -427,6 +431,7 @@ impl Reader {
 }
 
 struct Attempt {
+    route: Option<bidirectional::assembly::Trace>,
     silent: Option<String>,
     original: Option<String>,
     control: Option<(String, String)>,
@@ -434,11 +439,23 @@ struct Attempt {
     swapped: String,
 }
 
-fn answer_all(model: &Reader, read: &Lessons, questions: &[[String; 2]]) -> Result<Vec<Attempt>> {
+fn rotate_answers(questions: &[[String; 2]], attempts: &mut [Attempt]) -> Result<()> {
     let mut by_title = BTreeMap::<&str, Vec<usize>>::new();
     for (i, [title, _]) in questions.iter().enumerate() {
         by_title.entry(title).or_default().push(i);
     }
+    for group in by_title.values() {
+        if group.len() < 2 {
+            return Err("need two questions for rotation".into());
+        }
+        for (j, &i) in group.iter().enumerate() {
+            attempts[i].swapped = attempts[group[(j + 1) % group.len()]].answer.clone();
+        }
+    }
+    Ok(())
+}
+
+fn answer_all(model: &Reader, read: &Lessons, questions: &[[String; 2]]) -> Result<Vec<Attempt>> {
     let mut attempts = Vec::new();
     let mut cost = bidirectional::Cost::default();
     cost.capture = model.student.is_some();
@@ -463,6 +480,7 @@ fn answer_all(model: &Reader, read: &Lessons, questions: &[[String; 2]]) -> Resu
             None
         };
         attempts.push(Attempt {
+            route: cost.route.take(),
             silent,
             answer,
             original,
@@ -470,14 +488,7 @@ fn answer_all(model: &Reader, read: &Lessons, questions: &[[String; 2]]) -> Resu
             swapped: String::new(),
         });
     }
-    for group in by_title.values() {
-        if group.len() < 2 {
-            return Err("need two questions for rotation".into());
-        }
-        for (j, &i) in group.iter().enumerate() {
-            attempts[i].swapped = attempts[group[(j + 1) % group.len()]].answer.clone();
-        }
-    }
+    rotate_answers(questions, &mut attempts)?;
     if model.cycle.is_some() {
         cost.report();
     }
@@ -498,12 +509,27 @@ fn grade(
     let (mut exact, mut rotated, mut changed, mut silent) = (0, 0, 0, 0);
     let mut paired = [0usize; 5];
     let mut outside = [0usize; 4];
+    let mut routed = [0usize; 4];
+    let mut inferred = [0usize; 4];
+    let mut stops = BTreeMap::new();
     let (mut correct, mut proposed, mut required) = (0, 0, 0);
     for (([title, q], attempt), [book, prompt, gold]) in qs.iter().zip(replies).zip(key) {
         if (title, q) != (book, prompt) {
             return Err(format!("key does not match {q}").into());
         }
         let expected = labels(&read[title], gold)?;
+        if let Some(route) = &attempt.route {
+            if let Some([count, changed, flipped]) = route.inference_counts() {
+                inferred[0] += 1;
+                inferred[1] += usize::from(count > 0);
+                inferred[2] += changed;
+                inferred[3] += flipped;
+            }
+            let idx = if route.accepted() { 0 } else { 2 };
+            routed[idx] += 1;
+            routed[idx + 1] += usize::from(attempt.original.as_ref().unwrap_or(&attempt.answer) == gold);
+            *stops.entry(route.stage).or_insert(0usize) += 1;
+        }
         let selected = if attempt.answer.is_empty() {
             vec![false; expected.len()]
         } else {
@@ -527,15 +553,15 @@ fn grade(
                 );
             }
         }
-        if let Some((coarse, intact)) = &attempt.control {
+        if let Some((coarse, candidate)) = &attempt.control {
             paired[0] += usize::from(coarse == gold);
-            paired[1] += usize::from(intact == gold);
+            paired[1] += usize::from(candidate == gold);
             paired[2] += usize::from(coarse != gold && dynamic == gold);
             paired[3] += usize::from(coarse == gold && dynamic != gold);
-            paired[4] += usize::from(intact != dynamic);
-            if verbose && (dynamic != coarse || dynamic != intact) {
+            paired[4] += usize::from(candidate != dynamic);
+            if verbose && (dynamic != coarse || dynamic != candidate) {
                 println!(
-                    "对照明细\t{name}\t{title}\t{q}\t{coarse}\t{intact}\t{}\t{gold}",
+                    "对照明细\t{name}\t{title}\t{q}\t{coarse}\t{candidate}\t{}\t{gold}",
                     dynamic
                 );
             }
@@ -547,6 +573,19 @@ fn grade(
         if verbose {
             println!("{name}\t{title}\t{q}\t{}\t{gold}", attempt.answer);
         }
+    }
+    if inferred[0] > 0 {
+        println!(
+            "矩阵推新关系 {name} 总题 {} 有候选 {} 回送改分 {} 回送改选 {}",
+            inferred[0], inferred[1], inferred[2], inferred[3]
+        );
+    }
+    if !stops.is_empty() {
+        let counts = |n, correct| if n == 0 { "无".to_owned() } else { format!("{correct}/{n}") };
+        println!(
+            "关系装配 {name} 下潜全对 {} 回退全对 {} 阶段 {stops:?}",
+            counts(routed[0], routed[1]), counts(routed[2], routed[3])
+        );
     }
     let replay = replies.iter().all(|a| a.original.is_some());
     if replies.iter().all(|a| a.silent.is_some()) {
@@ -574,7 +613,7 @@ fn grade(
     }
     if replies.iter().all(|a| a.control.is_some()) {
         let initial = if replay { outside[0] } else { exact };
-        println!("重读对照 {name} 初读 {} 同权重不拆 {} 动态 {initial} 总题 {} 改对 {} 改错 {} 分词改变提交 {}",paired[0],paired[1],qs.len(),paired[2],paired[3],paired[4]);
+        println!("重读对照 {name} 初读 {} 反哺复算 {} 动态 {initial} 总题 {} 改对 {} 改错 {} 空答回退 {}",paired[0],paired[1],qs.len(),paired[2],paired[3],paired[4]);
     }
     println!("{name} 整题 {exact}/{} 命中句 {correct} 提交 {proposed} 目标 {required} 空答 {silent} 轮换后整题 {rotated} 换问改变 {changed}",qs.len());
     Ok(())
@@ -632,6 +671,8 @@ fn classroom(
 }
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
+    let infer = args.iter().any(|s| s == "--infer-relations");
+    let assemble = infer || args.iter().any(|s| s == "--assemble");
     let reserve = args.iter().any(|s| s == "--tutor-bank");
     let split = reserve || args.iter().any(|s| s == "--tutor-split");
     let tutor = split || args.iter().any(|s| s == "--tutor");
@@ -668,6 +709,12 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         2
     };
     let unified = modes == 0 || args.iter().any(|s| s == "--unified");
+    if infer && no_cross {
+        return Err("--infer-relations needs cross-relation attention".into());
+    }
+    if assemble && !unified {
+        return Err("--assemble needs unified passage rooms".into());
+    }
     let audit = args.iter().any(|s| s == "--audit");
     if tutor && (!unified || (split && keep)) {
         return Err(
@@ -701,6 +748,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         if matches!(
             s.as_str(),
             "--show"
+                | "--assemble"
+                | "--infer-relations"
                 | "--balanced"
                 | "--life-read"
                 | "--life-qa"
@@ -755,6 +804,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 &intro, &initial, seed, balanced, None, hops, audit, true, feedback, cross, None,
             )?;
             first.reread = reread;
+            first.assemble = assemble;
+            if infer {
+                first.inference = Some(bidirectional::inference::Model::fit(&first)?);
+            }
             if tutor {
                 bidirectional::seminar::teach(&mut first, &book, &drills, &bank, verbose)?;
             }
@@ -779,6 +832,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                     for (([t, q], a), [_, _, gold]) in
                         questions.iter().zip(&answers).zip(&primer_key).take(6)
                     {
+                        if a.route.as_ref().is_some_and(|t| t.accepted() || t.inference_counts().is_some()) {
+                            println!("旧版可视化略过已装配题 {t} {q}，请用 --show 查看下潜轨迹");
+                            continue;
+                        }
                         viz_questions.push(cycle.trace_question(
                             &first,
                             "启蒙新组合",
@@ -820,6 +877,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             first,
         )?;
         model.reread = unified && reread;
+        model.assemble = assemble;
+        if infer {
+            model.inference = Some(bidirectional::inference::Model::fit(&model)?);
+        }
         if tutor {
             bidirectional::seminar::teach(&mut model, &read, &drills, &bank, verbose)?;
         }
@@ -872,6 +933,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                     for (([t, q], a), [_, _, gold]) in
                         qs.iter().zip(&answers).zip(&check_key)
                     {
+                        if a.route.as_ref().is_some_and(|t| t.accepted() || t.inference_counts().is_some()) {
+                            continue; // --show already printed the actual descent.
+                        }
                         println!("路径解释\t换位\t{t}\t{q}");
                         for line in cycle.explain_paths(&model, t, &texts[t], q, gold, &a.answer)? {
                             println!("{line}");
@@ -884,6 +948,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                     for (([t, q], a), [_, _, gold]) in
                         qs.iter().zip(&answers).zip(&check_key)
                     {
+                        if a.route.as_ref().is_some_and(|t| t.accepted() || t.inference_counts().is_some()) {
+                            println!("旧版可视化略过已装配题 {t} {q}，请用 --show 查看下潜轨迹");
+                            continue;
+                        }
                         viz_questions.push(cycle.trace_question(
                             &model,
                             "换位",
@@ -902,6 +970,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 for (([t, q], a), [_, _, gold]) in
                     review.iter().zip(&retest).zip(&review_key).take(8)
                 {
+                    if a.route.as_ref().is_some_and(|t| t.accepted() || t.inference_counts().is_some()) {
+                        println!("旧版可视化略过已装配题 {t} {q}，请用 --show 查看下潜轨迹");
+                        continue;
+                    }
                     viz_questions.push(cycle.trace_question(
                         &model,
                         "同课",
@@ -915,6 +987,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 for (([t, q], a), [_, _, gold]) in
                     transfer.iter().zip(&exam).zip(&transfer_key).take(6)
                 {
+                    if a.route.as_ref().is_some_and(|t| t.accepted() || t.inference_counts().is_some()) {
+                        println!("旧版可视化略过已装配题 {t} {q}，请用 --show 查看下潜轨迹");
+                        continue;
+                    }
                     viz_questions.push(cycle.trace_question(
                         &model,
                         "新课",
