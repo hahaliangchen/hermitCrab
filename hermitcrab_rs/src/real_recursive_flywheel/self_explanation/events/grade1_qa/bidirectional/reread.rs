@@ -15,6 +15,10 @@ pub(super) struct Stats {
     pub(super) changed: usize,
     full: usize,
     atoms: usize,
+    pub(super) directed_requested: usize,
+    pub(super) directed_visits: usize,
+    pub(super) directed_splits: usize,
+    pub(super) directed_atoms: usize,
 }
 impl Stats {
     #[cfg(test)]
@@ -25,10 +29,19 @@ impl Stats {
     pub(super) fn report(&self) {
         if self.requested > 0 {
             println!(
-                "局部重读 请求 {} 展开题 {} 层次 {} 拆块 {} 改答 {} 超窗回退 {}",
+                "局部重读(旧拆词对照) 请求 {} 展开题 {} 层次 {} 拆块 {} 改答 {} 超窗回退 {}",
                 self.requested, self.opened, self.passes, self.splits, self.changed, self.full
             );
             println!("反哺新增关系原子 {}", self.atoms);
+        }
+        if self.directed_requested > 0 {
+            println!(
+                "定向重读(矩阵驱动) 请求 {} 实访 {} 拆块 {} 新增原子 {}",
+                self.directed_requested,
+                self.directed_visits,
+                self.directed_splits,
+                self.directed_atoms
+            );
         }
     }
 }
@@ -85,7 +98,77 @@ impl Layout {
         cuts
     }
 
+    // Matrix-directed sub-word contrast: inspect ONLY the specific focus
+    // words and nominated rows before falling back to broader comparisons.
+    fn differences_targeted(
+        &self,
+        lex: &SelfMinedLexicon,
+        rows: &[usize],
+        focus_words: &[&str],
+    ) -> Cuts {
+        let mut cuts = Cuts::new();
+        let mut row_words = BTreeSet::new();
+        for &r in rows {
+            if let Some(s) = self.sentences.get(r) {
+                for w in s {
+                    row_words.insert(w.as_str());
+                }
+            }
+        }
+        let mut try_split = |parent: &str, other: &str| {
+            if parent == other || parent.chars().count() < 2 || cuts.contains_key(parent) {
+                return;
+            }
+            let pieces = lex.children(parent);
+            if pieces.len() > 1
+                && pieces.concat() == parent
+                && pieces
+                    .iter()
+                    .any(|p| *p == other || (p.chars().count() > 1 && other.contains(*p)))
+            {
+                cuts.insert(
+                    parent.to_owned(),
+                    pieces.into_iter().map(str::to_owned).collect(),
+                );
+            }
+        };
+        // 1. Direct contrasts among the matrix-nominated focus words themselves.
+        for &a in focus_words {
+            for &b in focus_words {
+                try_split(a, b);
+            }
+        }
+        // 2. Contrasts between focus words and words in the nominated via/target rows.
+        for &f in focus_words {
+            for &s in &row_words {
+                try_split(f, s);
+                try_split(s, f);
+            }
+        }
+        // 3. Contrasts between question words and words in the nominated rows.
+        for q in &self.question {
+            for &s in &row_words {
+                try_split(q, s);
+                try_split(s, q);
+            }
+        }
+        cuts
+    }
+
     fn expand(&self, cuts: &Cuts) -> Option<Self> {
+        let all: Vec<usize> = (0..self.sentences.len()).collect();
+        self.expand_rows(cuts, &all, true)
+    }
+
+    /// Sentence-local expansion for matrix-driven directed reread:
+    /// expands ONLY the nominated `allowed_rows` (and optionally the question),
+    /// leaving every non-nominated sentence bit-for-bit untouched.
+    fn expand_rows(
+        &self,
+        cuts: &Cuts,
+        allowed_rows: &[usize],
+        expand_question: bool,
+    ) -> Option<Self> {
         let split = |words: &[String]| {
             words
                 .iter()
@@ -93,8 +176,23 @@ impl Layout {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        let question = split(&self.question);
-        let sentences: Vec<_> = self.sentences.iter().map(|s| split(s)).collect();
+        let question = if expand_question {
+            split(&self.question)
+        } else {
+            self.question.clone()
+        };
+        let sentences: Vec<_> = self
+            .sentences
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if allowed_rows.contains(&i) {
+                    split(s)
+                } else {
+                    s.clone()
+                }
+            })
+            .collect();
         if sentences
             .iter()
             .any(|s| s.len() + question.len() > MAX_SLOTS)
@@ -299,7 +397,10 @@ impl Detail {
     }
 }
 mod relations;
-pub(super) use relations::Evidence;
+pub(super) use relations::{
+    ConflictScope, DirectedCandidate, Evidence, EvidenceSource, Verdict, VerifiedSignature,
+    VisitRecord,
+};
 
 #[cfg(test)]
 mod tests {
@@ -347,5 +448,21 @@ mod tests {
         let cuts = layout.differences(&lex, &[true]);
         assert!(layout.expand(&cuts).is_none());
         assert_eq!(layout.question.len(), MAX_SLOTS - 1);
+    }
+
+    #[test]
+    fn expand_rows_only_splits_nominated_sentences_leaving_others_intact() {
+        let mut lex = SelfMinedLexicon::default();
+        for word in ["白纸", "盒子", "白纸盒子"] {
+            lex.confirm_block(word);
+        }
+        let text = ["白纸盒子。".to_string(), "白纸盒子。".to_string()];
+        let layout = Layout::new(&lex, &text, "白纸？");
+        let cuts = layout.differences_targeted(&lex, &[0], &["白纸", "白纸盒子"]);
+        let next = layout.expand_rows(&cuts, &[0], false).unwrap();
+        // `blocks::words` strips terminal periods, keeping words and question marks.
+        assert_eq!(next.sentences[0], ["白纸", "盒子"]);
+        // Sentence 1 was NOT nominated and must remain completely untouched.
+        assert_eq!(next.sentences[1], ["白纸盒子"]);
     }
 }

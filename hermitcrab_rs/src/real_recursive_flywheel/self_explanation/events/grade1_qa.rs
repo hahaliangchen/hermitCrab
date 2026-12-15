@@ -72,6 +72,7 @@ fn labels(passage: &[String], answer: &str) -> Result<Vec<bool>> {
 
 struct Reader {
     assemble: bool,
+    directed_reread: bool,
     inference: Option<bidirectional::inference::Model>,
     silent: Option<bidirectional::seminar::Student>,
     student: Option<bidirectional::seminar::Student>,
@@ -377,6 +378,7 @@ impl Reader {
         );
         let mut reader = Self {
             assemble: false,
+            directed_reread: false,
             inference: None,
             silent: None,
             student: None,
@@ -511,6 +513,8 @@ fn grade(
     let mut outside = [0usize; 4];
     let mut routed = [0usize; 4];
     let mut inferred = [0usize; 4];
+    let mut explored = [0usize; 8];
+    let mut term_reasons = BTreeMap::<&'static str, usize>::new();
     let mut stops = BTreeMap::new();
     let (mut correct, mut proposed, mut required) = (0, 0, 0);
     for (([title, q], attempt), [book, prompt, gold]) in qs.iter().zip(replies).zip(key) {
@@ -524,6 +528,27 @@ fn grade(
                 inferred[1] += usize::from(count > 0);
                 inferred[2] += changed;
                 inferred[3] += flipped;
+            }
+            if let Some(exp) = &route.exploration {
+                explored[0] += 1;
+                explored[1] += exp.rounds.iter().map(|r| r.proposed).sum::<usize>();
+                explored[2] += exp.rounds.iter().map(|r| r.evaluated).sum::<usize>();
+                explored[3] += usize::from(exp.gained_independent_path);
+                explored[4] += exp.higher_candidates_count;
+                explored[5] += exp.higher_reused_total;
+                explored[6] += exp.descent_verified_total;
+                explored[7] += usize::from(exp.unchanged_nonempty_with_new_path);
+                let reason = match exp.termination {
+                    bidirectional::inference::explore::TerminationReason::PoolExhausted => "pool_exhausted",
+                    bidirectional::inference::explore::TerminationReason::ZeroSignal => "zero_signal",
+                    bidirectional::inference::explore::TerminationReason::AllFalsified => "all_falsified",
+                    bidirectional::inference::explore::TerminationReason::RedundantOnly => "redundant_only",
+                    bidirectional::inference::explore::TerminationReason::InsufficientEvidence => "insufficient",
+                    bidirectional::inference::explore::TerminationReason::MaterialUnverifiedOnly => "material_only",
+                    bidirectional::inference::explore::TerminationReason::FixedPointNoProgress => "no_progress",
+                    bidirectional::inference::explore::TerminationReason::BudgetReached => "budget",
+                };
+                *term_reasons.entry(reason).or_insert(0) += 1;
             }
             let idx = if route.accepted() { 0 } else { 2 };
             routed[idx] += 1;
@@ -578,6 +603,12 @@ fn grade(
         println!(
             "矩阵推新关系 {name} 总题 {} 有候选 {} 回送改分 {} 回送改选 {}",
             inferred[0], inferred[1], inferred[2], inferred[3]
+        );
+    }
+    if explored[0] > 0 {
+        println!(
+            "矩阵定向探索 {name} 题 {} 提名 {} 实查 {} 独立复现 {} 高层候选 {} 高层复用 {} 下潜验证 {} 非空不变获新路 {} 停机 {term_reasons:?}",
+            explored[0], explored[1], explored[2], explored[3], explored[4], explored[5], explored[6], explored[7]
         );
     }
     if !stops.is_empty() {
@@ -671,7 +702,8 @@ fn classroom(
 }
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let infer = args.iter().any(|s| s == "--infer-relations");
+    let directed_reread = args.iter().any(|s| s == "--directed-reread");
+    let infer = directed_reread || args.iter().any(|s| s == "--infer-relations");
     let assemble = infer || args.iter().any(|s| s == "--assemble");
     let reserve = args.iter().any(|s| s == "--tutor-bank");
     let split = reserve || args.iter().any(|s| s == "--tutor-split");
@@ -750,6 +782,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             "--show"
                 | "--assemble"
                 | "--infer-relations"
+                | "--directed-reread"
                 | "--balanced"
                 | "--life-read"
                 | "--life-qa"
@@ -805,7 +838,12 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             )?;
             first.reread = reread;
             first.assemble = assemble;
-            if infer {
+            first.directed_reread = directed_reread;
+            if directed_reread {
+                first.inference = Some(bidirectional::inference::Model::fit_directed(
+                    &first, &intro, &initial,
+                )?);
+            } else if infer {
                 first.inference = Some(bidirectional::inference::Model::fit(&first)?);
             }
             if tutor {
@@ -878,7 +916,12 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         )?;
         model.reread = unified && reread;
         model.assemble = assemble;
-        if infer {
+        model.directed_reread = directed_reread;
+        if directed_reread {
+            model.inference = Some(bidirectional::inference::Model::fit_directed(
+                &model, &intro, &initial,
+            )?);
+        } else if infer {
             model.inference = Some(bidirectional::inference::Model::fit(&model)?);
         }
         if tutor {

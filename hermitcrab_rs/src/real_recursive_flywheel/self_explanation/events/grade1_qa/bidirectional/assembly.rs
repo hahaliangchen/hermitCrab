@@ -13,6 +13,8 @@ pub(in super::super) struct Trace {
     positions: Vec<Position>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) inference: Option<inference::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in super::super) exploration: Option<inference::explore::ExplorationReport>,
     frames: usize,
     candidate_links: usize,
     query_spaces: usize,
@@ -522,6 +524,7 @@ pub(super) fn resolve_with_inference(
 ) -> Trace {
     let mut tr = Trace {
         inference,
+        exploration: None,
         stage: "no_opening",
         positions: vec![],
         frames: 0,

@@ -6,6 +6,8 @@
 
 ---
 
+> **当前阶段：停训，重实现递归闭环。** [执行计划与 R1–R7 验收](STRUCTURE_FIRST_REIMPLEMENTATION.md)适用于下文所有旧命令、探针和复跑建议。暂不训练或正式评测，不运行会触发学习的测试。先保证正推、验证、消融、下潜与记忆使用同一份推导依赖；验收并冻结基线后，须经负责人确认才能进入受控学习。
+
 ## 0. 核心设计基准
 
 2026-12-14 由设计者澄清。**关系本身可以作为架桥锚点。对当前问题，所有参与词位沿关系逐层上升，在同一个顶层关系空间内共同判断。确认顶层关系成立以后，再按角色下潜，分而治之，逐层确定具体关系和客观词。** 词位随空间转换保留，不能把词逐层压缩掉。此处描述目标。当前完成度见[实现复盘与证伪方案](HERMITCRAB_DESIGN_AUDIT.md)和第 4、5 节。
@@ -193,7 +195,7 @@ P1–P10 检查局部机制。通过后仍须按第 0 节逐题核对上升、�
 
 ---
 
-## 4. 文档 vs 代码现状核对矩阵（截至 `v17`，2026-12-14）
+## 4. 文档 vs 代码现状核对矩阵（历史基线 v17，递归重实现待验）
 
 [会话全链路复盘](SESSION_20261214_RELATION_REVIEW.md) · [260 次逐题对照](SESSION_20261214_RELATION_EVIDENCE.csv)。下表的接入状态指单个环节。B16/B17 参与正式重读，B18/B19 仅为测试，跨阶段关系反哺仍待验证。
 
@@ -205,14 +207,14 @@ P1–P10 检查局部机制。通过后仍须按第 0 节逐题核对上升、�
 | 2C. 组合关系词 K#/K2# 与交点反推 | [chunks.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/chunks.rs#L860) | 局部反推已接入 | 可验证参与组合的底层房。局部交点核验率不能代表顶层决定分支后能还原全部客观词。 |
 | 3A. 动态 `D×D` 无残差双层跨关系注意（`M1` + `rel_m1` + 问句门控 `M2_fwd/M2_bwd`）+ 折叠早停 | [independent.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent.rs) (`DualDynamicAttn`)、[bidirectional.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs) | ✅ 已贯通（`v17`） | 已有老房 `D#` 0 占位；前沿活跃 3D 经刚体 `SO(3)` 校准后进动态 `D×D`（`51×51 → 57×57`，缺维补 `0`）；含 5 档相对词序核 `rel_m1` + 相对句序双向 `M2_fwd/M2_bwd` + 问句意图门控 `q_gate`，`predict_passage_folded == dense` 0 误差 |
 | 3A 补充。由已知推未知 | [矩阵读出](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent.rs)、[跨关系候选](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference.rs)、[运行和评分](MATRIX_INFERENCE.md) | `--infer-relations` 单轮接通，默认关闭 | M1、M2 在同一中间原子接力，按目标房的坐标提出 3D 方向，通过新通道回送。保存候选和实际回送的对应关系，再选句和核查篇内桥。普通 `--assemble` 仍作为原对照。 |
-| 3A 补充。已验证关系减负与重读反哺 | [提名和去重](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference.rs)、[重读采纳](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs#L1258) | 部分实现 | D 房不占活跃槽，B28 去掉同轮的重复回送。尚未在下一轮组装矩阵前排除当前绑定下已验证的关系。重读查争议后仍以非空选句接受整题复算。 |
-| 3A 补充。由矩阵提出不同的比较方向 | [候选筛选](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference.rs#L68) | 尚未验证 | 每个中间原子只留一个问题来源，每个目标原子只留一条路径。不同目标仍可各有路径。未保留下一轮所需的落选候选集合，尚未实现仅由落选关系继续推导。 |
+| 3A 补充。已验证关系减负与重读反哺 | [统一递归工作台](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/workbench.rs)、[探索循环](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs)、[物理定向取证](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/reread/relations.rs)、[结构说明](DIRECTED_REREAD_RUN.md) | 🟡 替代接管通过；B36 无关行改答待修 | 见第六轮独立复查。仅改变 Z 路径轮次即可翻转首轮 P→Q 的采纳位。 |
+| 3A 补充。由矩阵提出不同的比较方向 | [propose_from_workbench](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs) | 🟡 原签名、撤销与审计对照复验通过 | `resume_exploration` 两遍批写回并在入口同步 `sync_revoked_state`；`DagReplay` / `RecursiveDescentTrace` 均带 `currently_active`；Python `verify_pre_pairing_exclusion` 已对齐四格 `(currently_active, verified)` 判据。 |
 | 3B. 同房 3D 直算（`same_room`） | [independent.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent.rs) (`SAME_ROOM_SCALE`) | ✅ 已贯通（`v12` 零平均） | 固定常系数 `SAME_ROOM_SCALE = 0.03` 纯稀疏累加，保留同房全部 `人物a/b/c` 原子；单测证明新增房对旧房稀释严格 `< 1e-12` |
 | 4. 遮已验路逼找替代通路 | [局部训练](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent.rs#L2084)、[抽象发现与双层训练](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs#L1065)、[重读替代视图](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/reread/relations.rs#L226) | 已接入，遮挡范围随阶段不同 | 局部训练满足条件时停用私有位置并遮掉可撤的沉淀关系。A# 发现和双层训练调用 `score_without_settled_ground`，保留私有位置。B16/B17 替代视图调用 `score_without_shortcuts` 额外遮位置。历史 v13 的双遮结果不能代表当前所有阶段。 |
 | 5. 殊途同归去成分抽象 `A#k (3×6·抽)` | [chunks.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/chunks.rs)、[bidirectional.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs) | ✅ 已贯通（`v15` 基于复合 QK 抽象） | 在复合 `P#(合QK) / PV#(斥QK) / PS# / K#` 上跨篇收敛去成分（如 `A#3(篇15,证846:复合QK(P#))`、`A#1(篇10,证71:复合QK(P#)+结晶关系(K#))`） |
 | 6A. 层间全行实时 Loss 反传 (`rehearse/cascade`) | [bidirectional.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs)、[cascade.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/seminar/cascade.rs) | ✅ 已贯通 | 已升级 `all_rows_gradient` + `adjust_all_rows`，课堂试调验收率 `25% → 42.3%` |
 | 6B. 课堂追问与路径枚举 (`--tutor`/`--show`) | [seminar.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/seminar.rs)、[grade1_qa.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa.rs) | ⚠️ **半接通（堵点 B7）** | `--tutor` 仅更新本课程副本、未反哺跨阶段；且 `known/converge/`（韩信）与 `grade1_qa` 仍存在两套并行路由体系 |
-| 5 补充。大矩阵驱动重读并提炼更高层表示 | [矩阵提名](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference.rs#L68)、[重读取证](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/reread/relations.rs#L138)、[课堂抽象](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs#L756) | 尚未串通 | 现有课堂抽象依赖已标正例。矩阵回送和重读尚未把不同推导共同支持的关系变成下一轮可用、可下潜的上层表示。 |
+| 5 补充。大矩阵驱动重读并提炼更高层表示 | [统一递归工作台](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/workbench.rs)、[去成分汇聚与链式消融](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs)、[跨篇沉淀](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/consolidate.rs) | 🟡 状态入口接管通过；裸工作台撤销不保证恢复 | `RecallCursor::revoked_cover_sets` 与 `revoke_witness` 收紧为精确根对与目标词位绑定（多根叠加同几何兄弟撤 1 条严格保持 `4→3→4`）；自然停机后撤销或注入新证据可自动/显式重臂 `BudgetReached` 续算，无干预时续算保持幂等。 |
 | 6C. 重读反哺主路径 | [relations.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/reread/relations.rs)、[independent.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent.rs) | 已按 3D 关系接入答题与课堂复查 | 沿词块递归找新增关系，按原词位跨度、房间及同房出现序号去重。M1 与双向 M2 原矩阵冻结，学习仅写入含新关系的 3×3 块。局部供分、词序和意图门保持原值，无句级补分。考试不写回。 |
 | 6D. 旧关系错因反哺 | [mistakes.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent/mistakes.rs)、[relations.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/reread/relations.rs) | 已接通训练与只读重读 | 在原题和遮捷径错项上寻找多选误推或漏选压制，分 M1、M2 正反向按稳定通道对积累 3×3 门控矩阵。仅缩放该对原子的标量贡献，保留率严格为正，原房和初读不改。 |
 | 6E. 错对关系差反推 | [几何读出](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent/direction.rs)、[盲测与阅卷后诊断](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/direction.rs) | 仅测试，未接入正式链路 | 同房原子逐个配对并扣共有投影，从漏选与错选残量建立有向 3×3 块。只在实验读出上加证据，冻结原始关系，复算双向接力。阅卷后方向不跨题保存。 |
@@ -267,11 +269,17 @@ P1–P10 检查局部机制。通过后仍须按第 0 节逐题核对上升、�
 | **B27** | 大矩阵职责核对 | 原双层只给句分，原 6I 成功时绕过双层 | 缺少从分数回到关系实例和再次计算的接口 | 已接入一次有来源的回送，未验证完整递归 | [对照](MATRIX_INFERENCE.md)分开记录提名、分数变化、初选和整题。需继续核对旧知识召回和新关系的可验证性。 |
 | **B28** | 同一推导的重复回送 | 首轮留出 23,015 个候选词位，按同一推导归并后仅 6,629 个独立回送，最多重复 12 次 | 归一后的方向仅依赖中间原子和目标通道，每个支持词却重复新增一次 | 保留所有支持词，同源同句同房同通道回送一次 | [去重测试](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/tests.rs)验证同通道不同房仍独立，复测课堂学习与完整作答。 |
 | **B29** | 新关系与重读 | 两次回送初选改对后，拆词重读恢复了错误答案 | 重读仅保留原矩阵输入，未带上推断出的候选方向 | 联合重读已接入试验开关 | 共享块只保留一份，拆词和推断分别映射到独立通道，逐题核对联合重读之前的分数和路径不变。 |
-| **B30** | 候选方向的正误与贡献 | 联合重读后留出 4 次改对、3 次误伤。一年级训练仍全对但矩阵初选损失升高，种子 31 启蒙练习从 48/48 降到 47/48 | 现有保护仅检验决策保持和遮捷径视图的当题降损。最强正作用不足以确证语义，具体错误来源仍需逐关系干预 | 未解决，默认关闭 | 比较有争议的正反方向及所需条件，独立训练例上核验全行损失，再测未参与设计的题目。 |
-| **B31** | 验证与调度 | B28 仍先算全部候选才合并回送 | 当轮投影去重与跨轮已验证关系复用是两件事 | 未解决 | 检查同一绑定下已验关系下一轮的活跃槽、配对和打分次数均为 0，同时保留原权重与结论。 |
-| **B32** | 重读采纳与归因 | 联合重读纳入候选后仍可用非空选句替代整个初选 | 争议定位用于找证据，采纳时未要求逐关系的独立支持及受影响范围核验 | 未解决 | [逐阶段对照](MATRIX_INFERENCE.md)区分回送误伤、重读直接改错、未能修复和两系统最终答案差异。 |
-| **B33** | 殊途同归的产物 | 重读后有新分数，但无法追踪由多条路径形成的更高层关系空间 | 争议句触发补查与训练期抽象分开，缺少从矩阵新方向到路径对照、上层表示再到矩阵调用的连接 | 目标已澄清，未实现 | 初答保持正确时也测。检查新方向来自哪组已知、不同路径的共同约束和特有条件、上层关系改变了哪次推断、能否恢复各分支。 |
-| **B34** | 重读的探索范围 | 同一目标的其他解释在回送前已被筛掉 | 当前提名在固定比较下取最强路径，未将落选关系交给下一轮单独推导 | 待实现 | 逐轮对账，确认下一轮参算者全部来自上轮落选集合，再测独立路径、上层表示、答题收益和误伤。 |
+| **B30** | 候选方向的正误与贡献 | 联合重读后留出 4 次改对、3 次误伤。一年级训练仍全对但矩阵初选损失升高，种子 31 启蒙练习从 48/48 降到 47/48 | 现有保护仅检验决策保持和遮捷径视图的当题降损。最强正作用不足以确证语义，具体错误来源仍需逐关系干预 | 🟡 **候选归因待验** | 历史五种子成绩仅作线索。先用 R4 区分局部贡献和整题答对，暂停复跑。 |
+| **B31** | 验证与调度 | B28 仍先算全部候选才合并回送 | 当轮投影去重与跨轮已验证关系复用是两件事 | 🟡 **主链已重实现，待按 R2/R6 复查** | [workbench.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/workbench.rs) 与 [explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs) 解耦 `can_compete`/`can_serve_as_premise`，补齐边级 `tried_direct_edges`、冲突/失配防早停、`seen_msg` 含 `target.at` 防同房不同词位误去重及 `ExplorationState` 断点续算。 |
+| **B32** | 重读采纳与归因 | 联合重读纳入候选后仍可用非空选句替代整个初选 | 争议定位用于找证据，采纳时未要求逐关系的独立支持及受影响范围核验 | 🟡 **主链已重实现，待按 R1/R5 复查** | `PremiseSubGoal` 严格拆分为 `Pending→Woken→Satisfied`；`run_active_subgoal_probes` 在零候选 2 时主动沿共享房/锚点句探测拆词并完成原挂起边 `Verified→Satisfied`；`discover_directed_with_prior` 顺序无关跨度验证；`selective_accept` 边级冲突不否决严验路径。 |
+| **B33** | 殊途同归的产物 | 重读后有新分数，但无法追踪由多条路径形成的更高层关系空间 | 争议句触发补查与训练期抽象分开，缺少从矩阵新方向到路径对照、上层表示再到矩阵调用的连接 | 🟡 **主链已重实现，待按 R2–R4/R7 复查** | `DerivationOp` 统一正向推导与拓扑 DAG 反事实重放（消除拍扁回叶向量与 `premises[0]` 压回）；`verify_tentative_higher_descent` 在入驻前逐层重验 $SO(3)$ 正交性/行列式、顶向下方向传递、冻结 `M2` 与叶绑定；`ConsolidatedBank` 保存压缩接口 + 可展开 `ConsolidatedProofNode` 递归证明树且召回遍历全 `via` 无序依赖。 |
+| **B34** | 重读的探索范围 | 同一目标的其他解释在回送前已被筛掉 | 当前提名在固定比较下取最强路径，未将落选关系交给下一轮单独推导 | 🟡 **主链已重实现，待按 R6 复查** | 自然停机与 `BudgetReached` 断点续算（`start / resume / finalize`）分离，2+6 与连续 8 轮已有部分断言，非全状态比对（B40）；详见[结构说明](DIRECTED_REREAD_RUN.md)。 |
+| **B35** | 递归主链与机制归因 | 局部得分高，换表述、角色或材料后退化；原因未定 | 先区分推导断点、补偿路径、评价口径与数学假设；不能单凭成绩归因 | 🟡 **第六轮复跑 12/12；B36 补充对照未过，继续停训，不冻结** | 详见 [DIRECTED_REREAD_RUN.md](DIRECTED_REREAD_RUN.md) 与下文 2026-12-15 第六轮复验记录；仅运行 `no_learn_probes::`（12/12 通过，269 过滤），未执行含 `Reader::learn` 的旧测试或五种子。 |
+| **B36** | R1/R5 反哺提交 | 后轮已验证，非空错答仍可能不变；次词位冲突外溢；后继冲突误撤完好 `K`；旧签名阻断替代证明采纳 | 去重签名未绑定活跃证明；撤销后未释放依赖旧签名的重复边 | 🟡 旧签名阻断已修；后轮复算影响无关行，见第六轮独立复查 | 保留 `conflicted_bindings`、`via_verified` 与活跃 `active_verified_paths()` 过滤；`verified_sigs` 改为由 `verified_sig_origins` 按 `is_verified_path_active` 精确同步，不再全局清空；`K₁` 撤销后同几何与弱方向 `K₂→Z` 均可重新验证并采纳（无关活跃 `P→Q` 签名保持不变）。 |
+| **B37** | R2/R3/R4 回放 | 同通道双根按通道覆盖；同批先撤后验与先验后撤不一致；撤销未区分历史重放与当前有效 | 写回前未检查父节点有效；回放/下潜未携带当前有效状态；级联未覆盖 `ConvergentHigher` 与孤立叶 | 🟡 原回放和两跳级联复验通过 | 保留精确根绑定/根 ID 覆写、单一权威 `is_node_currently_active`、`sync_active_dependents`、两遍批写回及 `DagReplay`/`RecursiveDescentTrace` 的 `currently_active` 标志（`verified` 必须为当前有效）。 |
+| **B38** | R1/R3/R5/R6 调度 | 材料可能使原边失去重试机会；同通道端口/同词位不同 `ordinal` 漏验；历史签名去重；停机后撤销不重启 | 去重签名与 `duplicate_edges` 缺来源追踪；`resume_exploration` 在同步撤销前就以 `termination != BudgetReached` 返回 | 🟡 原签名、调度及自然停机后重启通过 | 新增 `active_verified_sigs`、`verified_sig_origins`、`duplicate_edge_origins`、`has_pending_work` 与 `reactivate_for_new_evidence`；`sync_revoked_state` 精确撤销失效签名、释放被其阻塞的 `duplicate_edges`/`evaluated_edges`，并在有实质工作变化时将自然停机态重臂为 `BudgetReached`；`resume_exploration` 先同步撤销再判停机（无干预时仍幂等返回）。 |
+| **B39** | R7 召回 | 干扰叶截断；多有效根换序漂移；续算重算；共享覆盖提前释放；多根叠加同几何兄弟撤 1 变 7 | `revoke_witness` 按 `(entry_id, geom_sig)` 宽泛清理且 `revoked_cover_sets` 未分根对 | 🟡 多根与同几何状态入口通过；裸入口不重开游标 | `revoked_cover_sets` 扩为 `(entry_id, rid_a, rid_b, covered_ids)`，`revoke_witness` 按精确 `(entry_id, rid_a, rid_b, target_row, target_at_a, target_at_b, geom_sig)` 移除单个 `completed_root_pairs` 与 `matched_targets`（4 根对撤 1 续 1 轮严格 `4→3→4`，未撤 3 对保持原 ID 与原 `A₁`）；保留 7 元 `ProofGeomSig` 几何优先排序与全量记忆化续算。 |
+| **B40** | 验收口径 | 仅候选计入获新路；Python 浅层漏查；已撤销高层混入候选；Python 下潜审计误拒合法撤销历史 | `directed_reread_report.py:95–98` 硬性要求所有历史 `recursive_descents` 的 `verified is True` | 🟡 11 项合成断言及完整 Rust 接管报告通过 | `directed_reread_report.py:95–98` 改为强制 `acyclic is True`、`all_so3_valid is True`、显式布尔 `currently_active`/`verified` 及四格一致（活跃必验、撤销必未验），拒绝缺字段、非布尔、活跃未验与撤销标验；`assert_exploration_state_eq` 同步纳入 `verified_sig_origins` 与 `duplicate_edge_origins`。 |
 | **M1** | v17 | 跨表述、问词与角色槽、跨句指代仍有错答 | 实现缺口、独立证据不足与几何表达能力尚未分离。B21 已定位具体准入限制 | 数学假设待验 | 核对 B13、B14、B21、B22。跨领域改词保留关系，另做同词换角色，检验上升与下潜是否仍成立。 |
 
 ---
@@ -290,7 +298,76 @@ P1–P10 检查局部机制。通过后仍须按第 0 节逐题核对上升、�
 
 **B25、B26 首轮装配结果**　[整机对照](ASSEMBLY_RUN.md)中，五种子留出全对 34/260 → 45/260 → 52/260。换位 2/20 → 13/20 → 20/20。最终上升阶段未通过的 240 次中，170 次没有平行对比组，70 次没有合格的双端关系桥。全部回退，提交与原路径逐题一致。暂时不能用这 240 次判断下潜能力。每个换位输入保留 48 词位，14 词位有共同轴角色。通用顶层仍未实现。
 
-**B31 至 B34 实施入口**　[重读交接](MATRIX_REREAD_HANDOFF.md)区分矩阵参与复算和矩阵指定补查方向。当前取证仍由争议句标记与词块差异驱动。下一步固定争议句，改变矩阵提名，核对实际访问的关系与词位。
+**B31–B35 首轮接入记录（2026-12-15，不是验收结论）**　工作台已记录 `DerivationOp`、引入入驻前递归下潜和三态子目标，并提供分段续算与证明树。原记录称 39 项通过；下列复查不复跑含学习的测试，不认可“七项已闭合”或“逐字段一致”。当前以 B36–B40 为准。
+
+### 首轮接入后复查：固定输入的反例与判据
+
+以下行号对应复查时工作区。Rust 为静态路径核对，不是模型运行结果。先改无学习夹具，再沿正式入口做成对干预。
+
+- **B36 · 先核对提交。** `bidirectional.rs:1366–1394,1420–1427`：定向分支取得 `accepted_bits`，另有装配成功提前返回。`explore.rs:2723–2724,2803–2856`：有争议时先用首轮，只有采纳结果为空且新增严验路径才试全量。令首轮错选甲且非空，第二轮才补齐乙的必要前提；对照撤去该前提，分别记录探索、采纳和装配提交。不能只看新增节点。反向检查 `explore.rs:1396–1426`：仅问侧拆词就能让所有行进入改判范围，分数同向移动不等于有该行的证据。只改无关问词时不应凭此放行。
+- **B37 · 第一处数值分歧。** `explore.rs:271–319,388,2394–2397` 首次用 M1 正交互值乘门控与接力，后继用已存路径权重；`workbench.rs:1070–1090,1175–1186` 回放从 `ReLU²(base + M1 − tau1)` 起步。固定同一叶与矩阵，改变底分，分别比对方向、逐边权重和存活；若二者本就要衡量不同量，应分名，不得宣称数值同轨。`explore.rs:941–948,981–985,1053–1057` 浅层边际取全量减去支路，深层直接填隔离响应，不能作为同一整图贡献。`workbench.rs:1438–1446` 和 `consolidate.rs:515–520` 用同一位置和自己比较，存在即通过；`tests.rs:2367–2371` 的越界负例还需补“位置合法但房间、出现序号或角色已换”。
+- **B38 · 绑定与重试。** `relations.rs:748–769` 拆出材料但缺跳时可返回 `MaterialOnly`；`explore.rs:2261–2265,2450–2455,2492–2519` 已登记评估，只有 `Insufficient` 登记挂起。首次就遇到无关材料时无等待边；已唤醒再遇材料时仅改回 Pending，未重新挂起。之后即使证据到达，移除挂起记录失败也不会清除已评估标记。测试同一条边先收无关材料，再收正确证据，必须重验一次。`relations.rs:74–83,38–45` 导出时丢同房序号，`workbench.rs:584–587` 同跨度同通道只留一个；`workbench.rs:369–373` 高层端口按通道只留首个，`explore.rs:373,2376` 边键不含端口。`explore.rs:2217–2225` 虽加入目标词位，但 `relations.rs:388–405,1135–1141` 跨轮判重仍缺中间与目标词位。换序实验须包含同通道不同旋转、不同出现及一端失败另一端有效。
+- **B39 · 当前篇是否真的有证据。** `consolidate.rs:266–327,780–789,844–853` 深层允许 M1 不成立；叶只查通道，各步可独立找到不同实例，当前配对全失败还可用存档轴。`consolidate.rs:859–884` 未把成功的根带回，`explore.rs:1695–1719` 按通道另取首根；`workbench.rs:734–741` 随即排除底层。沿 `tests.rs:2752–2757,2840–2856` 的深链保留所有 M2 块，单独撤销根的 M1 支持，或把中间叶换成同通道反向向量；还要颠倒两个同通道根的顺序。预期无支持时不接管，有支持时绑定实际成功的根。原负例只删 M2 块，不覆盖上述情形。
+- **B40 · 证据等级。** `directed_reread_report.py:39,52–54,117–130`：独立提取校验函数与 `causal_on_gold` 表达式，用单位旋转、目标行 0、正边际和通过的局部因果条件构造合成记录。缺失下潜标志仍通过；显式为假且声明严验则被拒；改为 `candidate_only` 且下潜失败，目标行命中时仍得到 `True`。这会在初答与提交均正确时高报获新路，不改变整题判分。`explore.rs:2892–2908` 也混计局部因果与严验，检查总数未含随后下潜或 `2180,2649` 的前瞻。`tests.rs:2682–2702` 对比答案、终止、若干数量及前两轮已验 ID 未回流，不含完整依赖、端口、待办与证据状态。七个重点用例均调用 `Reader::learn`，经 `grade1_qa.rs:370–405` 进入学习，停训期不复跑。
+
+**B36–B40 修复后无学习隔离复验（2026-12-15，基线 `eb28dba` + 未提交工作区差异）**　在 [tests.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/tests.rs) 新增严格免学习模块 `mod no_learn_probes`（空 `SlimHippocampus::from_blocks(empty)` + 字面空 `Field/Encoder/Loop` + `Opening::empty_static()` + 手写冻结 `DualDynamicAttn`/`QkRoom3x6`；`grep` 确认零 `Reader::learn` / `.fit(` / `continue_switch` / `step_relations` 调用）。旧有 269 项测试（含学习夹具）仅同步签名以保证编译，**全部过滤未运行**。命令 `cargo test --release --offline --locked --features rusqlite/bundled --config 'profile.release.lto=false' --config 'profile.release.codegen-units=60' -- bidirectional::inference::tests::no_learn_probes::`（默认并发与 `--test-threads=1`）均返回 **`8 passed; 0 failed; 0 ignored; 269 filtered out`（0.00s）**，`real_recursive_flywheel` 改动文件 0 警告；`python3 -m py_compile data/grade1_qa/directed_reread_report.py`、6 项 Python 合成审计断言与 `git diff --check` 全部通过。详细成对干预与残余边界（含 `bidirectional.rs:1422–1425` `Loop::answer` 早返守卫仅静态核对）见 [DIRECTED_REREAD_RUN.md](DIRECTED_REREAD_RUN.md)。当前仍维持停训，待复审并获明确许可后再决定是否冻结基线。
+
+### 第二轮复查：八项探针通过，仍不冻结基线
+
+复跑 `no_learn_probes::`：8 通过、0 失败、269 过滤。另在临时源码副本复用同一固定夹具跑 3 个观测探针；下列数值是观测到的反例，**不是新增验收通过**。未运行学习、正式评测或整机 `Loop::answer`。副本已清理。
+
+- **B36 · 冲突只否决对应边。** 复用 `tests.rs:3263–3367`，保留三轮通往乙的链，用弱支路“根→旁→甲”替代原冲突支路（M1(1,8) 和反向 M2(8,6) 均为 0.1，旁在第 6 行）。只开关根与旁反向的 PV 房，不给甲冲突证据。甲初分与复算分都为 0.650634，探索采纳却从 `[甲,乙]` 变为 `[乙]`。`relations.rs:532–538` 的 `pv_root_via_antipodal` 只否决第一跳，`explore.rs:2672–2676,1567–1580` 却把它记到目标行并在其他行新获采纳时删除该行。保留冲突所否定的绑定；没有反驳原答案依据时不删句。整机入口还要对照采纳位、装配结果和实际返回文本。
+- **B37/B39 · 首次召回和召回后的消融是两道检查。** 在 `tests.rs:3824–3832` 完整篇上 `start_exploration`，对沉淀节点调用 `evaluate_dag_node`。原样、撤去已在 `ancestor_ids` 中的中间叶 B（ID 2）、改传反向根三次均得到提名 1、激活 1、检查 0。`workbench.rs:803–809,1289–1295` 只要求根非空，直接返回缓存权重和方向。此反例针对**已命中后的回放**，不否定首次召回的 M1 负例。受干预的证明须失效或重新绑定，不能无条件沿用缓存。
+- **B38 · 同词位的不同出现。** 复用 `tests.rs:3749–3783`，只把第 2 个目标的 `at` 从 1 改为 0。两个同房同向目标 ID 2、3 具有不同 ordinal，跑两轮仅验到 2，重复边集为空。`explore.rs:2376–2386` 轮内键不含目标 ID/序号，`workbench.rs:517–525` 随后让中间节点退出竞争；`relations.rs:444–452` 跨轮签名也不含序号。允许共享投影，但应保留两个绑定各自的检查结果，或明确记录等价依据。
+- **B39 · 顺序与端口。** 在同一完整篇的中间叶 B 前后分别放置 16 个同通道、不同槽、已落图的反向干扰叶。只改原子顺序，干扰在前命中 0、在后命中 1。`consolidate.rs:287–318,404–405` 在父边核验前截取前 16 个见证；应继续搜索或显式报告预算耗尽。另据静态核对，`consolidate.rs:79–109,347–360` 保存端口序号后对子树排序，召回仅按通道取第一个端口；需以稳定子分支身份回绑，并测同通道不同旋转的跨篇换序。`explore.rs:1838–1869` 只传递第一个根和存档公共轴，双根及当前方向的后继复验仍待覆盖。
+- **B40 · 两端判据须一致。** 对合法浅层双支合成记录，分别将 `isolated_dag_a` 或 `isolated_dag_b` 置零，其他字段不变。`directed_reread_report.py:20–40,75–82` 两次均放行，金标分类均为 `(True, 0)`；`explore.rs:564–579` 则要求两支隔离响应均大于 `1e-9`。这是审计漏检，不代表正常 Rust 输出必然有错。另 `tests.rs:3134–3188` 比较节点、快照和多项状态，不直接比较 `workbench.rs:249–251` 的内部去重索引；不能据此声称所有私有字段逐一相等。
+
+**第三轮修复后无学习隔离复验（2026-12-15，基线 `eb28dba` + 未提交工作区差异）**　针对第二轮复查全部 5 项反例及 `Loop::answer` 端到端入口完成修复并扩充 `mod no_learn_probes` 至 **9 项**（`grep` 确认正文 0 `learn` / `.fit(` / `continue_switch` / `step_relations` 调用；注：新增 `no_learn_probe_b36_loop_answer_end_to_end_and_assembly_guard` 从 0 语料行 `SlimHippocampus` 与空 `Brain` 构建 `Book`，调用正式只读 `Loop::answer` 触发 `Book::open` 篇内临时 `Opening` 构建，不调用 `Reader::learn`、不改写持久权重）。默认并发与 `--test-threads=1` 均返回 **`9 passed; 0 failed; 0 ignored; 269 filtered out`（0.02s）**，`real_recursive_flywheel` 0 警告；`py_compile`、8 项 Python 合成审计断言（含浅层 `isolated_dag_a/b == 0` 拒判）及 `git diff --check` 全部通过。详细成对干预与覆盖边界（含平层 tier-2 召回记账受预算约束且标记 `incomplete_entry_ids`，但 `exhausted_m1/m2` 缓存仅作用于深层 tier ≥ 3）见 [DIRECTED_REREAD_RUN.md](DIRECTED_REREAD_RUN.md)。当前仍继续停训，待独立复审并获项目负责人明确许可后再决定是否冻结基线。
+
+### 第三轮独立复查：单条证明通过，多条绑定与召回续算仍待修
+
+**继续停训，不冻结基线。** 原 `no_learn_probes::` 单线程复跑 9 通过、0 失败、269 过滤（0.04s）；`Loop::answer` 的装配、改答和撤边回退三种输出已验证（`inference/tests.rs:3544–3667`），不是语义正确率评测。Python 独立合成检查 8 个正反例和候选分栏均通过，含浅层 A/B 隔离响应为零。以下为临时副本中的两组固定权重观测，未加入正式测试。除第一项外均复用 `tests.rs:4061–4104` 的四层证明及第三篇材料；数字是隔离观测，不外推正式题目得分。下列文件位置以 `bidirectional/` 为根。
+
+1. **B36：冲突仍可跨词位删整句。** 复用 `tests.rs:3470–3539` 的弱旁支，令其指向「甲误。」第二字「误」（`at=1`），PV#2 只含「旁/误」。不开根旁共享房时，有无 PV 冲突均保留甲行；只给根和旁增加共享槽 `10299` 后，无冲突保留甲、乙，有冲突只剩乙，甲行前后均为 `0.65`。`reread/relations.rs:597–603` 把共享房也当作第一跳支持；`inference/explore.rs:2760–2762,1591–1600` 只存行号，新句入选即可删旧句。应保留冲突绑定并核验被撤销的具体支持，不让局部冲突替代整行证伪。
+2. **B37：同通道双根的正推和回放不一致。** 同词位增加槽 `10300` 的 Y 根，原 X 根支持 A，令 `M1(1,5)` 只接受 Y 支持 H。命中根 `[0,1]`，注入权重 `12702.096`、下潜通过；保持原输入、无消融，以该节点 `premise_root` 回放得到提名和激活均为 0，`nomination_matches_forward=false`。`inference/workbench.rs:848–856,1428–1445,1843–1857` 注入和下潜分别使用双根，回放按通道把 B 替换成 A。应按根 ID 指定干预，不改另一根，另测分别撤根。
+3. **B39：两根都有效时，排列改变记忆权重。** 在同一问句词位加入同通道弱根（槽 `10300`，方向 `[0.6,0.8,0]`），与原 X 根交换枚举顺序。两次各命中 1 条，选中根槽分别为 `10300/10100`，权重分别为 `4911.47712/12702.096`。`inference/consolidate.rs:1167–1174,1245–1247,1301–1303` 按条目、行和词位先到先占，`inference/explore.rs:406` 用此权重提名后继。应保留独立绑定或按可复验的等价规则归并，比较换序后的实际权重和后继，而非只数命中条数。
+4. **B39/R6：续算未保证前进。** 无干扰时，单次预算 10 可命中 1 条并完成；同一游标每次给 9，32 次累计计费 256，仍 0 命中、待办 `[0]`。`inference/consolidate.rs:45–50,464–478,595–622` 未保存成功前缀的遍历位置。另给 A、B 各追加 48 个同向异槽副本，正式 `start_exploration` 加 8 轮再续 8 轮，两次均 `BudgetReached`、待召回 `[0]`、召回计费 `4101`、命中 1。`inference/explore.rs:1855–1864,1954–1956,2220–2241` 仅保存标志和条目号，未把局部游标交给续算。需保存搜索栈及未完成绑定，恢复后消费剩余工作，与连续执行对照。
+5. **B39/R7：撤销时未检查其他证明的覆盖。** 在末行 `at=1` 再放一对 F/I，工作台出现两条沉淀节点 `9/10`。撤销 9 后，10 仍可作前提，但共同依赖 `[1,2,3,4,6]` 全部重新竞争。`inference/workbench.rs:929–948` 逐个重置覆盖项，`inference/explore.rs:2779–2781` 同步移除已验 ID。应在最后一条有效覆盖解除时才释放，双向交换撤销顺序并核对剩余依赖。
+
+**第四轮修复后无学习隔离复验（2026-12-15，基线 `eb28dba` + 未提交工作区差异）**　针对第三轮独立复查全部 5 项阻塞点完成修复并扩充 `mod no_learn_probes` 至 **10 项**（`grep -nE "learn|\.fit\(|continue_switch|step_relations"` 正文 0 命中，仅匹配 `mod`/`fn` 声明；`tests.rs` 16 干扰叶续算块预算由 `10` 调为 `9` 以在规范排序下仍保证首步空命中且触发 `budget_exhausted`）。默认并发（`0.03s`）与 `--test-threads=1`（`0.04s`）均返回 **`10 passed; 0 failed; 0 ignored; 269 filtered out`**，`real_recursive_flywheel` 0 警告；`python3 -m py_compile data/grade1_qa/directed_reread_report.py` 与 `git diff --check` 通过。详细成对干预与诚实边界（包括 `RecallCursor` 为正负交互结果全量记忆化而非显式序列化搜索栈、单标量 `base_scores[s] > 0.5` 在仅存单一原子且 `root→via` 已验时的撤销前提，以及 `revoke_consolidated_node` 下游 `DerivedRelation` 级联仅经静态核对）见 [DIRECTED_REREAD_RUN.md](DIRECTED_REREAD_RUN.md)。当前改动仍在未提交工作区，**继续停训、不自行冻结基线**，待独立复审并获项目负责人明确许可后再推进。
+
+### 第四轮独立复查：撤销后的采纳与同根替代证明
+
+`eb28dba` + 本轮工作区。仅复跑 `no_learn_probes::`：10 通过、0 失败、269 过滤。上轮五个原反例在各自夹具内已通过，包括双根、1/9/10 预算、共享覆盖和次词位冲突。以下为临时源码副本中的固定权重观测，不是正式评测，不计入这 10 项。继续停训，不冻结。
+
+1. **B36/B39：后继冲突不等于前提失效。** 复用 `tests.rs:4831–4864` 的四层 K，末尾加「客来。」「雾散。」两行，X 向通道 8、9；K 的通道 6 分别接 Z、W，K 与 Z 的词位另共享槽 10301。仅在 W 的槽 10109 给「根」「雾」设置反向 PV。`relations.rs:592–593` 判 `RootTarget`，冲突边是 `(0,9,Some(5),8)`，`explore.rs:2904–2914` 却直接撤销中间节点 K=9。无冲突时 K 有效；有冲突时 K 变为 `Falsified`，未变的 K 本体仍能按原绑定回放出 12702.096。应先否决冲突边；仅当 K 自身必要依赖被否定时才撤销该份证明。回放原始算子与允许当前采纳是两件事。
+2. **B36/B37：撤销未同步到同批和最终采纳。** 上例 M2(6→8,6→9) 系数为 (4,2) 时先验 Z，再冲突，Z 派生节点为 `Falsified`、不可作前提；改为 (2,4) 先冲突再验 Z，节点却为 `Verified`、仍可作前提。`explore.rs:2732–2818` 写回前未查父节点是否仍有效，`workbench.rs:951–968` 只处理已建派生节点。两种顺序 `verified_report` 都留下 1 条消息（`explore.rs:1424–1457,3384–3424`）。固定 `ports.m1[(2,17)]` 的 X 系数 25，Z 底分 0.25，1 轮、全行 disputed 触发复算时，前一种已失效路径仍令 Z 得分 10.375 并被采纳；只过滤来自 K 的路径后为 0.25、不采纳。8 轮预算、无争议对照仍报告 1 条消息但未改答。此为 `start/resume/finalize` 级观测，不是 `Loop::answer` 文本错误。修复须分开验：旁支冲突应保留独立成立的 K→Z；真正撤销 K 后，同批新建、历史报告、采纳及下一轮前提都不得继续使用失效路径，另有独立证明者除外。
+3. **B39：同根同终点的不同中间证据仍被合并。** 在同一四层夹具 A（第 0 行第 0 词位，通道 2，槽 10101，X）之外放入同位置同通道的 A′=[0.6,0.8,0]。单独用 A、A′ 都能召回，权重分别为 12702.096、1899.1044864。两者并存时只保留一份；仅将 A′ 槽号从 10001 换到 20001，所选权重从 1899.1044864 变为 12702.096。这是槽号排序敏感，不是原子数组换序问题。`consolidate.rs:66–67,546,1363–1401` 的规范排序加六元去重键没有区分中间依赖。应保存替代见证或可恢复的候选索引，验证槽位一致重编号后结论支持不漂移、撤一份可切换、撤尽才失效。
+
+**第五轮修复后无学习隔离复验（2026-12-15，基线 `eb28dba` + 未提交工作区差异）**　针对第四轮独立复查全部 3 项阻塞点完成修复并同步收紧 `directed_reread_report.py:55`（`hr["status"] == "candidate_only"` 以排除 `"revoked"`），扩充 `mod no_learn_probes` 至 **11 项**（`grep -nE "learn|\.fit\(|continue_switch|step_relations"` 正文 0 命中，仅匹配 `mod`/`fn` 声明）。默认并发（`0.02s`）与 `--test-threads=1`（`0.05s`）均返回 **`11 passed; 0 failed; 0 ignored; 269 filtered out`**，`real_recursive_flywheel` 0 警告；`py_compile`、`"revoked"` Python 合成断言及 `git diff --check` 全部通过。详细成对干预与诚实边界（包括 `RecallCursor` 记忆化前缀的内存零计费遍历、同几何兄弟叶恢复需经 `ExplorationState::revoke_consolidated` 而非裸调 `wb.revoke_consolidated_node` 等）见 [DIRECTED_REREAD_RUN.md](DIRECTED_REREAD_RUN.md)。当前改动仍在未提交工作区，**继续停训、不自行冻结基线**，待独立复审并获项目负责人明确许可后再推进。
+
+### 第五轮独立复查：撤销已生效，替代证明的后继仍可能被挡住
+
+本轮复跑 `no_learn_probes::`：11 通过、0 失败、269 过滤。第四轮的后继冲突、同批撤销、失效消息和异几何槽号重排对照均过。以下为临时源码副本的独立固定输入实验，未改正式 Rust/Python 源码，未训练或正式评测。补充实验调用 `start_exploration → resume_exploration → finalize_exploration`，不把固定矩阵的采纳位当作自然语义成绩。继续停训，不冻结。
+
+1. **B36/B38：旧证明不再投票，却仍能阻止替代证明。** 复用 `inference/tests.rs:5130–5171` 的 `build_zw(4,0,0,false)`，在 Z 之前加入同位置同通道、槽 20101 的 A₂。分别取 `X` 与 `[0.6,0.8,0]`。全行争议，先跑 1 轮，Z 得 10.375 并采纳。用 `st.revoke_consolidated` 撤掉最强 K，再续 8 轮：两例均剩 1 个有效 K，但新边 `(0,12,Some(5),8)` / `(0,10,Some(5),8)` 被标为重复，0 消息，Z 回到 0.25、不采纳。只在撤销后清空 `verified_sigs` 的诊断对照，两例均恢复 1 消息、10.375、采纳。`explore.rs:1907–1922,2809,3114–3125` 留存并传递旧签名，`reread/relations.rs:445–466` 不检查原证明是否有效。签名应关联活跃证明，连同依赖旧签名的重复边及已查记录按需失效；不要全局清空。验收到后继复验和采纳，不能止于 `propose_from_workbench`。
+2. **B39：多根与同几何兄弟叠加时重复恢复。** 四层 `a3` 追加同位置、槽 20101、通道 2、方向 X 的 A₂，再追加槽 10300、通道 1、方向 `[0.6,0.8,0]` 的根。四个根对各一个活跃 K；仅撤 `(8,8)` 的 K 并续 1 轮，活跃 K 从 4 变 7，未撤的 `(8,0)`、`(0,8)`、`(0,0)` 各多 1 个。`consolidate.rs:141–153,1491–1512` 登记时含根对，撤销时按条目与几何批量移除匹配，禁用覆盖集也未分根。按精确根对和证明身份重新开放匹配，保持未受影响的绑定不变。未实测重复节点一定重复计分。
+3. **B38/B39：自然停机后新排队的任务不会执行。** 第 1 项同几何例先给 8 轮，终止于 `ZeroSignal`。撤 K、再给 8 轮仍是 `ZeroSignal`，`recall_budget_exhausted=true`、活跃 K 为 0。`explore.rs:1970–1978` 新增任务，`2437–2439` 仅允许从 `BudgetReached` 续算。若允许停机后干预，产生新任务时须重新开放调度；否则应显式拒绝该操作。此例是停机后调用状态 API，不是普通预算续跑失败。
+4. **B40：下潜审计误拒合法的撤销历史。** 第 1 项同几何夹具改用 `build_zw(4,2,2,false)`，1 轮触发 `RootVia`，取 Rust 输出中审计实际读取的字段送入 `verify_pre_pairing_exclusion`。唯一轨迹无环且旋转有效，`currently_active=false, verified=false`，Python 抛出 `invalid recursive descent trace`。活跃且通过的对照正常；高层 `verified/candidate_only/revoked` 分栏也正确。`workbench.rs:1988–1995` 要求在役才能通过，`explore.rs:3648–3654` 输出全部二层以上节点，而 `directed_reread_report.py:95–98` 要求每条历史轨迹都通过。应按工作台状态核对历史/在役并分栏，仍拒绝活跃未验证、缺字段及非法结构。
+
+**第六轮修复后无学习隔离复验（2026-12-15，基线 `eb28dba` + 未提交工作区差异）**　针对第五轮独立复查全部 4 项阻塞点完成修复，扩充 `mod no_learn_probes` 至 **12 项**（`grep -nE "learn|\.fit\(|continue_switch|step_relations"` 正文 0 命中，仅匹配 `mod`/`fn` 声明）。默认并发（`0.02s`）与 `--test-threads=1`（`0.05s`）均返回 **`12 passed; 0 failed; 0 ignored; 269 filtered out`**，`real_recursive_flywheel` 0 警告；`python3 -m py_compile`、11 项 Python 合成断言（四格 `(currently_active, verified)` + 缺字段/非布尔/破坏 `acyclic` 与 `all_so3_valid` + 高层三态分栏）及 `git diff --check` 全部通过。详细成对干预与诚实边界见 [DIRECTED_REREAD_RUN.md](DIRECTED_REREAD_RUN.md)。当前改动仍在未提交工作区，**继续停训、不自行冻结基线**，待独立复审统一复核 R1–R7 并获项目负责人明确许可后再推进。
+
+### 第六轮独立复查：证明能接管，但复算范围仍受无关路径轮次影响
+
+**继续停训，不冻结。** 原 12 项无学习探针复跑通过（269 过滤）；Python 11 项合成断言通过，另将完整 Rust 接管报告送入 `verify_pre_pairing_exclusion` 通过（2 条撤销、2 条在役下潜）。以下均为临时源码副本的固定输入对照，非正式评测，未改模型源码。
+
+1. **B36 / R1、R4：后轮路径打开全局复算，未改变的首轮路径也能改答。** 复用 `inference/tests.rs:5417–5448` 的 `K→Z` 与无关 `P→Q`，仅在隔离夹具令 M2(10,11) 系数 0.01，去掉奇端口 M1(2,17)，启用 M1(2,23) 系数 25，`base[4]=0.80`。以 `dd.forward_passage(...).3` 作为非空初读分，固定 `disputed=[false;7]`，自然停机后撤 K₁，续 8 轮。`P→Q` 始终是 `(via=9,target=10,round=1)`。同几何 K₂ 在第 3 轮接管后，Q 从 0.2149341115（不选）变为 10.3399341115（选）；异方向 K₂ 第 2 轮接管时从 0.1556435989624 变为 10.2806435989624。Z 均保持 1.1575。克隆接管后状态，只把 Z 路径的 `round` 标回 1，不改两条消息、输入或权重，Q 均回到原分、不选。
+
+   `explore.rs:3695–3729` 按任一路径 `round >= 2` 开启全题复算，`1519–1525,1554–1575` 又让所有已验目标获得采纳资格。应让同一份有效证据不因无关路径重验而改变资格：统一首轮与后轮判据，或按实际变化的证明及依赖后继界定改答范围。保留正例 `K→Z→W`，不能简单仅允许直接目标改判。本例验证到 `finalize_exploration` 返回位，未走 `bidirectional.rs:933–963` 的争议计算，不推断自然材料的发生频率或整机文本。
+
+2. **B36/B38/B39 原反例与扩展对照。** 正式状态入口 `revoke_consolidated` 两种方向均可替代接管；把 `P→Q` 换成下游 `Z→W`，两条消息随撤销、恢复呈 `2→0→2`，Z 为 `10.375→0.25→10.375`，W 为 `40.9796875→0.1→40.9796875`。撤最后一条 K 后续至自然停机，再空唤醒，Z 仍为 0.25；注入拆分证据后恢复 10.375，此时在役 K 为 0，实际是 `E_new→Z`，不代表原始 `P₁→K` 被重建。
+
+3. **入口边界（已披露，非正式路径回归）。** `tests.rs:5534` 原用例仅交叉选取两种组合。补全四格后，仅同几何兄弟加裸调 `wb.revoke_consolidated_node` 未接管（0 个在役 K、Z=0.25），符合 `DIRECTED_REREAD_RUN.md` 的边界说明。`workbench.rs:1071` 只处理工作台，`explore.rs:2073–2092` 才重新开放召回游标，正式冲突处理 `explore.rs:3106` 已走后者。建议限制裸入口或显式标明不保证恢复。
 
 **B27 至 B30 大矩阵整机对照**　[运行报告](MATRIX_INFERENCE.md)和[改答明细](MATRIX_INFERENCE_CHANGES.csv)记录五种子逐题对照。留出 260 次中 257 次产生候选，去重回送 6,629 次，58 次改变矩阵初选，173 次进入联合重读。原装配 52 次全对，重复回送 52，去重且分开重读 51，联合重读半量 52、全量 53。矩阵初选总损失从 229.630 升至 244.370。此前 B26 的 240 次缺少篇内对比桥仍存在，矩阵现可在无桥时推断一次，尚未证明带条件的新关系可以稳定递归上升。
 
@@ -309,6 +386,6 @@ P1–P10 检查局部机制。通过后仍须按第 0 节逐题核对上升、�
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：
 
 1. 先读第 0 节设计基准，再对照第 1、2 节定位涉及的组件。分别记录实现偏差、未定的数学选择和缺少的验证条件。
-2. **先跑隔离探针再跑全量训练**：先跑第 3 节对应探针（`P1–P10`，秒级出结果）；若单环节探针过不去，严禁直接靠调 5 种子超参硬凑。
-3. 每次先隔离要改的堵点，再对同一条完整路径验收。固定五组种子（`31 57 101 2048 20261213`），记录单项及相关节点联动、逐题得失和 `--show` 路径。理论验收另用未参与设计的材料。
+2. **停训期只做无学习验证**：先核对第 3 节探针和夹具的实际调用；含训练的先隔离或改用固定权重，不能直接运行整组测试。按 [R1–R7](STRUCTURE_FIRST_REIMPLEMENTATION.md) 记录成对干预与首个分歧节点。
+3. **按阶段授权**：完整路径验收、冻结结构基线并获确认后先做受控学习。正式评测另行确认后才使用五组种子（`31 57 101 2048 20261213`），记录联动、逐题得失、`--show` 路径和未参与设计的材料。
 4. **修完立刻同步回写本文档**：更新第 4 节状态表与第 5 节台账（记录版本号、成对前后数据、是否新暴露堵点），让下一次会话或任何其他 AI 接手时**零重复沟通**。

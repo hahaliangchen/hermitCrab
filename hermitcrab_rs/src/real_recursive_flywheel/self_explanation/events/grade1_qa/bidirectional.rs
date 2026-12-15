@@ -1349,6 +1349,7 @@ impl Loop {
             sparse_read(reader, &graph, self.middle.as_ref(), &demands, cost);
         let base_chosen = chosen.clone();
         let mut inferred = None;
+        let mut explored = None;
         let mut first_bits = None;
         let mut dual_eval_cache: Option<MainRead> = None;
         if let Some(dual) = &self.dual {
@@ -1362,32 +1363,73 @@ impl Loop {
                 .map(|i| graph.enrich(&graph.incoming(&raw, self.middle.as_ref(), i), i))
                 .collect();
             let base_scores: Vec<_> = enriched.iter().map(|row| score(&self.upper, row)).collect();
-            let (q_vec, s_vecs) = if reader.inference.is_some() {
-                let (query, rows, report) = self.pack_inference(reader, &graph, &enriched);
-                inferred = Some(report);
-                (query, rows)
-            } else {
-                self.pack(reader, &graph, &enriched)
-            };
-            let (_, _, _, y2) = dual.forward_passage(&base_scores, &q_vec, &s_vecs);
-            chosen = y2.iter().map(|&v| v > 0.5).collect();
-            if let (Some(model), Some(report)) = (&reader.inference, &mut inferred) {
-                first_bits = Some(chosen);
-                chosen = model.consume(
-                    &base_scores, &q_vec, &s_vecs, &y2, report, self.before.is_some(),
+            if reader.directed_reread && reader.inference.is_some() {
+                let (q_vec, s_vecs, atoms) = self.pack_atoms(reader, &graph, &enriched);
+                let (_, _, _, y2) = dual.forward_passage(&base_scores, &q_vec, &s_vecs);
+                let initial_bits: Vec<bool> = y2.iter().map(|&v| v > 0.5).collect();
+                let disputed = disputed_rows(reader, &graph, &initial_bits, &demands, &bottom, cost);
+                first_bits = Some(initial_bits);
+                let model = reader.inference.as_ref().unwrap();
+                let (accepted_bits, exp_report, v_report) = inference::explore::run_exploration(
+                    self,
+                    reader,
+                    text,
+                    q,
+                    &graph,
+                    opening.as_ref(),
+                    &base_scores,
+                    &q_vec,
+                    &s_vecs,
+                    &y2,
+                    &atoms,
+                    &disputed,
+                    model,
+                    self.before.is_some(),
+                    &mut cost.close,
                 )?;
+                cost.close.changed += usize::from(accepted_bits != *first_bits.as_ref().unwrap());
+                inferred = Some(v_report);
+                explored = Some(exp_report);
+                chosen = accepted_bits;
+                dual_eval_cache = Some((base_scores, q_vec, s_vecs));
+            } else {
+                let (q_vec, s_vecs) = if reader.inference.is_some() {
+                    let (query, rows, report) = self.pack_inference(reader, &graph, &enriched);
+                    inferred = Some(report);
+                    (query, rows)
+                } else {
+                    self.pack(reader, &graph, &enriched)
+                };
+                let (_, _, _, y2) = dual.forward_passage(&base_scores, &q_vec, &s_vecs);
+                chosen = y2.iter().map(|&v| v > 0.5).collect();
+                if let (Some(model), Some(report)) = (&reader.inference, &mut inferred) {
+                    first_bits = Some(chosen);
+                    chosen = model.consume(
+                        &base_scores,
+                        &q_vec,
+                        &s_vecs,
+                        &y2,
+                        report,
+                        self.before.is_some(),
+                    )?;
+                }
+                dual_eval_cache = Some((base_scores, q_vec, s_vecs));
             }
-            dual_eval_cache = Some((base_scores, q_vec, s_vecs));
         }
         if reader.inference.is_some() {
-            let trace = assembly::resolve_with_inference(&graph, opening.as_ref(), inferred);
-            if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
+            let mut trace = assembly::resolve_with_inference(&graph, opening.as_ref(), inferred);
+            trace.exploration = explored;
+            let directed_revised = reader.directed_reread
+                && first_bits.as_ref().is_some_and(|fb| *fb != chosen);
+            if directed_revised {
+                cost.route = Some(trace);
+            } else if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
                 return Ok(answer);
             }
         }
         let mut final_bits = chosen.clone();
         let mut candidate = chosen.clone();
-        if reader.reread {
+        if reader.reread && !reader.directed_reread {
             if let (Some(_), Some(main)) = (&self.detail, &dual_eval_cache) {
                 let disputed = disputed_rows(reader, &graph, &chosen, &demands, &bottom, cost);
                 if disputed.iter().any(|&b| b) {

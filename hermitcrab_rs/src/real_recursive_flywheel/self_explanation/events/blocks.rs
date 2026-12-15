@@ -135,6 +135,25 @@ pub(super) struct Opening {
     local_rooms: usize,
 }
 
+#[cfg(test)]
+impl Opening {
+    /// Strictly learning-free empty `Opening` shell for deterministic static-fixture probes.
+    pub(super) fn empty_static() -> Self {
+        Self {
+            contrasts: Vec::new(),
+            memory: None,
+            index: None,
+            lexicon: None,
+            coords: BTreeMap::new(),
+            meta: BTreeMap::new(),
+            slot_groups: Vec::new(),
+            bridges: Vec::new(),
+            qk_rooms: Vec::new(),
+            local_rooms: 0,
+        }
+    }
+}
+
 impl Book {
     pub fn new(h: &SlimHippocampus, brain: &Brain, seed: u64) -> Self {
         let mut known = BTreeMap::<String, Vec<_>>::new();
