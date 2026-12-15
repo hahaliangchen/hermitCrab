@@ -46,3 +46,33 @@
 2. **冻结基线**：记录代码版本及未提交差异、固定夹具、验收标准、追踪字段和对照方案。先由项目负责人确认，**不自动复训**。
 3. **获准后做最小受控学习**：每次只变一个因素。保留关系换词/材料，保留词语换角色/条件，分别关闭递归回送与高层捷径。比较答案、实际路径、原始依据、配对及耗时；关闭捷径后答案不变但底层重算增加，也可能说明捷径有效。
 4. **另行确认后才做正式训练和多种子评测**：报告新材料迁移、旧知识保持和错误归因。若结构对照失效，回到首个断点，不用追加训练掩盖。结构通过只证明实现符合设计，不证明数学假设或泛化能力成立。
+
+## 6. 里程碑 `f7611c9` 之后的待办清单
+
+2026-12-15 已提交阶段性里程碑 `f7611c9`（统一递归关系工作台、多证明知识生命周期、12 项无学习隔离探针全部通过、Python 11 项审计断言及完整 Rust 接管报告核验通过）。**当前仅完成代码里程碑提交，尚未冻结结构基线，仍继续停训。** 复查原文与实测数值见[核心闭环规格 §5 第六轮独立复查](HERMITCRAB_CLOSED_LOOP_SPEC.md#L360)。
+
+### 6.1 冻结前必须完成（下一版）
+
+- [ ] **P0 · B36 / R1、R4：消除 `round >= 2` 全局复算带来的无关路径资格漂移**
+  - **位置**：[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs#L3695-L3729)（`has_later_evidence`）、[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs#L1519-L1575)（`selective_accept_scoped`），并核对 [bidirectional.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs#L933-L963) 的争议计算。
+  - **现象**：在 `disputed = [false; 7]` 下，任一路径 `round >= 2` 会打开全题复算，使无关且未改变的首轮路径 `P → Q` 因其他路径（如 `K₂ → Z`）在第 2/3 轮接管而顺带翻转为选中；仅将 `Z` 路径的 `round` 标回 `1`（不改消息、输入或权重），`Q` 即回落不选。
+  - **要求**：保证同一份有效证据不因无关路径的重验轮次而改变采纳资格——统一首轮与后轮判据，或按实际发生变化的证明及其依赖后继界定复算与改答范围；**必须保留 `K → Z → W` 这类真实依赖后继的正例**，不得简单限制为仅允许直接目标改判。
+  - **验收**：固化进 `mod no_learn_probes`，同时覆盖「`K₂ → Z` 后轮接管不翻动无关首轮 `P → Q`」「仅改 `round` 不改变 `Q` 采纳位」「下游 `K → Z → W` 随撤销与恢复仍呈 `2 → 0 → 2`」。
+- [ ] **P1 · 收口裸调 `RelationWorkbench::revoke_consolidated_node` 的恢复契约**
+  - **位置**：[workbench.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/workbench.rs#L1071)、[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs#L2073-L2092)。
+  - **现象**：正式冲突路径已统一走 `ExplorationState::revoke_consolidated`；仅「同几何兄弟叶 + 外部直接裸调 `wb.revoke_consolidated_node`」不会自动重开 `recall_cursor`（已在 [DIRECTED_REREAD_RUN.md](DIRECTED_REREAD_RUN.md) 披露）。
+  - **要求**：收紧裸入口可见性，或在接口文档/签名中显式标明仅作用于工作台而不触发召回游标恢复；在 `mod no_learn_probes` 补全四格组合断言（`{同几何, 异几何} × {revoke_consolidated, 裸调}`）。
+
+### 6.2 后续可选整理（不阻塞结构基线冻结）
+
+- [ ] **真实 `Verdict::Duplicate` 触发对照**：将 `no_learn_probe_turn14_*` 中 `duplicate_edge_origins` 的精准释放用例，从模拟注入阻塞边补齐为经正式 `discover_directed_with_prior` 返回 `Verdict::Duplicate` 触发的对照。
+- [ ] **区分原始证明重建与替代拆分路径**：如需支持向运行中状态补充新沉淀叶并重开 `RecallCursor`，提供显式状态接口，明确区分 `E_new → Z`（`RereadSplit` 替代路径）与原始 `P₁ → K` 被重建。
+- [ ] **离线审计脚本可选纯 Rust 化**：[directed_reread_report.py](../data/grade1_qa/directed_reread_report.py) 目前仅做离线读 JSON 评分与不变量审计，不参与模型运行；若后续希望仓库不再保留新增 Python 脚本，可迁为纯 Rust 只读审计子命令。
+
+### 6.3 后续版本推进路线
+
+1. **已完成（`f7611c9`）**：递归知识生命周期重构里程碑提交（仍停训、未冻结）。
+2. **下一版**：完成 6.1 的 P0 决策一致性与 P1 入口边界修复，仅跑无学习隔离探针与离线审计核验。
+3. **结构基线冻结版**：独立复审统一复核 R1–R7 全部闭环并获项目负责人明确确认后冻结。
+4. **最小受控学习实验**：获准后按 §5 第 3 条做单因素对照（换词/换角色/关闭递归回送/关闭高层捷径）。
+5. **正式训练与多种子评测**：另行确认后执行五种子（`31 57 101 2048 20261213`），再推进历史实现债 B13/B14 与 B7 的评估。
