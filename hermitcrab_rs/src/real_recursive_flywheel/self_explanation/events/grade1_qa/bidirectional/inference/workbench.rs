@@ -42,8 +42,9 @@ use serde::Serialize;
 pub(in super::super) type EdgeKey = (usize, usize, Option<usize>, usize);
 
 /// Dedicated slot base for newly formed derived relations (`A + B -> C`, `K + L -> M`, etc.),
-/// disjoint from passage (`P#`/`PV#`/`PS#`), chunk (`K#`), abstract (`A#`), and higher slots.
-pub(in super::super) const DERIVED_GROUND_BASE: usize = 30_000;
+/// disjoint from passage (`10_000` `P#`/`PV#`/`PS#`), chunk (`20_000` `K#`), abstract (`30_000` `A#`),
+/// higher (`40_000`), and visualization `Frame::Room` (`50_000`) slots (B56).
+pub(in super::super) const DERIVED_GROUND_BASE: usize = 60_000;
 /// Dedicated slot base for convergent higher-level relations (`G1 + G2 -> K`, `H1 + H2 -> H3`).
 pub(in super::super) const HIGHER_GROUND_BASE: usize = 40_000;
 /// Minimum cosine alignment required during chained top-down recursive descent re-verification.
@@ -107,6 +108,10 @@ pub(in super::super) struct DerivationOp {
 pub(in super::super) enum BoundProofNode {
     Leaf {
         atom_id: usize,
+        /// Exact bound query root atom ID for origin leaves (`require_m1 = true`); `None` for
+        /// target leaves. Preserves arbitrary nested multi-root bindings (B48).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        root_id: Option<usize>,
     },
     Derived {
         via: Box<BoundProofNode>,
@@ -124,6 +129,15 @@ pub(in super::super) enum BoundProofNode {
     },
 }
 
+/// Shared rigid `SO(3)` lift from a multi-port child's local axis back into the parent node's
+/// common coordinate frame (used identically by workbench descent and consolidated proof trees, B48).
+pub(in super::super) fn lift_port_axis_to_parent(
+    rot_to_parent: &Matrix,
+    local_axis: Vector,
+) -> Vector {
+    unit3(mat3x3_mul_vec3(rot_to_parent, unit3(local_axis)))
+}
+
 /// Root-bound concrete proof snapshot stored on a `RelationSource::Consolidated` node.
 #[derive(Clone, Debug, Serialize)]
 pub(in super::super) struct ConsolidatedNodeProof {
@@ -131,7 +145,27 @@ pub(in super::super) struct ConsolidatedNodeProof {
     pub(in super::super) root_a: Atom,
     pub(in super::super) root_id_b: usize,
     pub(in super::super) root_b: Atom,
+    /// All distinct `(root_id, root_atom)` bindings referenced by origin leaves inside `tree`
+    /// (supports arbitrary nested multi-root proof trees, B48).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(in super::super) bound_roots: Vec<(usize, Atom)>,
+    /// Canonical ordered root-ID tuple across origin leaves (scopes `RecallCursor` deduplication
+    /// and witness revocation precisely without collapsing distinct nested root bindings).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(in super::super) root_tuple: Vec<usize>,
     pub(in super::super) tree: BoundProofNode,
+}
+
+impl ConsolidatedNodeProof {
+    pub(in super::super) fn all_roots(&self) -> BTreeMap<usize, Atom> {
+        let mut out = BTreeMap::new();
+        out.insert(self.root_id_a, self.root_a);
+        out.insert(self.root_id_b, self.root_b);
+        for &(rid, r) in &self.bound_roots {
+            out.entry(rid).or_insert(r);
+        }
+        out
+    }
 }
 
 /// One branch link for recursive descent back into a child relation's own local 3D space.
@@ -144,6 +178,12 @@ pub(in super::super) struct DescentLink {
     pub(in super::super) rotation_to_parent: Matrix,
     /// Unit axis in the child's own local 3D space.
     pub(in super::super) local_axis: Vector,
+    /// Exact originating query root binding for THIS branch (preserved across multi-root
+    /// convergence and recursive replay so Branch B never inherits Branch A's root!).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in super::super) branch_root_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in super::super) branch_root: Option<Atom>,
 }
 
 /// A local 3D premise port exposed by a verified/higher node for sparse M2 chaining.
@@ -523,12 +563,21 @@ impl RelationWorkbench {
                             .nodes
                             .get(link.child_node_id)
                             .map_or(node.atom.at, |c| c.atom.at);
+                        let (port_root_id, port_root) = link
+                            .branch_root_id
+                            .zip(link.branch_root)
+                            .or_else(|| {
+                                self.nodes
+                                    .get(link.child_node_id)
+                                    .and_then(|c| c.premise_root_id.zip(c.premise_root))
+                            })
+                            .unwrap_or((root_id, root));
                         ports.push(PremisePort {
                             node_id: node.id,
                             port_index: Some(p_idx),
                             port_child_id: Some(link.child_node_id),
-                            root_id,
-                            root,
+                            root_id: port_root_id,
+                            root: port_root,
                             premise_weight: node.premise_weight,
                             atom: Atom {
                                 row: node.atom.row,
@@ -658,6 +707,8 @@ impl RelationWorkbench {
                 local_channel: via_input.channel,
                 rotation_to_parent: identity_mat(),
                 local_axis: unit3(via_input.vector),
+                branch_root_id: Some(root_id),
+                branch_root: Some(root),
             },
             DescentLink {
                 child_node_id: target_node_id,
@@ -665,6 +716,8 @@ impl RelationWorkbench {
                 local_channel: target_input.channel,
                 rotation_to_parent: identity_mat(),
                 local_axis: unit3(target_input.vector),
+                branch_root_id: None,
+                branch_root: None,
             },
         ];
 
@@ -802,8 +855,10 @@ impl RelationWorkbench {
         &mut self,
         round: usize,
         higher_id: usize,
-        root_id: usize,
-        root: Atom,
+        root_id_a: usize,
+        root_a: Atom,
+        root_id_b: usize,
+        root_b: Atom,
         branch_a_node_id: usize,
         branch_b_node_id: usize,
         target_row: usize,
@@ -840,6 +895,14 @@ impl RelationWorkbench {
         constituent_slots.extend(a_node.constituent_slots.iter().copied());
         constituent_slots.extend(b_node.constituent_slots.iter().copied());
 
+        let (eff_rid_a, eff_root_a) = a_node
+            .premise_root_id
+            .zip(a_node.premise_root)
+            .unwrap_or((root_id_a, root_a));
+        let (eff_rid_b, eff_root_b) = b_node
+            .premise_root_id
+            .zip(b_node.premise_root)
+            .unwrap_or((root_id_b, root_b));
         let dedicated_slot = HIGHER_GROUND_BASE + higher_id;
         let descent_links = vec![
             DescentLink {
@@ -848,6 +911,8 @@ impl RelationWorkbench {
                 local_channel: a_node.atom.channel,
                 rotation_to_parent: rot_a_to_common,
                 local_axis: unit3(local_axis_a),
+                branch_root_id: Some(eff_rid_a),
+                branch_root: Some(eff_root_a),
             },
             DescentLink {
                 child_node_id: branch_b_node_id,
@@ -855,6 +920,8 @@ impl RelationWorkbench {
                 local_channel: b_node.atom.channel,
                 rotation_to_parent: rot_b_to_common,
                 local_axis: unit3(local_axis_b),
+                branch_root_id: Some(eff_rid_b),
+                branch_root: Some(eff_root_b),
             },
         ];
 
@@ -876,8 +943,8 @@ impl RelationWorkbench {
             direction: unit3(common_axis),
             can_compete: false,
             can_serve_as_premise: true,
-            premise_root_id: Some(root_id),
-            premise_root: Some(root),
+            premise_root_id: Some(eff_rid_a),
+            premise_root: Some(eff_root_a),
             premise_weight: weight,
             premises: vec![branch_a_node_id, branch_b_node_id],
             derivation: None,
@@ -890,33 +957,42 @@ impl RelationWorkbench {
         id
     }
 
-    /// Compute the exact current-passage bilinear `nomination_weight` and derived common axis
-    /// of a recalled consolidated proof witness using the SAME `eval_bound_proof` helper as
-    /// counterfactual replay (never hardcodes `premise_weight = 1.0`!).
+    /// Compute the exact current-passage `(nomination_weight, causal_activation, common_axis, checks)`
+    /// of a recalled consolidated proof witness using the SAME `eval_bound_proof` helper and
+    /// `base_scores` as counterfactual replay (B47: separates nomination strength from whether all
+    /// required branches are causally active on the current passage before permitting takeover!).
     pub(in super::super) fn compute_consolidated_weight(
         &self,
         proof: &ConsolidatedNodeProof,
         dual: &DualDynamicAttn,
+        base_scores: &[f64],
         q_lex_seq: &[Vector],
-    ) -> (f64, Option<Vector>, usize) {
+    ) -> (f64, f64, Option<Vector>, usize) {
+        if !matches!(proof.tree, BoundProofNode::Convergent { .. }) {
+            return (0.0, 0.0, None, 0);
+        }
         let mut q_gate = ActiveDVec::default();
         q_gate.lex_seq = q_lex_seq.to_vec();
         let gates = dual.intent(&q_gate);
         let empty = BTreeSet::new();
+        let resolved_roots: BTreeMap<usize, Option<Atom>> = proof
+            .all_roots()
+            .into_iter()
+            .map(|(rid, r)| (rid, Some(r)))
+            .collect();
         let mut checks = 0usize;
         match self.eval_bound_proof(
             &proof.tree,
             dual,
-            &[],
+            base_scores,
             gates,
-            Some(proof.root_a),
-            Some(proof.root_b),
+            &resolved_roots,
             false,
             &empty,
             &mut checks,
         ) {
-            Some((nom, _, dir)) => (nom, Some(dir), checks),
-            None => (0.0, None, checks),
+            Some((nom, act, dir)) => (nom, act, Some(dir), checks),
+            None => (0.0, 0.0, None, checks),
         }
     }
 
@@ -1064,11 +1140,21 @@ impl RelationWorkbench {
         restored
     }
 
-    /// Revoke a consolidated shortcut (e.g. upon invalidated premise), cascade falsification to
-    /// any downstream `DerivedRelation` or `ConvergentHigher` that depended on it, and restore each
-    /// affected lower-level leaf node to active competition (`can_compete = true`) ONLY when NO
-    /// other active `Consolidated` or `DerivedRelation` proof still covers/justifies it!
-    pub(in super::super) fn revoke_consolidated_node(&mut self, node_id: usize) -> Vec<usize> {
+    /// **Workbench-only** revocation of a consolidated shortcut (e.g. upon invalidated premise).
+    ///
+    /// Cascades `Falsified` to any downstream `DerivedRelation` or `ConvergentHigher` that depended
+    /// on `node_id`, and restores each affected lower-level leaf node to active competition
+    /// (`can_compete = true`) ONLY when NO other active `Consolidated` or `DerivedRelation` proof
+    /// still covers/justifies it.
+    ///
+    /// # Contract
+    /// This method mutates **only** `RelationWorkbench`. It does **not** update
+    /// `ExplorationState::recall_cursor`, `recall_budget_exhausted`,
+    /// `incomplete_recall_entry_ids`, `verified_ids`, or `termination`, so it does **not**
+    /// reopen warm-cache recall for identical-geometry sibling leaves. Callers holding an
+    /// `ExplorationState` MUST call `ExplorationState::revoke_consolidated` instead; visibility is
+    /// restricted to `pub(super)` (`inference` internals and workbench unit tests).
+    pub(super) fn revoke_consolidated_node(&mut self, node_id: usize) -> Vec<usize> {
         let covered = match self.nodes.get_mut(node_id) {
             Some(n)
                 if n.source == RelationSource::Consolidated
@@ -1370,6 +1456,56 @@ impl RelationWorkbench {
         )
     }
 
+    fn collect_subgraph_roots(
+        &self,
+        node_id: usize,
+        seen: &mut BTreeSet<usize>,
+        out: &mut BTreeMap<usize, Atom>,
+    ) {
+        if !seen.insert(node_id) {
+            return;
+        }
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        if let Some((rid, r)) = node.premise_root_id.zip(node.premise_root) {
+            out.entry(rid).or_insert(r);
+        }
+        match node.source {
+            RelationSource::DerivedRelation => {
+                if let Some(op) = &node.derivation {
+                    self.collect_subgraph_roots(op.via_node_id, seen, out);
+                    if self.nodes.get(op.target_node_id).is_some_and(|t| {
+                        matches!(
+                            t.source,
+                            RelationSource::DerivedRelation
+                                | RelationSource::ConvergentHigher
+                                | RelationSource::Consolidated
+                        )
+                    }) {
+                        self.collect_subgraph_roots(op.target_node_id, seen, out);
+                    }
+                }
+            }
+            RelationSource::ConvergentHigher => {
+                for link in &node.descent_links {
+                    if let Some((rid, r)) = link.branch_root_id.zip(link.branch_root) {
+                        out.entry(rid).or_insert(r);
+                    }
+                    self.collect_subgraph_roots(link.child_node_id, seen, out);
+                }
+            }
+            RelationSource::Consolidated => {
+                if let Some(proof) = &node.consolidated_proof {
+                    for (rid, r) in proof.all_roots() {
+                        out.entry(rid).or_insert(r);
+                    }
+                }
+            }
+            RelationSource::Original | RelationSource::RereadSplit => {}
+        }
+    }
+
     /// Replay a DAG node with optional per-root-ID overrides (`root_id -> Some(atom)` replaces
     /// that exact root binding; `root_id -> None` explicitly removes that root binding, collapsing
     /// any branch requiring it even if `base_scores > tau1`). Channel is a compute space, NEVER
@@ -1388,16 +1524,57 @@ impl RelationWorkbench {
         let mut q_gate = ActiveDVec::default();
         q_gate.lex_seq = q_lex_seq.to_vec();
         let gates = dual.intent(&q_gate);
-        let mut memo: BTreeMap<usize, Option<(f64, f64, Vector)>> = BTreeMap::new();
+        let mut seen_roots = BTreeSet::new();
+        let mut bound_roots = BTreeMap::new();
+        self.collect_subgraph_roots(node_id, &mut seen_roots, &mut bound_roots);
+        let matched_rid = if root_overrides.is_empty() && !bound_roots.is_empty() {
+            active_root.and_then(|r| {
+                let same_atom = |a: Atom, b: Atom| -> bool {
+                    a.row == b.row
+                        && a.at == b.at
+                        && a.slot == b.slot
+                        && a.channel == b.channel
+                        && dot3(unit3(a.vector), unit3(b.vector)) >= 1.0 - 1e-6
+                        && norm3([
+                            a.vector[0] - b.vector[0],
+                            a.vector[1] - b.vector[1],
+                            a.vector[2] - b.vector[2],
+                        ]) <= 1e-6
+                };
+                if let Some((&rid, _)) = bound_roots.iter().find(|&(_, &a)| same_atom(r, a)) {
+                    Some(rid)
+                } else {
+                    let by_slot: Vec<usize> = bound_roots
+                        .iter()
+                        .filter_map(|(&rid, &a)| {
+                            (r.row == a.row && r.at == a.at && r.slot == a.slot).then_some(rid)
+                        })
+                        .collect();
+                    (by_slot.len() == 1).then(|| by_slot[0])
+                }
+            })
+        } else {
+            None
+        };
+        let mut memo: BTreeMap<
+            (usize, Option<(usize, usize, [u64; 3])>),
+            Option<(f64, f64, Vector)>,
+        > = BTreeMap::new();
         let mut visiting = BTreeSet::new();
         let mut checks = 0usize;
+        let top_root = self
+            .nodes
+            .get(node_id)
+            .and_then(|n| n.premise_root_id.zip(n.premise_root));
         let res = self.eval_dag_rec(
             node_id,
             dual,
             base_scores,
             gates,
+            top_root,
             active_root,
             root_overrides,
+            matched_rid,
             ablated_nodes,
             &mut visiting,
             &mut memo,
@@ -1433,23 +1610,70 @@ impl RelationWorkbench {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn resolve_branch_root(
+        branch_root: Option<(usize, Atom)>,
+        active_root: Option<Atom>,
+        root_overrides: &BTreeMap<usize, Option<Atom>>,
+        matched_rid: Option<usize>,
+        ablated_nodes: &BTreeSet<usize>,
+    ) -> std::result::Result<Option<Atom>, ()> {
+        let rid = branch_root.map(|(id, _)| id);
+        let recorded = branch_root.map(|(_, a)| a);
+        if let Some(id) = rid {
+            if ablated_nodes.contains(&id) {
+                return Err(());
+            }
+            if let Some(ov) = root_overrides.get(&id) {
+                return match ov {
+                    Some(a) => Ok(Some(*a)),
+                    None => Err(()),
+                };
+            }
+        }
+        if !root_overrides.is_empty() {
+            return Ok(recorded);
+        }
+        let Some(r) = active_root else {
+            return Ok(None);
+        };
+        // B49: An explicit `active_root` MUST uniquely match a bound root identity in the subgraph;
+        // an unbound foreign root (even one projecting onto both branches, e.g. `unit([1,1,0])`)
+        // is rejected fail-closed. Per-root interventions must use `root_overrides` keyed by ID.
+        match (rid, matched_rid) {
+            (Some(id), Some(m)) if id == m => Ok(Some(r)),
+            (Some(_), Some(_)) => Ok(recorded),
+            (Some(_), None) => Err(()),
+            (None, _) => Ok(Some(r)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_dag_rec(
         &self,
         node_id: usize,
         dual: &DualDynamicAttn,
         base_scores: &[f64],
         gates: [f64; 2],
+        branch_root: Option<(usize, Atom)>,
         active_root: Option<Atom>,
         root_overrides: &BTreeMap<usize, Option<Atom>>,
+        matched_rid: Option<usize>,
         ablated_nodes: &BTreeSet<usize>,
         visiting: &mut BTreeSet<usize>,
-        memo: &mut BTreeMap<usize, Option<(f64, f64, Vector)>>,
+        memo: &mut BTreeMap<
+            (usize, Option<(usize, usize, [u64; 3])>),
+            Option<(f64, f64, Vector)>,
+        >,
         checks: &mut usize,
     ) -> Option<(f64, f64, Vector)> {
         if ablated_nodes.contains(&node_id) {
             return None;
         }
-        if let Some(cached) = memo.get(&node_id) {
+        let memo_key = (
+            node_id,
+            branch_root.map(|(id, a)| (id, a.slot, a.vector.map(f64::to_bits))),
+        );
+        if let Some(cached) = memo.get(&memo_key) {
             return *cached;
         }
         if !visiting.insert(node_id) {
@@ -1460,10 +1684,26 @@ impl RelationWorkbench {
             match node.source {
                 RelationSource::Original | RelationSource::RereadSplit => {
                     let row = node.atom.row?;
-                    let (z1, dir1) = if let Some(root) = active_root {
+                    let leaf_root = branch_root.or_else(|| node.premise_root_id.zip(node.premise_root));
+                    let eff_root = Self::resolve_branch_root(
+                        leaf_root,
+                        active_root,
+                        root_overrides,
+                        matched_rid,
+                        ablated_nodes,
+                    )
+                    .ok()?;
+                    let (z1, dir1) = if let Some(root) = eff_root {
                         *checks += 1;
-                        dual.interaction(Hop::First, root.input(), node.atom.input())
-                            .unwrap_or((0.0, node.atom.vector))
+                        let hit = dual
+                            .interaction(Hop::First, root.input(), node.atom.input())
+                            .unwrap_or((0.0, node.atom.vector));
+                        // When an explicit root is active (including reversed/swapped root overrides),
+                        // require strictly positive M1 support regardless of `base_scores`.
+                        if hit.0 <= 0.0 {
+                            return None;
+                        }
+                        hit
                     } else {
                         (0.0, node.atom.vector)
                     };
@@ -1485,6 +1725,18 @@ impl RelationWorkbench {
                         return None;
                     }
                     let via_node = self.nodes.get(op.via_node_id)?;
+                    let via_root = match via_node.source {
+                        RelationSource::Original | RelationSource::RereadSplit => node
+                            .premise_root_id
+                            .zip(node.premise_root)
+                            .or_else(|| via_node.premise_root_id.zip(via_node.premise_root))
+                            .or(branch_root),
+                        _ => via_node
+                            .premise_root_id
+                            .zip(via_node.premise_root)
+                            .or_else(|| node.premise_root_id.zip(node.premise_root))
+                            .or(branch_root),
+                    };
                     let (via_nom, via_act, via_ch, via_vec) = match via_node.source {
                         RelationSource::ConvergentHigher | RelationSource::Consolidated => {
                             let (h_nom, h_act, h_dir) = self.eval_dag_rec(
@@ -1492,8 +1744,10 @@ impl RelationWorkbench {
                                 dual,
                                 base_scores,
                                 gates,
+                                via_root,
                                 active_root,
                                 root_overrides,
+                                matched_rid,
                                 ablated_nodes,
                                 visiting,
                                 memo,
@@ -1527,8 +1781,10 @@ impl RelationWorkbench {
                                 dual,
                                 base_scores,
                                 gates,
+                                via_root,
                                 active_root,
                                 root_overrides,
+                                matched_rid,
                                 ablated_nodes,
                                 visiting,
                                 memo,
@@ -1543,13 +1799,19 @@ impl RelationWorkbench {
                         RelationSource::DerivedRelation
                         | RelationSource::ConvergentHigher
                         | RelationSource::Consolidated => {
+                            let tgt_root = target_node
+                                .premise_root_id
+                                .zip(target_node.premise_root)
+                                .or(branch_root);
                             let (_, _, t_dir) = self.eval_dag_rec(
                                 op.target_node_id,
                                 dual,
                                 base_scores,
                                 gates,
+                                tgt_root,
                                 active_root,
                                 root_overrides,
+                                matched_rid,
                                 ablated_nodes,
                                 visiting,
                                 memo,
@@ -1582,17 +1844,30 @@ impl RelationWorkbench {
                     let mut max_nom = 0.0f64;
                     let mut max_act = 0.0f64;
                     let mut all_survived = true;
+                    let mut all_active = true;
                     for link in &node.descent_links {
                         if !is_valid_so3(&link.rotation_to_parent) {
                             return None;
                         }
+                        let child_root = link
+                            .branch_root_id
+                            .zip(link.branch_root)
+                            .or_else(|| {
+                                self.nodes
+                                    .get(link.child_node_id)
+                                    .and_then(|c| c.premise_root_id.zip(c.premise_root))
+                            })
+                            .or_else(|| node.premise_root_id.zip(node.premise_root))
+                            .or(branch_root);
                         let Some((c_nom, c_act, c_dir)) = self.eval_dag_rec(
                             link.child_node_id,
                             dual,
                             base_scores,
                             gates,
+                            child_root,
                             active_root,
                             root_overrides,
+                            matched_rid,
                             ablated_nodes,
                             visiting,
                             memo,
@@ -1608,76 +1883,50 @@ impl RelationWorkbench {
                         if c_nom > max_nom {
                             max_nom = c_nom;
                         }
-                        if c_act > max_act {
+                        if c_act <= 0.0 {
+                            all_active = false;
+                        } else if c_act > max_act {
                             max_act = c_act;
                         }
                     }
-                    if !all_survived || (max_nom <= 0.0 && max_act <= 0.0) || norm3(sum_common) <= 1e-9 {
-                        return None;
-                    }
-                    Some((max_nom, max_act, unit3(sum_common)))
-                }
-                RelationSource::Consolidated => {
-                    // Fail-closed causal replay: re-evaluate the EXACT bound current-passage
-                    // proof witness against `active_root`, `ablated_nodes`, and frozen `dual`!
-                    // A recalled shortcut is NEVER treated as an unconditional fact!
-                    let proof = node.consolidated_proof.as_ref()?;
-                    // Explicit per-root-ID ablation or removal collapses the convergent shortcut
-                    // even when `base_scores > tau1`!
-                    if ablated_nodes.contains(&proof.root_id_a)
-                        || ablated_nodes.contains(&proof.root_id_b)
-                        || matches!(root_overrides.get(&proof.root_id_a), Some(None))
-                        || matches!(root_overrides.get(&proof.root_id_b), Some(None))
+                    // B47: Keep `nomination_weight` independent of `base_scores`, while requiring
+                    // EVERY convergent branch to be causally active (`c_act > 0.0`) so an inactive
+                    // branch can never borrow a stronger sibling branch's activation.
+                    let out_act = if all_active { max_act } else { 0.0 };
+                    if !all_survived
+                        || (max_nom <= 0.0 && out_act <= 0.0)
+                        || norm3(sum_common) <= 1e-9
                     {
                         return None;
                     }
-                    let same_atom = |a: Atom, b: Atom| -> bool {
-                        a.row == b.row
-                            && a.at == b.at
-                            && a.slot == b.slot
-                            && a.channel == b.channel
-                            && dot3(unit3(a.vector), unit3(b.vector)) >= 1.0 - 1e-6
-                    };
-                    let oa = root_overrides.get(&proof.root_id_a).copied().flatten();
-                    let ob = root_overrides.get(&proof.root_id_b).copied().flatten();
-                    let (eff_ra, eff_rb) = if oa.is_some() || ob.is_some() {
-                        (oa.or(Some(proof.root_a)), ob.or(Some(proof.root_b)))
-                    } else {
-                        match active_root {
-                            None => (None, None),
-                            Some(r) if proof.root_id_a == proof.root_id_b => (Some(r), Some(r)),
-                            Some(r) => {
-                                // Match by exact root atom identity (or unique `(row, at, slot)`),
-                                // NEVER by channel alone — two distinct roots may share a channel!
-                                let is_a = same_atom(r, proof.root_a);
-                                let is_b = same_atom(r, proof.root_b);
-                                let slot_a = r.row == proof.root_a.row
-                                    && r.at == proof.root_a.at
-                                    && r.slot == proof.root_a.slot;
-                                let slot_b = r.row == proof.root_b.row
-                                    && r.at == proof.root_b.at
-                                    && r.slot == proof.root_b.slot;
-                                if is_a && !is_b {
-                                    (Some(r), Some(proof.root_b))
-                                } else if is_b && !is_a {
-                                    (Some(proof.root_a), Some(r))
-                                } else if slot_a && !slot_b {
-                                    (Some(r), Some(proof.root_b))
-                                } else if slot_b && !slot_a {
-                                    (Some(proof.root_a), Some(r))
-                                } else {
-                                    (Some(r), Some(r))
-                                }
-                            }
-                        }
-                    };
+                    Some((max_nom, out_act, unit3(sum_common)))
+                }
+                RelationSource::Consolidated => {
+                    // Fail-closed causal replay: re-evaluate the EXACT bound current-passage
+                    // proof witness against `active_root`, `root_overrides`, `ablated_nodes`, and
+                    // frozen `dual` using the SAME per-root-ID resolution as `ConvergentHigher`!
+                    let proof = node.consolidated_proof.as_ref()?;
+                    if !matches!(proof.tree, BoundProofNode::Convergent { .. }) {
+                        return None;
+                    }
+                    let mut resolved_roots = BTreeMap::new();
+                    for (rid, r) in proof.all_roots() {
+                        let eff = Self::resolve_branch_root(
+                            Some((rid, r)),
+                            active_root,
+                            root_overrides,
+                            matched_rid,
+                            ablated_nodes,
+                        )
+                        .ok()?;
+                        resolved_roots.insert(rid, eff);
+                    }
                     self.eval_bound_proof(
                         &proof.tree,
                         dual,
                         base_scores,
                         gates,
-                        eff_ra,
-                        eff_rb,
+                        &resolved_roots,
                         false,
                         ablated_nodes,
                         checks,
@@ -1686,7 +1935,7 @@ impl RelationWorkbench {
             }
         })();
         visiting.remove(&node_id);
-        memo.insert(node_id, result);
+        memo.insert(memo_key, result);
         result
     }
 
@@ -1697,23 +1946,34 @@ impl RelationWorkbench {
         dual: &DualDynamicAttn,
         base_scores: &[f64],
         gates: [f64; 2],
-        root_a: Option<Atom>,
-        root_b: Option<Atom>,
+        resolved_roots: &BTreeMap<usize, Option<Atom>>,
         require_m1: bool,
         ablated_nodes: &BTreeSet<usize>,
         checks: &mut usize,
     ) -> Option<(f64, f64, Vector)> {
         match proof {
-            BoundProofNode::Leaf { atom_id } => {
+            BoundProofNode::Leaf { atom_id, root_id } => {
                 if ablated_nodes.contains(atom_id) {
                     return None;
                 }
                 let node = self.nodes.get(*atom_id)?;
+                // B50: A bound leaf MUST reference an Original or RereadSplit leaf node.
+                if !matches!(
+                    node.source,
+                    RelationSource::Original | RelationSource::RereadSplit
+                ) {
+                    return None;
+                }
                 let row = node.atom.row?;
                 if !require_m1 {
                     return Some((1.0, 1.0, unit3(node.atom.vector)));
                 }
-                let (z1, dir1) = if let Some(r) = root_a {
+                let rid = (*root_id)?;
+                if ablated_nodes.contains(&rid) {
+                    return None;
+                }
+                let eff_root = *resolved_roots.get(&rid)?;
+                let (z1, dir1) = if let Some(r) = eff_root {
                     *checks += 1;
                     dual.interaction(Hop::First, r.input(), node.atom.input())
                         .unwrap_or((0.0, node.atom.vector))
@@ -1722,7 +1982,7 @@ impl RelationWorkbench {
                 };
                 // When an active root IS supplied (e.g., reversed/wrong root probe), require
                 // strictly positive M1 support regardless of `base_scores`.
-                if root_a.is_some() && z1 <= 0.0 {
+                if eff_root.is_some() && z1 <= 0.0 {
                     return None;
                 }
                 let nom = if z1 > 0.0 { z1 } else { 0.0 };
@@ -1753,8 +2013,7 @@ impl RelationWorkbench {
                     dual,
                     base_scores,
                     gates,
-                    root_a,
-                    root_b,
+                    resolved_roots,
                     via_is_leaf,
                     ablated_nodes,
                     checks,
@@ -1777,8 +2036,7 @@ impl RelationWorkbench {
                     dual,
                     base_scores,
                     gates,
-                    root_a,
-                    root_b,
+                    resolved_roots,
                     false,
                     ablated_nodes,
                     checks,
@@ -1806,6 +2064,12 @@ impl RelationWorkbench {
                 branch_b,
                 rot_b,
             } => {
+                // B50: A convergence branch MUST be a derived or nested convergent proof, never a raw leaf!
+                if matches!(branch_a.as_ref(), BoundProofNode::Leaf { .. })
+                    || matches!(branch_b.as_ref(), BoundProofNode::Leaf { .. })
+                {
+                    return None;
+                }
                 if !is_valid_so3(rot_a) || !is_valid_so3(rot_b) {
                     return None;
                 }
@@ -1814,8 +2078,7 @@ impl RelationWorkbench {
                     dual,
                     base_scores,
                     gates,
-                    root_a,
-                    root_a,
+                    resolved_roots,
                     false,
                     ablated_nodes,
                     checks,
@@ -1825,8 +2088,7 @@ impl RelationWorkbench {
                     dual,
                     base_scores,
                     gates,
-                    root_b,
-                    root_b,
+                    resolved_roots,
                     false,
                     ablated_nodes,
                     checks,
@@ -1841,11 +2103,16 @@ impl RelationWorkbench {
                     return None;
                 }
                 let max_nom = nom_a.max(nom_b);
-                let max_act = act_a.max(act_b);
-                if max_nom <= 0.0 && max_act <= 0.0 {
+                // B47: Require BOTH branches causally active; an inactive branch cannot borrow the other's activation.
+                let out_act = if act_a > 0.0 && act_b > 0.0 {
+                    act_a.max(act_b)
+                } else {
+                    0.0
+                };
+                if max_nom <= 0.0 && out_act <= 0.0 {
                     return None;
                 }
-                Some((max_nom, max_act, common))
+                Some((max_nom, out_act, common))
             }
         }
     }
@@ -2069,23 +2336,31 @@ impl RelationWorkbench {
                             *all_leaves_grounded = false;
                         }
                         Some(proof) => {
+                            // Structural/geometric & M1/M2 proof re-verification (current-passage
+                            // `base_scores` causal gating is enforced in `compute_consolidated_weight`
+                            // and `evaluate_dag_node`).
                             let empty = BTreeSet::new();
                             let gates = [0.5, 0.5];
-                            let ok = self
-                                .eval_bound_proof(
-                                    &proof.tree,
-                                    dual,
-                                    &[],
-                                    gates,
-                                    Some(proof.root_a),
-                                    Some(proof.root_b),
-                                    false,
-                                    &empty,
-                                    checks,
-                                )
-                                .is_some_and(|(nom, _, dir)| {
-                                    nom > 0.0 && dot3(unit3(dir), in_u) >= DESCENT_ALIGN_MIN
-                                });
+                            let resolved_roots: BTreeMap<usize, Option<Atom>> = proof
+                                .all_roots()
+                                .into_iter()
+                                .map(|(rid, r)| (rid, Some(r)))
+                                .collect();
+                            let ok = matches!(proof.tree, BoundProofNode::Convergent { .. })
+                                && self
+                                    .eval_bound_proof(
+                                        &proof.tree,
+                                        dual,
+                                        &[],
+                                        gates,
+                                        &resolved_roots,
+                                        false,
+                                        &empty,
+                                        checks,
+                                    )
+                                    .is_some_and(|(nom, _, dir)| {
+                                        nom > 0.0 && dot3(unit3(dir), in_u) >= DESCENT_ALIGN_MIN
+                                    });
                             if !ok {
                                 *all_derivations_reverified = false;
                             }
@@ -2196,10 +2471,10 @@ impl RelationWorkbench {
                                     op.via_port_index.and_then(|idx| vn.descent_links.get(idx))
                                 })
                             {
-                                let lifted = unit3(mat3x3_mul_vec3(
+                                let lifted = lift_port_axis_to_parent(
                                     &port_link.rotation_to_parent,
-                                    unit3(op.via_input.vector),
-                                ));
+                                    op.via_input.vector,
+                                );
                                 (lifted, port_link.rotation_to_parent, vn.direction)
                             } else {
                                 *all_derivations_reverified = false;

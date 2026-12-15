@@ -2333,7 +2333,19 @@ fn evaluate_pairs(
     allow_lex: bool,
     memory: Option<(&ErrorMemory, Hop)>,
 ) -> f64 {
+    evaluate_pairs_counted(blocks, src, dst, scale, allow_lex, memory).0
+}
+
+fn evaluate_pairs_counted(
+    blocks: &BTreeMap<(usize, usize), Matrix>,
+    src: &ActiveDVec,
+    dst: &ActiveDVec,
+    scale: f64,
+    allow_lex: bool,
+    memory: Option<(&ErrorMemory, Hop)>,
+) -> (f64, usize) {
     let mut total = 0.0;
+    let mut checks = 0usize;
     for (&r, sv) in &src.channels {
         for (&c, dv) in &dst.channels {
             if !valid_dual_pair(r, c, allow_lex) {
@@ -2341,11 +2353,12 @@ fn evaluate_pairs(
             }
             if let Some(w) = blocks.get(&(r, c)) {
                 let gate = memory.and_then(|(m, h)| m.get(h, r, c));
+                checks += sv.len() * dv.len();
                 total += scale * mistakes::gated_cell(w, sv, dv, gate);
             }
         }
     }
-    total
+    (total, checks)
 }
 
 fn accum_dual_grad(
@@ -2553,6 +2566,23 @@ impl Default for DualDynamicAttn {
     }
 }
 
+/// Exact vs theoretical-upper-bound atom-pair counts recorded inside `forward_passage_counted` (B45).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ForwardPassCounts {
+    /// Actual M1 atom-pair evaluations where `(r, c)` is valid and present in `m1`.
+    pub(super) m1_checks: usize,
+    /// Actual M2 atom-pair evaluations where `alpha1[sp] > 0.0`, `sp != s`, and `(r, c)` is present.
+    pub(super) m2_checks: usize,
+    /// Dense cross-row theoretical upper bound (`|Q| * |S| + sum_i |S_i| * (|S| - |S_i|)`).
+    pub(super) theoretical_upper_bound: usize,
+}
+
+impl ForwardPassCounts {
+    pub(super) fn actual(&self) -> usize {
+        self.m1_checks + self.m2_checks
+    }
+}
+
 impl DualDynamicAttn {
     pub(super) fn new() -> Self {
         let mut m1 = BTreeMap::new();
@@ -2635,11 +2665,27 @@ impl DualDynamicAttn {
         q_vec: &ActiveDVec,
         s_vecs: &[ActiveDVec],
     ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let (y1, alpha1, z2, y2, _) = self.forward_passage_counted(base_scores, q_vec, s_vecs);
+        (y1, alpha1, z2, y2)
+    }
+
+    /// Exact forward pass returning `(y1, alpha1, z2, y2, counts)` where `counts` separates the
+    /// actual `gated_cell` atom-pair evaluations executed (respecting `alpha1[sp] <= 0.0` row
+    /// skips and absent sparse `(r, c)` blocks) from the dense cross-row theoretical upper bound.
+    pub(super) fn forward_passage_counted(
+        &self,
+        base_scores: &[f64],
+        q_vec: &ActiveDVec,
+        s_vecs: &[ActiveDVec],
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, ForwardPassCounts) {
         let n = base_scores.len();
         let mut y1 = Vec::with_capacity(n);
         let mut alpha1 = Vec::with_capacity(n);
+        let mut m1_checks = 0usize;
         for s in 0..n {
-            let z1 = self.relation_score(Hop::First, q_vec, &s_vecs[s])
+            let (rel1, c1) = self.relation_score_counted(Hop::First, q_vec, &s_vecs[s]);
+            m1_checks += c1;
+            let z1 = rel1
                 + eval_rel_order(&self.rel_m1, &q_vec.lex_seq, &s_vecs[s].lex_seq, DUAL_SCALE_L1 * 0.5);
             let v1 = base_scores[s] + z1;
             y1.push(v1);
@@ -2648,6 +2694,7 @@ impl DualDynamicAttn {
         let [g_fwd, g_bwd] = self.intent(q_vec);
         let mut z2 = vec![0.0; n];
         let mut y2 = Vec::with_capacity(n);
+        let mut m2_checks = 0usize;
         for s in 0..n {
             let mut relay = 0.0;
             for sp in 0..n {
@@ -2655,19 +2702,37 @@ impl DualDynamicAttn {
                     continue;
                 }
                 if sp < s {
-                    relay += g_fwd
-                        * alpha1[sp]
-                        * self.relation_score(Hop::Forward, &s_vecs[sp], &s_vecs[s]);
+                    let (rel2, c2) =
+                        self.relation_score_counted(Hop::Forward, &s_vecs[sp], &s_vecs[s]);
+                    m2_checks += c2;
+                    relay += g_fwd * alpha1[sp] * rel2;
                 } else {
-                    relay += g_bwd
-                        * alpha1[sp]
-                        * self.relation_score(Hop::Backward, &s_vecs[sp], &s_vecs[s]);
+                    let (rel2, c2) =
+                        self.relation_score_counted(Hop::Backward, &s_vecs[sp], &s_vecs[s]);
+                    m2_checks += c2;
+                    relay += g_bwd * alpha1[sp] * rel2;
                 }
             }
             z2[s] = relay;
             y2.push(y1[s] + relay);
         }
-        (y1, alpha1, z2, y2)
+        let q_atoms: usize = q_vec.channels.values().map(Vec::len).sum();
+        let s_counts: Vec<usize> = s_vecs[..n]
+            .iter()
+            .map(|s| s.channels.values().map(Vec::len).sum())
+            .collect();
+        let total_s: usize = s_counts.iter().sum();
+        let m1_upper = q_atoms * total_s;
+        let m2_upper: usize = s_counts
+            .iter()
+            .map(|&c| c * total_s.saturating_sub(c))
+            .sum();
+        let counts = ForwardPassCounts {
+            m1_checks,
+            m2_checks,
+            theoretical_upper_bound: m1_upper + m2_upper,
+        };
+        (y1, alpha1, z2, y2, counts)
     }
 
     /// Exact 3D ball-envelope folded decision pass for `--audit` verification:

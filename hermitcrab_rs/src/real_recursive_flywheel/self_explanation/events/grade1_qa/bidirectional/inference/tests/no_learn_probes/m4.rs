@@ -1,0 +1,507 @@
+//! Fixed-fixture M4. All observers run after inference; no teacher feedback or book opening.
+use super::*;
+use consolidate::ConsolidatedBank as Bank;
+use explore::ExplorationReport as Run;
+
+const BASE: [f64; 4] = [0.20, 0.20, 0.10, 0.20];
+const THIRD: [&str; 4] = ["火起。", "烟起。", "汇点。", "余句。"];
+
+// B47 geometry, with explicit single-factor interventions on the third passage.
+#[derive(Clone, Copy, Default)]
+struct Change {
+    same_site: bool,
+    pv: bool,
+    missing: bool,
+    feedback: bool,
+    remove_root: bool,
+    swap_vias: bool,
+    flip_first: bool,
+    basis: [Matrix; 8],
+}
+
+fn control() -> Change {
+    Change { basis: [ID3; 8], ..Change::default() }
+}
+
+fn mv(m: Matrix, v: Vector) -> Vector {
+    m.map(|row| dot3(row, v))
+}
+
+// u^T W v: transform each endpoint separately, W' = R_src W R_dst^T.
+fn block(u: Vector, v: Vector, gain: f64) -> Matrix {
+    u.map(|a| scale3(v, a * gain))
+}
+
+struct Case {
+    text: Vec<String>,
+    reader: Reader,
+    cycle: Loop,
+    graph: Graph,
+    opening: blocks::Opening,
+    model: Model,
+    query: ActiveDVec,
+    rows: Vec<ActiveDVec>,
+    atoms: Vec<Atom>,
+    before: Vec<f64>,
+}
+
+type Output = (Vec<bool>, Run, Report);
+
+impl Case {
+    fn new(lines: &[&str; 4], gain: f64, change: Change) -> Result<Self> {
+        let rot = |ch: usize, v| mv(change.basis[ch], v);
+        let mut d = empty_dual();
+        d.m1.insert((1, 2), block(rot(1, X), rot(2, X), 9.));
+        d.m1.insert((1, 3), block(rot(1, X), rot(3, Y), 6.));
+        d.m2.insert((2, 6), block(rot(2, X), rot(6, X), gain));
+        d.m2.insert((3, 7), block(rot(3, Y), rot(7, Y), gain));
+        let row = usize::from(!change.same_site);
+        let mut atoms = vec![
+            Atom { row: None, at: 0, slot: 11000, channel: 1, vector: rot(1, X) },
+            Atom { row: Some(0), at: 0, slot: 11001, channel: 2, vector: rot(2, X) },
+            Atom { row: Some(row), at: 0, slot: 11002, channel: 3, vector: rot(3, Y) },
+            Atom { row: Some(2), at: 0, slot: 11004, channel: 6, vector: rot(6, X) },
+            Atom { row: Some(2), at: 0, slot: 11005, channel: 7, vector: rot(7, Y) },
+        ];
+        if change.flip_first {
+            atoms[1].vector = scale3(atoms[1].vector, -1.);
+        }
+        if change.swap_vias {
+            atoms[1].row = Some(1);
+            atoms[2].row = Some(0);
+        }
+        if change.remove_root {
+            atoms.remove(0);
+        }
+        let mut opening = blocks::Opening::empty_static();
+        if change.pv {
+            opening.meta.insert(11001, blocks::RoomInfo {
+                slot: 11001, label: "PV#A".into(), dim: "c".into(),
+                members: vec!["根".into(), "火".into()],
+            });
+            let room = static_qk_room("PV#A", &[("根", X), ("火", scale3(X, -1.))]);
+            opening.qk_rooms.push((11001, room));
+        }
+        let (text, reader, cycle, mut graph, qe, mut model, query, rows) =
+            static_fixture(lines, "根？", &[], &d, Some(&opening), &atoms, true)?;
+        for (slot, v, r) in [(11051, X, 0), (11052, Y, row)] {
+            graph.rows[0][0].grounded.push((slot, v));
+            graph.rows[r][qe + 1].grounded.push((slot, v));
+        }
+        for (slot, v, r) in [(11054, X, 0), (11055, Y, row)] {
+            if !(change.missing && slot == 11054) {
+                graph.rows[r][qe + 1].grounded.push((slot, v));
+                graph.rows[2][qe + 1].grounded.push((slot, v));
+            }
+        }
+        if change.feedback {
+            model.ports.m1.insert((2, 13), block(rot(1, X), rot(6, X), 25.));
+        }
+        let before = d.forward_passage(&BASE, &query, &rows).3;
+        Ok(Self { text, reader, cycle, graph, opening, model, query, rows, atoms, before })
+    }
+
+    fn run(&self, bank: &Bank, real_scores: bool) -> Result<Output> {
+        let before = if real_scores { &self.before[..] } else { &BASE };
+        explore::run_exploration_with_budget(
+            &self.cycle, &self.reader, &self.text, "根？", &self.graph, Some(&self.opening),
+            &BASE, &self.query, &self.rows, before, &self.atoms, &[false; 4], &self.model,
+            bank, 8, false, &mut reread::Stats::default(),
+        )
+    }
+}
+
+fn two_passages(gain: f64, real_scores: bool) -> Result<Bank> {
+    let mut witnesses = Vec::new();
+    for (title, lines) in [
+        ("篇一", ["甲起。", "丙起。", "合点。", "空句。"]),
+        ("篇二", ["风起。", "云起。", "聚点。", "闲句。"]),
+    ] {
+        let case = Case::new(&lines, gain, control())?;
+        let (_, rep, _) = case.run(&Bank::default(), real_scores)?;
+        let k = rep.higher_relations.iter().find(|h| h.status == explore::HigherStatus::Verified).unwrap();
+        witnesses.push(consolidate::LearningWitness::from_higher_with_workbench(
+            title, k, &rep.workbench.nodes,
+        ).unwrap());
+    }
+    let bank = Bank::consolidate(&witnesses);
+    assert_eq!(bank.len(), 1);
+    Ok(bank)
+}
+
+// Observer consumes immutable outputs only. Serialization is a snapshot, not a replay.
+fn observe(out: &Output) -> serde_json::Value {
+    let (answer, rep, messages) = out;
+    json!({
+        "answer": answer,
+        "before": rep.before,
+        "after": rep.after,
+        "paths": rep.verified_paths,
+        "higher": rep.higher_relations,
+        "hits": rep.consolidated_hits,
+        "nodes": rep.workbench.nodes,
+        "messages": messages,
+        "falsified": rep.falsified_edges_count,
+        "suspended": rep.suspended_edges_count,
+        "checks": rep.total_actual_checks,
+        "termination": format!("{:?}", rep.termination),
+    })
+}
+
+
+// Ordered structural comparison: reports the first differing recorded stage,
+// not a claim of causal identification. Numeric coordinates are intentionally
+// excluded because legitimate SO(3) basis changes rotate them.
+fn first_divergence(a: &Output, b: &Output) -> Option<&'static str> {
+    let identity = |r: &Run| r.verified_paths.iter().map(|p| {
+        (p.root_id, p.via_id, p.target_id, p.via.row, p.target.row,
+         p.root.channel, p.via.channel, p.target.channel)
+    }).collect::<Vec<_>>();
+    if identity(&a.1) != identity(&b.1) { return Some("verified_paths"); }
+    if a.1.descent_verified_total != b.1.descent_verified_total { return Some("higher_verdict"); }
+    if a.2.messages.len() != b.2.messages.len() { return Some("messages"); }
+    if a.0 != b.0 { return Some("answer"); }
+    None
+}
+
+
+// Test-only export of actual fixture state and real exploration outputs.
+// This does not modify the production workbench, and never opens a Reader.
+#[test]
+fn m4_actual_equations_and_interventions() -> Result<()> {
+    let plain = Case::new(&THIRD, 8., control())?;
+    let original = plain.run(&Bank::default(), false)?;
+    let captured = observe(&original);
+    let again = plain.run(&Bank::default(), false)?;
+    assert_eq!(captured, observe(&again), "re-running with observer changed output");
+
+    let root = plain.atoms[0];
+    let via = plain.atoms[1];
+    let target = plain.atoms[3];
+    let dual = plain.cycle.dual.as_ref().unwrap();
+    let first = dual.interaction(Hop::First, root.input(), via.input());
+    let relay = dual.interaction(Hop::Forward, via.input(), target.input());
+    let gate = dual.intent(&plain.query);
+    let m1 = *dual.m1.get(&(root.channel, via.channel)).unwrap();
+    let m2 = *dual.m2.get(&(via.channel, target.channel)).unwrap();
+    assert!(first.is_some() && relay.is_some());
+    let bilinear_first = dot3(root.vector, mv(m1, via.vector));
+    let bilinear_relay = dot3(via.vector, mv(m2, target.vector));
+    assert!((bilinear_first - 9.).abs() < 1e-10);
+    assert!((bilinear_relay - 8.).abs() < 1e-10);
+
+    let mut reverse = control();
+    reverse.flip_first = true;
+    let flipped = Case::new(&THIRD, 8., reverse)?;
+    let flipped_result = flipped.run(&Bank::default(), false)?;
+    let opposite = flipped.cycle.dual.as_ref().unwrap().interaction(
+        Hop::First, flipped.atoms[0].input(), flipped.atoms[1].input(),
+    );
+    assert!(opposite.is_none());
+    assert_eq!(flipped_result.1.verified_paths.len(), 1);
+
+    let mut without = control();
+    without.remove_root = true;
+    let no_root = Case::new(&THIRD, 8., without)?;
+    let no_root_result = no_root.run(&Bank::default(), false)?;
+    assert!(no_root_result.1.verified_paths.is_empty());
+
+    // A corruption of the actual M2 relation block is not a coordinate-bridge
+    // intervention. It is kept separate, to avoid claiming an untested bridge.
+    let mut broken = Case::new(&THIRD, 8., control())?;
+    let bad = broken.cycle.dual.as_mut().unwrap().m2.get_mut(&(2, 6)).unwrap();
+    for row in bad.iter_mut() {
+        for value in row.iter_mut() {
+            *value = -*value;
+        }
+    }
+    let broken_result = broken.run(&Bank::default(), false)?;
+    let broken_relay = broken.cycle.dual.as_ref().unwrap().interaction(
+        Hop::Forward, broken.atoms[1].input(), broken.atoms[3].input(),
+    );
+    assert!(broken_relay.is_none());
+
+    let trace = json!({
+        "description": "single-root, two-branch fixture; post-run immutable snapshot",
+        "atoms": plain.atoms,
+        "root_to_via_m1": m1,
+        "via_to_target_m2": m2,
+        "raw_bilinear": [bilinear_first, bilinear_relay],
+        "interaction_first": first,
+        "interaction_relay": relay,
+        "intent_gate": gate,
+        "baseline": captured,
+        "flip_via": observe(&flipped_result),
+        "remove_root": observe(&no_root_result),
+        "negate_m2_block": observe(&broken_result),
+    });
+    println!("M4_EQUATION_TRACE={}", serde_json::to_string(&trace)?);
+    println!("M4_EQUATION_SUMMARY raw={bilinear_first}/{bilinear_relay} gate={gate:?} paths={}/{}/{}/{} checks={}/{}",
+        original.1.verified_paths.len(), flipped_result.1.verified_paths.len(),
+        no_root_result.1.verified_paths.len(), broken_result.1.verified_paths.len(),
+        original.1.total_actual_checks, again.1.total_actual_checks);
+    Ok(())
+}
+
+#[test]
+fn b51_feedback_equivalence() -> Result<()> {
+    let bank = two_passages(0.001, true)?;
+    for enabled in [false, true] {
+        let mut opts = control();
+        opts.feedback = enabled;
+        let c = Case::new(&THIRD, 0.001, opts)?;
+        let plain = c.run(&Bank::default(), true)?;
+        let recalled = c.run(&bank, true)?;
+        let before = observe(&plain);
+        let other = observe(&recalled);
+        assert_eq!(serde_json::to_value(&plain.0)?, before["answer"]);
+        assert_eq!(serde_json::to_value(&recalled.0)?, other["answer"]);
+        assert_eq!(recalled.1.consolidated_hits.len(), 1);
+        assert_eq!(recalled.2.messages.len(), plain.2.messages.len());
+        assert_eq!(recalled.0, plain.0, "feedback={enabled}");
+        for (a, b) in plain.2.after.iter().zip(&recalled.2.after) {
+            assert!((a - b).abs() < 1e-10, "feedback={enabled} plain={a} recalled={b}");
+        }
+        println!("B51 feedback={enabled} plain={:?} recalled={:?} messages={}/{} before={:?} after={:?}/{:?}",
+            plain.0, recalled.0, plain.2.messages.len(), recalled.2.messages.len(),
+            c.before, plain.2.after, recalled.2.after);
+    }
+    // Revocation control: revoking the consolidated node before finalization drops its messages.
+    let mut opts = control();
+    opts.feedback = true;
+    let c = Case::new(&THIRD, 0.001, opts)?;
+    let dual = c.cycle.dual.as_ref().unwrap();
+    let mut st = explore::start_exploration(dual, &c.graph, &BASE, &c.query, &c.rows, &c.atoms, &bank);
+    let cid = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap().id;
+    let (_, _, rep_before_rev) = explore::finalize_exploration(
+        &st, &c.cycle, &c.reader, &c.text, "根？", &c.graph, &BASE, &c.query, &c.rows,
+        &c.before, &c.atoms, &[false; 4], &c.model, false, &mut reread::Stats::default(),
+    )?;
+    assert_eq!(rep_before_rev.messages.len(), 2);
+    st.revoke_consolidated(cid);
+    let (_, _, rep_after_rev) = explore::finalize_exploration(
+        &st, &c.cycle, &c.reader, &c.text, "根？", &c.graph, &BASE, &c.query, &c.rows,
+        &c.before, &c.atoms, &[false; 4], &c.model, false, &mut reread::Stats::default(),
+    )?;
+    assert_eq!(rep_after_rev.messages.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn b52_condition_checks_enforced() -> Result<()> {
+    let bank = two_passages(8., false)?;
+    for mode in 0..4 {
+        let mut opts = control();
+        opts.same_site = mode == 1;
+        opts.pv = mode == 2;
+        opts.missing = mode == 3;
+        let c = Case::new(&THIRD, 8., opts)?;
+        let plain = c.run(&Bank::default(), false)?;
+        let recalled = c.run(&bank, false)?;
+        match mode {
+            0 => {
+                assert_eq!(plain.1.descent_verified_total, 1);
+                assert_eq!(recalled.1.consolidated_hits.len(), 1);
+                assert_eq!(recalled.2.messages.len(), plain.2.messages.len());
+            }
+            1 => {
+                assert_eq!(plain.1.descent_verified_total, 0);
+                assert!(recalled.1.consolidated_hits.is_empty(), "same-site must not take over");
+                assert_eq!(recalled.1.descent_verified_total, 0);
+            }
+            2 => {
+                assert!(plain.1.falsified_edges_count > 0);
+                assert!(recalled.1.consolidated_hits.is_empty(), "PV# conflict must not take over");
+                assert_eq!(recalled.1.falsified_edges_count, plain.1.falsified_edges_count);
+            }
+            3 => {
+                assert!(plain.1.suspended_edges_count > 0);
+                assert!(recalled.1.consolidated_hits.is_empty(), "missing binding must not take over");
+                assert_eq!(recalled.1.suspended_edges_count, plain.1.suspended_edges_count);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(recalled.0, plain.0, "mode={mode}");
+        println!("B52 mode={mode} verified={} falsified={}/{} suspended={}/{} hits={}",
+            plain.1.descent_verified_total,
+            plain.1.falsified_edges_count, recalled.1.falsified_edges_count,
+            plain.1.suspended_edges_count, recalled.1.suspended_edges_count,
+            recalled.1.consolidated_hits.len());
+    }
+    Ok(())
+}
+
+pub(super) struct Nested<'a> {
+    pub text: &'a [String],
+    pub reader: &'a Reader,
+    pub cycle: &'a Loop,
+    pub graph: &'a Graph,
+    pub model: &'a Model,
+    pub query: &'a ActiveDVec,
+    pub rows: &'a [ActiveDVec],
+    pub base: &'a [f64; 6],
+    pub atoms: &'a [Atom],
+    pub bank: &'a Bank,
+}
+
+#[test]
+fn b53_nested_recall_active_root() -> Result<()> {
+    b48_cases(|c| {
+        let run = |bank: &Bank| explore::run_exploration_with_budget(
+            c.cycle, c.reader, c.text, "根？", c.graph, None, c.base, c.query, c.rows,
+            c.base, c.atoms, &[false; 6], c.model, bank, 10, false,
+            &mut reread::Stats::default(),
+        );
+        let (_, plain, _) = run(&Bank::default())?;
+        let (_, recalled, _) = run(c.bank)?;
+        let roots = |r: &Run| r.verified_paths.iter()
+            .filter(|p| p.via.channel == 8 && p.target.channel == 10)
+            .map(|p| (p.root_id, p.root.channel)).collect::<Vec<_>>();
+        let original = roots(&plain);
+        let shortcut = roots(&recalled);
+        let dual = c.atoms.len() == 10;
+        assert!(!original.is_empty() && !shortcut.is_empty(), "original={original:?} shortcut={shortcut:?}");
+        assert_eq!(shortcut, original, "dual={dual} active root must match empty bank");
+        if dual {
+            assert_eq!(shortcut[0].0, 9);
+            let dual_attn = c.cycle.dual.as_ref().unwrap();
+            let st = explore::start_exploration(
+                dual_attn, c.graph, c.base, c.query, c.rows, c.atoms, c.bank,
+            );
+            let cons = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap();
+            let port8 = cons.descent_links.iter().find(|l| l.local_channel == 8).unwrap();
+            let tgt10 = c.atoms.iter().position(|a| a.channel == 10).unwrap();
+            let excl0 = BTreeSet::from([(0usize, cons.id, Some(port8.child_node_id), tgt10)]);
+            let excl9 = BTreeSet::from([(9usize, cons.id, Some(port8.child_node_id), tgt10)]);
+            let rp0 = explore::propose_from_workbench(dual_attn, c.query, &st.wb, &excl0);
+            let rp9 = explore::propose_from_workbench(dual_attn, c.query, &st.wb, &excl9);
+            assert!(rp0.proposals.iter().any(|p| p.via.channel == 8 && p.target.channel == 10));
+            assert!(!rp9.proposals.iter().any(|p| p.via.channel == 8 && p.target.channel == 10));
+        }
+        println!("B53 dual={dual} original={original:?} shortcut={shortcut:?}");
+        Ok(())
+    })
+}
+
+#[test]
+fn m4_trace_counterfactual_and_change_of_basis() -> Result<()> {
+    let reference = Case::new(&THIRD, 8., control())?.run(&Bank::default(), false)?;
+    let snap = observe(&reference);
+    assert_eq!(snap, observe(&reference), "observation must not mutate output");
+    let mut removed = control();
+    removed.remove_root = true;
+    let rootless = Case::new(&THIRD, 8., removed)?.run(&Bank::default(), false)?;
+    assert!(rootless.1.verified_paths.len() < reference.1.verified_paths.len());
+    let mut swapped = control();
+    swapped.swap_vias = true;
+    let changed = Case::new(&THIRD, 8., swapped)?.run(&Bank::default(), false)?;
+    println!("M4 paths baseline={} no_root={} swapped={} baseline_nodes={} swapped_nodes={}",
+        reference.1.verified_paths.len(), rootless.1.verified_paths.len(),
+        changed.1.verified_paths.len(), reference.1.workbench.nodes.len(), changed.1.workbench.nodes.len());
+    assert_ne!(observe(&reference)["paths"], observe(&changed)["paths"]);
+    // Distinct SO(3) bases per channel; gates with lexical weights remain fixed.
+    let rz: Matrix = [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]];
+    let ry: Matrix = [[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]];
+    let mut rotated = control();
+    rotated.basis[1] = rz;
+    rotated.basis[2] = ry;
+    rotated.basis[3] = rz;
+    rotated.basis[6] = ry;
+    let transformed = Case::new(&THIRD, 8., rotated)?.run(&Bank::default(), false)?;
+    println!("M4 basis paths={}/{} higher={}/{} answer={:?}/{:?}",
+        reference.1.verified_paths.len(), transformed.1.verified_paths.len(),
+        reference.1.descent_verified_total, transformed.1.descent_verified_total,
+        reference.0, transformed.0);
+
+    assert_eq!(first_divergence(&reference, &rootless), Some("verified_paths"));
+    assert_eq!(first_divergence(&reference, &changed), Some("verified_paths"));
+    assert_eq!(first_divergence(&reference, &transformed), None);
+    for (a, b) in reference.1.before.iter().zip(&transformed.1.before) {
+        assert!((a - b).abs() < 1e-10);
+    }
+    for (a, b) in reference.1.after.iter().zip(&transformed.1.after) {
+        assert!((a - b).abs() < 1e-10);
+    }
+    // A direction is a vector, not a fact: reorientation of just one operand
+    // without changing the relation block is an intervention, not a basis change.
+    let mut polarity = control();
+    polarity.flip_first = true;
+    let opposite = Case::new(&THIRD, 8., polarity)?.run(&Bank::default(), false)?;
+    println!("M4 polarity paths={} first={:?}", opposite.1.verified_paths.len(),
+        first_divergence(&reference, &opposite));
+    assert_eq!(first_divergence(&reference, &opposite), Some("verified_paths"));
+    Ok(())
+}
+
+#[test]
+fn b55_b56_b58_static_guards() -> Result<()> {
+    // B56: DerivedRelation slot base must be strictly disjoint from A# (`30_000..40_000`).
+    assert_ne!(workbench::DERIVED_GROUND_BASE, chunks::ABSTRACT_GROUND_BASE);
+    assert!(chunks::is_abstract_slot(chunks::ABSTRACT_GROUND_BASE));
+    assert!(!chunks::is_abstract_slot(workbench::DERIVED_GROUND_BASE));
+    assert!(!chunks::is_abstract_slot(explore::HIGHER_GROUND_BASE));
+
+    // B58: `A#` (`30_000`) alone must NOT forge shared-room physical evidence (1-hop, 2-hop, or
+    // consolidated bound-edge re-verification), whereas a concrete `10_000+` binding does.
+    let mut d = empty_dual();
+    d.m1.insert((1, 2), [scale3(X, 6.0), [0.; 3], [0.; 3]]);
+    d.m2.insert((2, 3), [scale3(X, 6.0), [0.; 3], [0.; 3]]);
+    let a_slot = chunks::ABSTRACT_GROUND_BASE + 2;
+    let atoms_abs = [
+        Atom { row: None, at: 0, slot: 10_801, channel: 1, vector: X },
+        Atom { row: Some(0), at: 0, slot: 10_802, channel: 2, vector: X },
+        Atom { row: Some(1), at: 0, slot: 10_803, channel: 3, vector: X },
+    ];
+    let (tx, rd, cy, mut g, qe, mm, qv, sv) =
+        static_fixture(&["甲起。", "乙终。"], "根？", &[], &d, None, &atoms_abs, true)?;
+    g.rows[0][0].grounded.push((a_slot, X));
+    g.rows[0][qe + 1].grounded.push((a_slot, X));
+    g.rows[1][qe + 1].grounded.push((a_slot, X));
+    let empty_qk = BTreeMap::new();
+    let (ok_abs, _) = reread::verify_bound_edge_no_split(
+        &g, &empty_qk, 0, a_slot, 0, 0, a_slot, false, 1, 0, a_slot, X, X,
+    );
+    assert!(!ok_abs, "abstract A# slot alone must not verify a bound edge");
+    let mut rs = reread::Stats::default();
+    let (_, rep_abs, _) = explore::run_exploration_with_budget(
+        &cy, &rd, &tx, "根？", &g, None, &[0.2, 0.2], &qv, &sv, &[0.2, 0.2],
+        &atoms_abs, &[false, false], &mm, &Bank::default(), 4, false, &mut rs,
+    )?;
+    assert!(rep_abs.verified_paths.is_empty(), "A#-only fixture must verify 0 paths: {:?}", rep_abs.verified_paths);
+
+    // Adding concrete shared bindings (not in A#) allows the exact same 2-hop chain to verify.
+    g.rows[0][0].grounded.push((10_850, X));
+    g.rows[0][qe + 1].grounded.push((10_850, X));
+    g.rows[0][qe + 1].grounded.push((10_851, X));
+    g.rows[1][qe + 1].grounded.push((10_851, X));
+    let (ok_conc, _) = reread::verify_bound_edge_no_split(
+        &g, &empty_qk, 0, 10_801, 0, 0, 10_802, false, 1, 0, 10_803, X, X,
+    );
+    assert!(ok_conc, "concrete shared bindings must verify the bound edge");
+
+    // B55: Stronger 1-hop `first` must NOT preempt a 2-hop proposal with smaller `first*gate*relay`.
+    let mut d55 = empty_dual();
+    d55.m1.insert((1, 4), [scale3(X, 10.0), [0.; 3], [0.; 3]]); // dead-end strong 1-hop
+    d55.m1.insert((1, 2), [scale3(X, 1.0), [0.; 3], [0.; 3]]);  // weaker 2-hop start
+    d55.m2.insert((2, 3), [scale3(X, 1.0), [0.; 3], [0.; 3]]);  // 2-hop relay
+    let atoms_55 = [
+        Atom { row: None, at: 0, slot: 10_801, channel: 1, vector: X },
+        Atom { row: Some(0), at: 0, slot: 10_804, channel: 4, vector: X },
+        Atom { row: Some(1), at: 0, slot: 10_802, channel: 2, vector: X },
+        Atom { row: Some(2), at: 0, slot: 10_803, channel: 3, vector: X },
+    ];
+    let (tx2, rd2, cy2, mut g2, qe2, mm2, qv2, sv2) =
+        static_fixture(&["直。", "中。", "终。"], "根？", &[], &d55, None, &atoms_55, true)?;
+    g2.rows[0][0].grounded.extend([(10_860, X), (10_861, X)]);
+    g2.rows[0][qe2 + 1].grounded.push((10_860, X));
+    g2.rows[1][qe2 + 1].grounded.extend([(10_861, X), (10_862, X)]);
+    g2.rows[2][qe2 + 1].grounded.push((10_862, X));
+    let (_, rep_55, _) = explore::run_exploration_with_budget(
+        &cy2, &rd2, &tx2, "根？", &g2, None, &[0.2, 0.2, 0.2], &qv2, &sv2, &[0.2, 0.2, 0.2],
+        &atoms_55, &[false, false, false], &mm2, &Bank::default(), 1, false, &mut rs,
+    )?;
+    assert_eq!(rep_55.verified_paths.len(), 1);
+    assert!(!rep_55.verified_paths[0].is_direct_hop, "round 1 must not be starved by 1-hop hit");
+    assert_eq!(rep_55.verified_paths[0].target_id, 3);
+    Ok(())
+}

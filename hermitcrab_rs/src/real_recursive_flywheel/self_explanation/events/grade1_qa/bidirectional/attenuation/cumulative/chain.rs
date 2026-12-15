@@ -587,7 +587,11 @@ fn trace(r: &Reader, text: &[String], q: &str, attempt: &Attempt) -> Result<Valu
     } else {
         dual.audit_pairs(&main.1, &main.2, &pre.alpha, false)
     };
-    let repeated = c.answer(r, text, q, &mut Cost::default())?;
+    let mut rep_cost = Cost::default();
+    let repeated = c.answer(r, text, q, &mut rep_cost)?;
+    if rep_cost.paused.is_some() {
+        return Err(format!("unexpected paused exploration on repeat {q}").into());
+    }
     assert_eq!(repeated, attempt.answer, "read-only repeat {q}");
     Ok(
         json!({"text":text,"coarse":pre,"candidate":post,"final":actual,"disputed":disputed,

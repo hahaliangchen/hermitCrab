@@ -709,7 +709,12 @@ impl Book {
 
         // Compute branch-level shared stems across V-conflicting branches.
         let mut excluded_in_branch: Vec<BTreeSet<String>> = vec![BTreeSet::new(); branches.len()];
+        let mut rival_count: Vec<usize> = vec![0; branches.len()];
+        let mut rival_word_hits: Vec<BTreeMap<String, usize>> =
+            vec![BTreeMap::new(); branches.len()];
         for &(a, b) in &conflict_branch_pairs {
+            rival_count[a] += 1;
+            rival_count[b] += 1;
             let wa: BTreeSet<&String> = branches[a]
                 .iter()
                 .flat_map(|&si| sent_words[si].iter())
@@ -721,6 +726,8 @@ impl Book {
             for w in wa.intersection(&wb) {
                 excluded_in_branch[a].insert((*w).clone());
                 excluded_in_branch[b].insert((*w).clone());
+                *rival_word_hits[a].entry((*w).clone()).or_insert(0) += 1;
+                *rival_word_hits[b].entry((*w).clone()).or_insert(0) += 1;
             }
         }
 
@@ -747,6 +754,33 @@ impl Book {
                 }
                 if !seq.is_empty() {
                     clauses.push(seq);
+                }
+            }
+            // B58: On factorial V-conflict grids (e.g. 2x2 person x action), a branch conflicts
+            // along multiple axes so the union of pairwise overlaps wipes out every distinctive
+            // word. Fall back to stripping only stems shared with ALL conflicting rivals.
+            if members.len() < 2 && rival_count[b_idx] >= 2 {
+                clauses.clear();
+                members.clear();
+                let rc = rival_count[b_idx];
+                for &s_idx in bs {
+                    let mut seq = Vec::new();
+                    for w in &sent_words[s_idx] {
+                        let shared_with_all =
+                            rival_word_hits[b_idx].get(w).copied().unwrap_or(0) >= rc;
+                        if !is_distinctive(w) || shared_with_all {
+                            continue;
+                        }
+                        if !seq.contains(w) {
+                            seq.push(w.clone());
+                        }
+                        if !members.contains(w) {
+                            members.push(w.clone());
+                        }
+                    }
+                    if !seq.is_empty() {
+                        clauses.push(seq);
+                    }
                 }
             }
             if members.len() < 2 {

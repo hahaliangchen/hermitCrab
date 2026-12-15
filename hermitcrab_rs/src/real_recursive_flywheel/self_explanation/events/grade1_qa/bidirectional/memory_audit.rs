@@ -340,12 +340,17 @@ fn trace_primer_oov() -> Result<()> {
             let graph = Graph::new(&reader, passage, &q)?;
             let mut opened = reader.open(passage);
             let event = enc.opened(&q, false, opened.as_ref());
+            let mut audit_cost = Cost::default();
             let selected = reader.cycle.as_ref().unwrap().answer(
                 &reader,
                 passage,
                 &q,
-                &mut Cost::default(),
+                &mut audit_cost,
             )?;
+            if audit_cost.paused.is_some() {
+                println!("生词核查 {q} 暂停(未完成)");
+                continue;
+            }
             let width = event.len();
             assert!(event
                 .iter()

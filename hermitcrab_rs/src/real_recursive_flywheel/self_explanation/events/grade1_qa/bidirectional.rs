@@ -359,9 +359,46 @@ impl Demand<'_> {
     }
 }
 
+/// Preserved checkpoint returned when directed exploration pauses at `TerminationReason::BudgetReached`
+/// (B41 / R6). Passed back to `Loop::resume_answer` to continue directly from the saved
+/// `ExplorationState` without reopening the passage or restarting from initial atoms.
+pub(super) struct PausedAnswer {
+    text: Vec<String>,
+    question: String,
+    opening: Option<blocks::Opening>,
+    graph: Graph,
+    base_scores: Vec<f64>,
+    q_vec: independent::ActiveDVec,
+    s_vecs: Vec<independent::ActiveDVec>,
+    y2: Vec<f64>,
+    atoms: Vec<inference::Atom>,
+    disputed: Vec<bool>,
+    state: Box<inference::explore::ExplorationState>,
+}
+
+impl PausedAnswer {
+    #[cfg(test)]
+    fn state(&self) -> &inference::explore::ExplorationState {
+        &self.state
+    }
+}
+
+/// Explicit outcome of `Loop::answer_resumable` / `Loop::resume_answer` distinguishing natural
+/// completion from a compute-budget pause (`BudgetReached`).
+pub(super) enum AnswerOutcome {
+    Completed(String),
+    Paused {
+        partial: String,
+        checkpoint: Box<PausedAnswer>,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Cost {
     pub(super) route: Option<assembly::Trace>,
+    /// Populated when compatibility `Loop::answer` pauses at `BudgetReached` so the caller never
+    /// silently loses the resumable checkpoint (cleared at the start of every call).
+    pub(super) paused: Option<Box<PausedAnswer>>,
     dual_rows: [usize; 3],
     pub(super) capture: bool,
     pub(super) draft: Option<(Vec<bool>, Vec<bool>)>,
@@ -1296,6 +1333,9 @@ impl Loop {
         Ok((bits, accepted))
     }
 
+    /// Compatibility wrapper delegating to `answer_resumable` with `DEFAULT_MAX_EXPLORE_ROUNDS`.
+    /// When directed exploration pauses at `BudgetReached`, saves the resumable `PausedAnswer`
+    /// into `cost.paused` (rather than discarding it) and returns the non-final partial snapshot.
     pub(super) fn answer(
         &self,
         reader: &Reader,
@@ -1303,6 +1343,153 @@ impl Loop {
         q: &str,
         cost: &mut Cost,
     ) -> Result<String> {
+        match self.answer_resumable(reader, text, q, None, cost)? {
+            AnswerOutcome::Completed(answer) => Ok(answer),
+            AnswerOutcome::Paused {
+                partial,
+                checkpoint,
+            } => {
+                cost.paused = Some(checkpoint);
+                Ok(partial)
+            }
+        }
+    }
+
+    /// Resume a paused directed-exploration answer directly from its saved `PausedAnswer`
+    /// checkpoint for up to `extra_rounds` additional rounds without re-opening or restarting.
+    pub(super) fn resume_answer(
+        &self,
+        reader: &Reader,
+        mut checkpoint: PausedAnswer,
+        extra_rounds: usize,
+        cost: &mut Cost,
+    ) -> Result<AnswerOutcome> {
+        cost.paused = None;
+        cost.draft = None;
+        cost.control = None;
+        let model = reader
+            .inference
+            .as_ref()
+            .ok_or("need inference model to resume paused answer")?;
+        inference::explore::resume_exploration(
+            &mut checkpoint.state,
+            self,
+            reader,
+            &checkpoint.text,
+            &checkpoint.question,
+            &checkpoint.graph,
+            checkpoint.opening.as_ref(),
+            &checkpoint.base_scores,
+            extra_rounds,
+            &mut cost.close,
+        )?;
+        let (accepted_bits, exp_report, v_report) = inference::explore::finalize_exploration(
+            &checkpoint.state,
+            self,
+            reader,
+            &checkpoint.text,
+            &checkpoint.question,
+            &checkpoint.graph,
+            &checkpoint.base_scores,
+            &checkpoint.q_vec,
+            &checkpoint.s_vecs,
+            &checkpoint.y2,
+            &checkpoint.atoms,
+            &checkpoint.disputed,
+            model,
+            self.before.is_some(),
+            &mut cost.close,
+        )?;
+        let is_paused =
+            exp_report.termination == inference::explore::TerminationReason::BudgetReached;
+        let mut trace = assembly::resolve_with_inference(
+            &checkpoint.graph,
+            checkpoint.opening.as_ref(),
+            Some(v_report),
+        );
+        trace.exploration = Some(exp_report);
+        let render = |bits: &[bool]| -> String {
+            checkpoint
+                .text
+                .iter()
+                .zip(bits)
+                .filter_map(|(s, &yes)| yes.then_some(s.as_str()))
+                .collect()
+        };
+        if is_paused {
+            let partial = render(&accepted_bits);
+            if reader.verbose {
+                println!(
+                    "关系装配轨迹(暂停) {} {}",
+                    checkpoint.question,
+                    serde_json::to_string(&trace)?
+                );
+            }
+            cost.route = Some(trace);
+            return Ok(AnswerOutcome::Paused {
+                partial,
+                checkpoint: Box::new(checkpoint),
+            });
+        }
+        let first_bits: Vec<bool> = checkpoint.y2.iter().map(|&v| v > 0.5).collect();
+        let directed_revised = accepted_bits != first_bits;
+        cost.close.changed += usize::from(directed_revised);
+        if directed_revised {
+            cost.route = Some(trace);
+        } else if let Some(answer) = cost.route_answer(
+            trace,
+            &checkpoint.text,
+            &checkpoint.question,
+            reader.verbose,
+        )? {
+            return Ok(AnswerOutcome::Completed(answer));
+        }
+        let final_text = render(&accepted_bits);
+        if self.before.is_some() {
+            cost.control = Some((final_text.clone(), final_text.clone()));
+            if reader.cross {
+                if let Some(dual) = &self.dual {
+                    let dual_folded = dual.predict_passage_folded(
+                        &checkpoint.base_scores,
+                        &checkpoint.q_vec,
+                        &checkpoint.s_vecs,
+                    );
+                    if dual_folded != first_bits {
+                        return Err(format!(
+                            "dual folded/dense disagreement on {}",
+                            checkpoint.question
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        if reader.verbose {
+            if let Some(trace) = &cost.route {
+                println!(
+                    "关系装配轨迹 {} {}",
+                    checkpoint.question,
+                    serde_json::to_string(trace)?
+                );
+            }
+        }
+        if cost.capture {
+            cost.draft = Some((accepted_bits.clone(), accepted_bits));
+        }
+        Ok(AnswerOutcome::Completed(final_text))
+    }
+
+    pub(super) fn answer_resumable(
+        &self,
+        reader: &Reader,
+        text: &[String],
+        q: &str,
+        max_rounds: Option<usize>,
+        cost: &mut Cost,
+    ) -> Result<AnswerOutcome> {
+        cost.paused = None;
+        cost.draft = None;
+        cost.control = None;
         let opening = reader.open(text);
         let mut graph = Graph::with_view(reader, text, q, opening.as_ref())?;
         graph.apply_abstract(&self.abstract_bank, reader.encoder.book.as_deref());
@@ -1341,7 +1528,7 @@ impl Loop {
         if reader.assemble && reader.inference.is_none() {
             let trace = assembly::resolve(&graph, opening.as_ref());
             if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
-                return Ok(answer);
+                return Ok(AnswerOutcome::Completed(answer));
             }
         }
         let demands = graph.compile(&self.upper);
@@ -1352,6 +1539,15 @@ impl Loop {
         let mut explored = None;
         let mut first_bits = None;
         let mut dual_eval_cache: Option<MainRead> = None;
+        let mut paused_directed: Option<(
+            Vec<f64>,
+            independent::ActiveDVec,
+            Vec<independent::ActiveDVec>,
+            Vec<f64>,
+            Vec<inference::Atom>,
+            Vec<bool>,
+            Box<inference::explore::ExplorationState>,
+        )> = None;
         if let Some(dual) = &self.dual {
             let raw = graph.lower(&reader.switch);
             cost.dual_rows[0] += raw.len();
@@ -1370,7 +1566,8 @@ impl Loop {
                 let disputed = disputed_rows(reader, &graph, &initial_bits, &demands, &bottom, cost);
                 first_bits = Some(initial_bits);
                 let model = reader.inference.as_ref().unwrap();
-                let (accepted_bits, exp_report, v_report) = inference::explore::run_exploration(
+                let budget = max_rounds.unwrap_or(inference::explore::DEFAULT_MAX_EXPLORE_ROUNDS);
+                let outcome = inference::explore::run_exploration_outcome_with_budget(
                     self,
                     reader,
                     text,
@@ -1384,14 +1581,44 @@ impl Loop {
                     &atoms,
                     &disputed,
                     model,
+                    &model.consolidated,
+                    budget,
                     self.before.is_some(),
                     &mut cost.close,
                 )?;
-                cost.close.changed += usize::from(accepted_bits != *first_bits.as_ref().unwrap());
-                inferred = Some(v_report);
-                explored = Some(exp_report);
-                chosen = accepted_bits;
-                dual_eval_cache = Some((base_scores, q_vec, s_vecs));
+                match outcome {
+                    inference::explore::ExplorationOutcome::Completed {
+                        accepted_bits,
+                        report: exp_report,
+                        verified_report: v_report,
+                    } => {
+                        cost.close.changed +=
+                            usize::from(accepted_bits != *first_bits.as_ref().unwrap());
+                        inferred = Some(v_report);
+                        explored = Some(exp_report);
+                        chosen = accepted_bits;
+                        dual_eval_cache = Some((base_scores, q_vec, s_vecs));
+                    }
+                    inference::explore::ExplorationOutcome::Paused {
+                        partial_bits,
+                        report: exp_report,
+                        verified_report: v_report,
+                        state,
+                    } => {
+                        inferred = Some(v_report);
+                        explored = Some(exp_report);
+                        chosen = partial_bits;
+                        paused_directed = Some((
+                            base_scores,
+                            q_vec,
+                            s_vecs,
+                            y2,
+                            atoms,
+                            disputed,
+                            state,
+                        ));
+                    }
+                }
             } else {
                 let (q_vec, s_vecs) = if reader.inference.is_some() {
                     let (query, rows, report) = self.pack_inference(reader, &graph, &enriched);
@@ -1419,12 +1646,41 @@ impl Loop {
         if reader.inference.is_some() {
             let mut trace = assembly::resolve_with_inference(&graph, opening.as_ref(), inferred);
             trace.exploration = explored;
+            if let Some((base_scores, q_vec, s_vecs, y2, atoms, disputed, state)) = paused_directed
+            {
+                if reader.verbose {
+                    println!("关系装配轨迹(暂停) {q} {}", serde_json::to_string(&trace)?);
+                }
+                cost.route = Some(trace);
+                drop(demands);
+                let partial = text
+                    .iter()
+                    .zip(&chosen)
+                    .filter_map(|(s, &yes)| yes.then_some(s.as_str()))
+                    .collect();
+                return Ok(AnswerOutcome::Paused {
+                    partial,
+                    checkpoint: Box::new(PausedAnswer {
+                        text: text.to_vec(),
+                        question: q.to_owned(),
+                        opening,
+                        graph,
+                        base_scores,
+                        q_vec,
+                        s_vecs,
+                        y2,
+                        atoms,
+                        disputed,
+                        state,
+                    }),
+                });
+            }
             let directed_revised = reader.directed_reread
                 && first_bits.as_ref().is_some_and(|fb| *fb != chosen);
             if directed_revised {
                 cost.route = Some(trace);
             } else if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
-                return Ok(answer);
+                return Ok(AnswerOutcome::Completed(answer));
             }
         }
         let mut final_bits = chosen.clone();
@@ -1553,11 +1809,12 @@ impl Loop {
         if cost.capture {
             cost.draft = Some((final_bits.clone(), chosen));
         }
-        Ok(text
-            .iter()
-            .zip(final_bits)
-            .filter_map(|(s, yes)| yes.then_some(s.as_str()))
-            .collect())
+        Ok(AnswerOutcome::Completed(
+            text.iter()
+                .zip(final_bits)
+                .filter_map(|(s, yes)| yes.then_some(s.as_str()))
+                .collect(),
+        ))
     }
 
     pub(super) fn trace_question(
@@ -1812,6 +2069,7 @@ mod tests {
                 }
             }
             cycle.answer(&reader, &read[&title], &q, &mut cost)?;
+            assert!(cost.paused.is_none(), "unexpected paused exploration on {q}");
         }
         assert!(signal && through_middle);
         let mut lessons = vec![];

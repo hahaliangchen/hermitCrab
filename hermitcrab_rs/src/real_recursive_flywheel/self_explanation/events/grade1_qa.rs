@@ -434,24 +434,39 @@ impl Reader {
 
 struct Attempt {
     route: Option<bidirectional::assembly::Trace>,
+    paused: Option<Box<bidirectional::PausedAnswer>>,
+    /// Non-final snapshot retained separately from `answer` when `paused.is_some()` (B46).
+    #[allow(dead_code)]
+    partial: Option<String>,
     silent: Option<String>,
     original: Option<String>,
     control: Option<(String, String)>,
     answer: String,
     swapped: String,
+    /// True iff this completed attempt received a rotated answer from another completed sibling.
+    rotated: bool,
 }
 
 fn rotate_answers(questions: &[[String; 2]], attempts: &mut [Attempt]) -> Result<()> {
-    let mut by_title = BTreeMap::<&str, Vec<usize>>::new();
+    let mut by_title = BTreeMap::<&str, (usize, Vec<usize>)>::new();
     for (i, [title, _]) in questions.iter().enumerate() {
-        by_title.entry(title).or_default().push(i);
+        let entry = by_title.entry(title).or_default();
+        entry.0 += 1;
+        // B46: Exclude paused attempts so non-final snapshots never enter or receive rotation.
+        if attempts[i].paused.is_none() {
+            entry.1.push(i);
+        }
     }
-    for group in by_title.values() {
-        if group.len() < 2 {
+    for (total, completed) in by_title.values() {
+        if *total < 2 {
             return Err("need two questions for rotation".into());
         }
-        for (j, &i) in group.iter().enumerate() {
-            attempts[i].swapped = attempts[group[(j + 1) % group.len()]].answer.clone();
+        if completed.len() < 2 {
+            continue;
+        }
+        for (j, &i) in completed.iter().enumerate() {
+            attempts[i].swapped = attempts[completed[(j + 1) % completed.len()]].answer.clone();
+            attempts[i].rotated = true;
         }
     }
     Ok(())
@@ -466,28 +481,64 @@ fn answer_all(model: &Reader, read: &Lessons, questions: &[[String; 2]]) -> Resu
             .get(title)
             .ok_or_else(|| format!("unknown lesson {title}"))?;
         let mut answer = if let Some(cycle) = &model.cycle {
-            cycle.answer(model, passage, q, &mut cost)?
+            match cycle.answer_resumable(model, passage, q, None, &mut cost)? {
+                bidirectional::AnswerOutcome::Completed(ans) => ans,
+                bidirectional::AnswerOutcome::Paused {
+                    partial,
+                    checkpoint,
+                } => {
+                    // B46: Isolate paused runs BEFORE silent/student draft consumption & rotation.
+                    cost.draft = None;
+                    cost.control = None;
+                    attempts.push(Attempt {
+                        route: cost.route.take(),
+                        paused: Some(checkpoint),
+                        partial: Some(partial),
+                        silent: None,
+                        original: None,
+                        control: None,
+                        answer: String::new(),
+                        swapped: String::new(),
+                        rotated: false,
+                    });
+                    continue;
+                }
+            }
         } else {
             model.answer(passage, q)?
         };
         let silent = model
             .silent
             .as_ref()
-            .map(|s| s.apply(model, passage, q, cost.draft.as_ref().unwrap().clone()))
+            .map(|s| {
+                let draft = cost
+                    .draft
+                    .as_ref()
+                    .ok_or("missing completed draft for silent replay")?
+                    .clone();
+                s.apply(model, passage, q, draft)
+            })
             .transpose()?;
         let original = if let Some(student) = &model.student {
-            let replay = student.apply(model, passage, q, cost.draft.take().unwrap())?;
+            let draft = cost
+                .draft
+                .take()
+                .ok_or("missing completed draft for student replay")?;
+            let replay = student.apply(model, passage, q, draft)?;
             Some(std::mem::replace(&mut answer, replay))
         } else {
             None
         };
         attempts.push(Attempt {
             route: cost.route.take(),
+            paused: None,
+            partial: None,
             silent,
-            answer,
             original,
             control: cost.control.take(),
+            answer,
             swapped: String::new(),
+            rotated: false,
         });
     }
     rotate_answers(questions, &mut attempts)?;
@@ -509,6 +560,7 @@ fn grade(
         return Err("incomplete grading key".into());
     }
     let (mut exact, mut rotated, mut changed, mut silent) = (0, 0, 0, 0);
+    let (mut completed_n, mut paused_n, mut rotated_n) = (0usize, 0usize, 0usize);
     let mut paired = [0usize; 5];
     let mut outside = [0usize; 4];
     let mut routed = [0usize; 4];
@@ -522,6 +574,22 @@ fn grade(
             return Err(format!("key does not match {q}").into());
         }
         let expected = labels(&read[title], gold)?;
+        if attempt.paused.is_some() {
+            // B46: Paused attempts are reported separately and NEVER counted in accuracy, rotation,
+            // routing, silent, student-replay, or required-sentence denominators.
+            paused_n += 1;
+            if let Some(exp) = attempt.route.as_ref().and_then(|r| r.exploration.as_ref()) {
+                explored[0] += 1;
+                explored[1] += exp.rounds.iter().map(|r| r.proposed).sum::<usize>();
+                explored[2] += exp.rounds.iter().map(|r| r.evaluated).sum::<usize>();
+                *term_reasons.entry("budget").or_insert(0) += 1;
+            }
+            if verbose {
+                println!("{name}\t{title}\t{q}\t[PAUSED]\t{gold}");
+            }
+            continue;
+        }
+        completed_n += 1;
         if let Some(route) = &attempt.route {
             if let Some([count, changed, flipped]) = route.inference_counts() {
                 inferred[0] += 1;
@@ -593,8 +661,11 @@ fn grade(
         }
         silent += usize::from(attempt.answer.is_empty());
         exact += usize::from(&attempt.answer == gold);
-        rotated += usize::from(&attempt.swapped == gold);
-        changed += usize::from(attempt.swapped != attempt.answer);
+        if attempt.rotated {
+            rotated_n += 1;
+            rotated += usize::from(&attempt.swapped == gold);
+            changed += usize::from(attempt.swapped != attempt.answer);
+        }
         if verbose {
             println!("{name}\t{title}\t{q}\t{}\t{gold}", attempt.answer);
         }
@@ -605,10 +676,10 @@ fn grade(
             inferred[0], inferred[1], inferred[2], inferred[3]
         );
     }
-    if explored[0] > 0 {
+    if explored[0] > 0 || paused_n > 0 {
         println!(
-            "矩阵定向探索 {name} 题 {} 提名 {} 实查 {} 独立复现 {} 高层候选 {} 高层复用 {} 下潜验证 {} 非空不变获新路 {} 停机 {term_reasons:?}",
-            explored[0], explored[1], explored[2], explored[3], explored[4], explored[5], explored[6], explored[7]
+            "矩阵定向探索 {name} 题 {} 提名 {} 实查 {} 独立复现 {} 高层候选 {} 高层复用 {} 下潜验证 {} 非空不变获新路 {} 暂停 {} 停机 {term_reasons:?}",
+            explored[0], explored[1], explored[2], explored[3], explored[4], explored[5], explored[6], explored[7], paused_n
         );
     }
     if !stops.is_empty() {
@@ -618,35 +689,54 @@ fn grade(
             counts(routed[0], routed[1]), counts(routed[2], routed[3])
         );
     }
-    let replay = replies.iter().all(|a| a.original.is_some());
-    if replies.iter().all(|a| a.silent.is_some()) {
+    let replay = completed_n > 0
+        && replies
+            .iter()
+            .filter(|a| a.paused.is_none())
+            .all(|a| a.original.is_some());
+    if completed_n > 0
+        && replies
+            .iter()
+            .filter(|a| a.paused.is_none())
+            .all(|a| a.silent.is_some())
+    {
         let mut without = 0;
         let mut changes = 0;
         for (a, [_, _, gold]) in replies.iter().zip(key) {
+            if a.paused.is_some() {
+                continue;
+            }
             let old = a.silent.as_ref().unwrap();
             without += usize::from(old == gold);
             changes += usize::from(old != &a.answer);
         }
         println!(
-            "问答对照 {name} 不问 {without} 追问 {exact} 总题 {} 改答 {changes}",
-            qs.len()
+            "问答对照 {name} 不问 {without} 追问 {exact} 总题 {completed_n} 改答 {changes}"
         );
     }
     if replay {
         println!(
-            "课堂对照 {name} 原答 {} 复用 {exact} 总题 {} 改对 {} 改错 {} 改答 {}",
+            "课堂对照 {name} 原答 {} 复用 {exact} 总题 {completed_n} 改对 {} 改错 {} 改答 {}",
             outside[0],
-            qs.len(),
             outside[1],
             outside[2],
             outside[3]
         );
     }
-    if replies.iter().all(|a| a.control.is_some()) {
+    if completed_n > 0
+        && replies
+            .iter()
+            .filter(|a| a.paused.is_none())
+            .all(|a| a.control.is_some())
+    {
         let initial = if replay { outside[0] } else { exact };
-        println!("重读对照 {name} 初读 {} 反哺复算 {} 动态 {initial} 总题 {} 改对 {} 改错 {} 空答回退 {}",paired[0],paired[1],qs.len(),paired[2],paired[3],paired[4]);
+        println!("重读对照 {name} 初读 {} 反哺复算 {} 动态 {initial} 总题 {completed_n} 改对 {} 改错 {} 空答回退 {}",paired[0],paired[1],paired[2],paired[3],paired[4]);
     }
-    println!("{name} 整题 {exact}/{} 命中句 {correct} 提交 {proposed} 目标 {required} 空答 {silent} 轮换后整题 {rotated} 换问改变 {changed}",qs.len());
+    if paused_n == 0 {
+        println!("{name} 整题 {exact}/{completed_n} 命中句 {correct} 提交 {proposed} 目标 {required} 空答 {silent} 轮换后整题 {rotated} 换问改变 {changed}");
+    } else {
+        println!("{name} 整题 {exact}/{completed_n} 命中句 {correct} 提交 {proposed} 目标 {required} 空答 {silent} 轮换后整题 {rotated}/{rotated_n} 换问改变 {changed} 暂停 {paused_n}");
+    }
     Ok(())
 }
 

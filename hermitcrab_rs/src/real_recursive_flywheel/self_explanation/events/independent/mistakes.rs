@@ -97,8 +97,17 @@ impl DualDynamicAttn {
     }
 
     pub(super) fn relation_score(&self, h: Hop, src: &ActiveDVec, dst: &ActiveDVec) -> f64 {
+        self.relation_score_counted(h, src, dst).0
+    }
+
+    pub(super) fn relation_score_counted(
+        &self,
+        h: Hop,
+        src: &ActiveDVec,
+        dst: &ActiveDVec,
+    ) -> (f64, usize) {
         let first = h == Hop::First;
-        evaluate_pairs(
+        evaluate_pairs_counted(
             self.map_for(h),
             src,
             dst,

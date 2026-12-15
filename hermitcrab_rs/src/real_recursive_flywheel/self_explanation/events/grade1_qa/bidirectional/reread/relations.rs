@@ -242,6 +242,14 @@ impl Evidence {
     }
 }
 
+/// Cross-round memoization cache for sentence-local split graphs in directed reread, keyed by
+/// `(depth, nominated_rows, cut_keys, expand_q)` and stored inside `ExplorationState` so
+/// pause/resume remains bit-exact (B60).
+#[derive(Clone, Debug, Default)]
+pub(in super::super) struct SplitCache(
+    BTreeMap<(usize, Vec<usize>, Vec<String>, bool), Vec<(Address, usize, Vector)>>,
+);
+
 impl Detail {
     pub(in super::super) fn discover(
         r: &Reader,
@@ -357,66 +365,62 @@ impl Detail {
         stats: &mut Stats,
         class: Option<&known::Classroom>,
     ) -> Result<DirectedOutcome> {
+        let mut local_cache = SplitCache::default();
+        Self::discover_directed_with_cache(
+            r,
+            text,
+            q,
+            g,
+            opening,
+            qk_index,
+            bank,
+            candidates,
+            verified,
+            prior_evidence,
+            &mut local_cache,
+            stats,
+            class,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn discover_directed_with_cache(
+        r: &Reader,
+        text: &[String],
+        q: &str,
+        g: &Graph,
+        opening: Option<&blocks::Opening>,
+        qk_index: &BTreeMap<usize, (&blocks::RoomInfo, &chunks::QkRoom3x6)>,
+        bank: &chunks::AbstractRelationBank,
+        candidates: &[DirectedCandidate],
+        verified: &[VerifiedSignature],
+        prior_evidence: Option<&Evidence>,
+        split_cache: &mut SplitCache,
+        stats: &mut Stats,
+        class: Option<&known::Classroom>,
+    ) -> Result<DirectedOutcome> {
         stats.directed_requested += 1;
         let lex = opening.map_or(&r.memory.lexicon, |v| v.lexicon(&r.memory.lexicon));
         let mut base_evidence = Evidence::default();
         base_evidence.collect(g, r, bank, true);
         let mut evidence = base_evidence.clone();
-        // Cache split graph extraction per `(depth, nominated_rows, cut_keys, expand_q)` so
+        // Reuse persistent split-graph cache per `(depth, nominated_rows, cut_keys, expand_q)` so
         // graph building runs once while EVERY candidate still checks its own byte-span
         // bindings independently (100% candidate-order independent!).
-        let mut split_cache: BTreeMap<
-            (usize, Vec<usize>, Vec<String>, bool),
-            Vec<(Address, usize, Vector)>,
-        > = BTreeMap::new();
+        let split_cache = &mut split_cache.0;
         let mut visits = Vec::with_capacity(candidates.len());
         let mut all_physical_visits: Vec<PhysicalVisit> = Vec::new();
         let mut physical_qk_reads = 0usize;
 
-        let lookup_token_and_span = |row: Option<usize>, at: usize| -> Option<(&Token, usize, usize)> {
-            let first = g.rows.first()?;
-            let q_end = first.iter().position(|t| t.text == "？")?;
-            let slice = match row {
-                None => &first[..q_end],
-                Some(r_idx) => {
-                    let tokens = g.rows.get(r_idx)?;
-                    if tokens.len() <= q_end + 1 {
-                        return None;
-                    }
-                    &tokens[q_end + 1..]
-                }
-            };
-            let tok = slice.get(at)?;
-            let start: usize = slice[..at].iter().map(|t| t.text.len()).sum();
-            Some((tok, start, start + tok.text.len()))
-        };
+        let lookup_token_and_span =
+            |row: Option<usize>, at: usize| lookup_token_and_span_on(g, row, at);
 
         let spans_overlap = |a_start: usize, a_end: usize, b_start: usize, b_end: usize| -> bool {
             a_start < b_end && a_end > b_start
         };
 
         // Strictly geometric/room-bound shared prior or room check — NO literal string equality!
-        let shared_prior_or_room = |src: &Token, dst: &Token| -> bool {
-            for &(fa, va) in &src.prior {
-                if dst
-                    .prior
-                    .iter()
-                    .any(|&(fb, vb)| fb == fa && dot3(unit3(va), unit3(vb)) >= 0.55)
-                {
-                    return true;
-                }
-            }
-            for &(sa, va) in &src.grounded {
-                if dst
-                    .grounded
-                    .iter()
-                    .any(|&(sb, vb)| sb == sa && dot3(unit3(va), unit3(vb)) >= 0.55)
-                {
-                    return true;
-                }
-            }
-            false
-        };
+        let shared_prior_or_room = shared_prior_or_room_tok;
 
         for (candidate_index, cand) in candidates.iter().enumerate() {
             stats.directed_visits += 1;
@@ -660,6 +664,7 @@ impl Detail {
                     if let (Some((_, rs, re)), Some((_, vs, ve))) = (root_info, via_info) {
                         let linked_rv = prev.atoms.iter().any(|(a_q, _, v_q)| {
                             a_q.row.is_none()
+                                && !chunks::is_abstract_slot(a_q.slot)
                                 && spans_overlap(a_q.start, a_q.end, rs, re)
                                 && (prev.atoms.iter().any(|(a_v, _, v_v)| {
                                     a_v.row == Some(cand.via_row)
@@ -681,6 +686,7 @@ impl Detail {
                     if let (Some((_, vs, ve)), Some((_, ts, te))) = (via_info, target_info) {
                         let linked_vt = prev.atoms.iter().any(|(a_t, _, v_t)| {
                             a_t.row == Some(cand.target_row)
+                                && !chunks::is_abstract_slot(a_t.slot)
                                 && spans_overlap(a_t.start, a_t.end, ts, te)
                                 && (prev.atoms.iter().any(|(a_v, _, v_v)| {
                                     a_v.row == Some(cand.via_row)
@@ -700,8 +706,13 @@ impl Detail {
                 }
             }
 
-            // 5. Sentence-local sub-word splitting ONLY on `[cand.via_row, cand.target_row]`,
-            //    with SplitSharedRoom strictly bound to the candidate tokens' exact byte spans!
+            // 5. Sentence-local sub-word splitting ONLY when at least one hop still lacks evidence
+            //    (B60), restricted to `[cand.via_row, cand.target_row]`, with SplitSharedRoom
+            //    strictly bound to the candidate tokens' exact byte spans!
+            let mut split_cuts = Vec::new();
+            let mut cand_split_seen = BTreeSet::<Address>::new();
+            let mut cand_split_atoms: Vec<(Address, usize, Vector)> = Vec::new();
+            if root_via_ev.is_none() || via_target_ev.is_none() {
             let mut layout = Layout::new(lex, text, q);
             let mut nominated_rows = vec![cand.via_row];
             if cand.target_row != cand.via_row {
@@ -713,9 +724,6 @@ impl Detail {
                 cand.via_word.as_str(),
                 cand.target_word.as_str(),
             ];
-            let mut split_cuts = Vec::new();
-            let mut cand_split_seen = BTreeSet::<Address>::new();
-            let mut cand_split_atoms: Vec<(Address, usize, Vector)> = Vec::new();
             let mut depth = 0usize;
             while depth < 3 {
                 let cuts = layout.differences_targeted(lex, &nominated_rows, &focus);
@@ -738,8 +746,7 @@ impl Detail {
                     cached
                 } else {
                     stats.directed_splits += cuts.len();
-                    let mut expanded_graph = layout.graph(r, text, q, opening, class)?;
-                    expanded_graph.apply_abstract(bank, r.encoder.book.as_deref());
+                    let expanded_graph = layout.graph(r, text, q, opening, class)?;
                     let mut local_ev = base_evidence.clone();
                     local_ev.collect_rows(
                         &expanded_graph,
@@ -749,16 +756,20 @@ impl Detail {
                         expand_q,
                         false,
                     );
-                    let newly_found = local_ev.atoms;
-                    for &(addr, ch, vec) in &newly_found {
-                        if evidence.seen.insert(addr) {
-                            evidence.atoms.push((addr, ch, vec));
-                            stats.directed_atoms += 1;
-                        }
-                    }
+                    let newly_found: Vec<(Address, usize, Vector)> = local_ev
+                        .atoms
+                        .into_iter()
+                        .filter(|(addr, _, _)| !chunks::is_abstract_slot(addr.slot))
+                        .collect();
                     split_cache.entry(cache_key).or_insert(newly_found)
                 };
                 for &(addr, ch, vec) in cached_atoms {
+                    if prior_evidence.is_none_or(|pe| !pe.seen.contains(&addr))
+                        && evidence.seen.insert(addr)
+                    {
+                        evidence.atoms.push((addr, ch, vec));
+                        stats.directed_atoms += 1;
+                    }
                     if cand_split_seen.insert(addr) {
                         cand_split_atoms.push((addr, ch, vec));
                     }
@@ -769,6 +780,7 @@ impl Detail {
                     if let (Some((_, rs, re)), Some((_, vs, ve))) = (root_info, via_info) {
                         let linked_rv = cand_split_atoms.iter().any(|(a_q, _, v_q)| {
                             a_q.row.is_none()
+                                && !chunks::is_abstract_slot(a_q.slot)
                                 && spans_overlap(a_q.start, a_q.end, rs, re)
                                 && (cand_split_atoms.iter().any(|(a_v, _, v_v)| {
                                     a_v.row == Some(cand.via_row)
@@ -790,6 +802,7 @@ impl Detail {
                     if let (Some((_, vs, ve)), Some((_, ts, te))) = (via_info, target_info) {
                         let linked_vt = cand_split_atoms.iter().any(|(a_t, _, v_t)| {
                             a_t.row == Some(cand.target_row)
+                                && !chunks::is_abstract_slot(a_t.slot)
                                 && spans_overlap(a_t.start, a_t.end, ts, te)
                                 && (cand_split_atoms.iter().any(|(a_v, _, v_v)| {
                                     a_v.row == Some(cand.via_row)
@@ -807,8 +820,15 @@ impl Detail {
                         }
                     }
                 }
+                if root_via_ev.is_some() && via_target_ev.is_some() {
+                    break;
+                }
             }
-            let added_atoms = cand_split_atoms.len();
+            }
+            let added_atoms = cand_split_atoms
+                .iter()
+                .filter(|(a, _, _)| prior_evidence.is_none_or(|pe| !pe.seen.contains(a)))
+                .count();
             let prior_on_target_span = prior_evidence
                 .zip(target_info)
                 .map_or(0, |(prev, (_, ts, te))| {
@@ -1319,6 +1339,148 @@ pub(in super::super) struct DirectedOutcome {
     pub(in super::super) physical_visits_total: usize,
     pub(in super::super) visits: Vec<VisitRecord>,
     pub(in super::super) evidence: Evidence,
+}
+
+fn lookup_token_and_span_on(g: &Graph, row: Option<usize>, at: usize) -> Option<(&Token, usize, usize)> {
+    let first = g.rows.first()?;
+    let q_end = first.iter().position(|t| t.text == "？")?;
+    let slice = match row {
+        None => &first[..q_end],
+        Some(r_idx) => {
+            let tokens = g.rows.get(r_idx)?;
+            if tokens.len() <= q_end + 1 {
+                return None;
+            }
+            &tokens[q_end + 1..]
+        }
+    };
+    let tok = slice.get(at)?;
+    let start: usize = slice[..at].iter().map(|t| t.text.len()).sum();
+    Some((tok, start, start + tok.text.len()))
+}
+
+fn shared_prior_or_room_tok(src: &Token, dst: &Token) -> bool {
+    for &(fa, va) in &src.prior {
+        if dst
+            .prior
+            .iter()
+            .any(|&(fb, vb)| fb == fa && dot3(unit3(va), unit3(vb)) >= 0.55)
+        {
+            return true;
+        }
+    }
+    for &(sa, va) in &src.grounded {
+        // B58: `A#` (`30_000..40_000`) is a coarse role-class bag, not a concrete entity/fact room.
+        if chunks::is_abstract_slot(sa) {
+            continue;
+        }
+        if dst
+            .grounded
+            .iter()
+            .any(|&(sb, vb)| sb == sa && dot3(unit3(va), unit3(vb)) >= 0.55)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Non-splitting current-passage physical evidence & conflict verification for a single bound
+/// directed edge (mirrors `discover_directed_with_prior` QK conflict & shared-binding criteria,
+/// B52). Returns `(verified_without_conflict, physical_qk_reads)`.
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn verify_bound_edge_no_split(
+    g: &Graph,
+    qk_index: &BTreeMap<usize, (&blocks::RoomInfo, &chunks::QkRoom3x6)>,
+    root_at: usize,
+    root_slot: usize,
+    via_row: usize,
+    via_at: usize,
+    via_slot: usize,
+    via_is_verified_premise: bool,
+    target_row: usize,
+    target_at: usize,
+    target_slot: usize,
+    direction: Vector,
+    target_vector: Vector,
+) -> (bool, usize) {
+    let dir_align = dot3(unit3(direction), unit3(target_vector));
+    if dir_align < 0.35 {
+        return (false, 0);
+    }
+    let root_tok = lookup_token_and_span_on(g, None, root_at).map(|x| x.0);
+    let via_tok = lookup_token_and_span_on(g, Some(via_row), via_at).map(|x| x.0);
+    let target_tok = lookup_token_and_span_on(g, Some(target_row), target_at).map(|x| x.0);
+    let (Some(rt), Some(vt), Some(tt)) = (root_tok, via_tok, target_tok) else {
+        return (false, 0);
+    };
+    let mut bound_slots = Vec::new();
+    let mut push_slot = |slot: usize| {
+        if !bound_slots.contains(&slot) {
+            bound_slots.push(slot);
+        }
+    };
+    push_slot(target_slot);
+    push_slot(via_slot);
+    push_slot(root_slot);
+    for &(s, _) in tt.grounded.iter().chain(vt.grounded.iter()).chain(rt.grounded.iter()) {
+        push_slot(s);
+    }
+    let mut qk_reads = 0usize;
+    let mut root_via_ok = via_is_verified_premise;
+    let mut via_target_ok = false;
+    for slot in bound_slots {
+        let Some(&(meta, room)) = qk_index.get(&slot) else {
+            continue;
+        };
+        qk_reads += 1;
+        if meta.label.starts_with("PV#") {
+            if let (Some(qp), Some(kp)) = (room.query_pos(&rt.text), room.key_pos(&tt.text)) {
+                if dot3(qp, kp) <= -0.5 {
+                    return (false, qk_reads);
+                }
+            }
+            if let (Some(qp), Some(kp)) = (room.query_pos(&rt.text), room.key_pos(&vt.text)) {
+                if dot3(qp, kp) <= -0.5 {
+                    return (false, qk_reads);
+                }
+                if dot3(qp, kp) >= 0.65 {
+                    root_via_ok = true;
+                }
+            }
+            if let (Some(vk), Some(tk)) = (room.key_pos(&vt.text), room.key_pos(&tt.text)) {
+                if dot3(vk, tk) <= -0.5 {
+                    return (false, qk_reads);
+                }
+            }
+        } else if meta.label.starts_with("P#") {
+            if let (Some(qp), Some(kp)) = (room.query_pos(&rt.text), room.key_pos(&vt.text)) {
+                let d = dot3(qp, kp);
+                if d <= -0.35 {
+                    return (false, qk_reads);
+                }
+                if d >= 0.45 && norm3(sub3(qp, kp)) <= 1.05 {
+                    root_via_ok = true;
+                }
+            }
+            if let (Some(qp), Some(kp)) = (room.query_pos(&vt.text), room.key_pos(&tt.text)) {
+                let d = dot3(qp, kp);
+                if d <= -0.35 {
+                    return (false, qk_reads);
+                }
+                if d >= 0.45 && norm3(sub3(qp, kp)) <= 1.05 {
+                    via_target_ok = true;
+                }
+            }
+        }
+    }
+    if !root_via_ok && shared_prior_or_room_tok(rt, vt) {
+        root_via_ok = true;
+    }
+    if !via_target_ok && shared_prior_or_room_tok(vt, tt) {
+        via_target_ok = true;
+    }
+    (root_via_ok && via_target_ok, qk_reads)
 }
 
 #[cfg(test)]

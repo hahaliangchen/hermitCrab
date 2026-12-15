@@ -18,6 +18,15 @@ pub(super) const CHUNK_GROUND_BASE: usize = 20_000;
 /// Disjoint slot offset for higher-order abstract relation words (`A#k`, dim `3x6·抽`)
 /// discovered via verified-route exclusion ("遮已验路 -> 殊途同归 -> 找不同去成分 -> 抽象新层").
 pub(super) const ABSTRACT_GROUND_BASE: usize = 30_000;
+/// Exclusive upper bound of the abstract role-class slot band (`A#k`).
+pub(super) const ABSTRACT_GROUND_END: usize = 40_000;
+
+/// True iff `slot` holds an abstract role-class projection (`A#k`), not a concrete
+/// entity/fact/QK room binding.
+#[inline]
+pub(super) fn is_abstract_slot(slot: usize) -> bool {
+    (ABSTRACT_GROUND_BASE..ABSTRACT_GROUND_END).contains(&slot)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum RoleClass {

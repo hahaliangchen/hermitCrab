@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
 
+mod research_learning;
+mod research_rooms;
+
 fn atom(row: Option<usize>, at: usize, channel: usize, v: Vector) -> Atom {
     Atom {
         row,
@@ -508,13 +511,13 @@ fn minimal_pre_pairing_exclusion_abcd_end_to_end() -> Result<()> {
     )?;
 
     assert_eq!(report.rounds.len(), 3, "rounds: {:?}", report.rounds);
-    // Round 1: all 4 enter, 甲(2) verified & exits BEFORE Round 2.
+    // Round 1 (B55): all 4 enter; 2-hop 乙(3)->丁(5) runs before 1-hop direct hits & exits BEFORE Round 2.
     assert_eq!(report.rounds[0].entered_relation_ids, vec![2, 3, 4, 5]);
-    assert_eq!(report.verified_paths[0].relation_ids, vec![2]);
-    // Round 2: ONLY [乙(3), 丙(4), 丁(5)] enter; 乙(3)->丁(5) verified & exits BEFORE Round 3.
-    assert_eq!(report.rounds[1].entered_relation_ids, vec![3, 4, 5]);
+    assert_eq!(report.verified_paths[0].relation_ids, vec![3, 5]);
+    // Round 2: ONLY [甲(2), 丙(4)] enter; 1-hop 甲(2) verified & exits BEFORE Round 3.
+    assert_eq!(report.rounds[1].entered_relation_ids, vec![2, 4]);
     assert!(report.rounds[1].first_checks < report.rounds[0].first_checks);
-    assert_eq!(report.verified_paths[1].relation_ids, vec![3, 5]);
+    assert_eq!(report.verified_paths[1].relation_ids, vec![2]);
     // Round 3: ONLY [丙(4)] enters, relay_checks == 0, stops cleanly via ZeroSignal.
     assert_eq!(report.rounds[2].entered_relation_ids, vec![4]);
     assert_eq!(report.rounds[2].first_checks, 2); // 2 roots x 1 remaining relation (丙)
@@ -1169,6 +1172,57 @@ fn consolidated_recall_rejects_different_target_positions_without_entity_equival
 
     let id_mat = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let rot_y_to_x = crate::math3d::align_so3_single(Y, X);
+    let mk_leaf_step = |ch: usize, v: Vector, cond: &str| consolidate::ConsolidatedProofStep {
+        channel: ch,
+        axis: v,
+        rotation_to_parent: id_mat,
+        child: consolidate::ConsolidatedProofNode {
+            tier: 0,
+            source: explore::RelationSource::Original,
+            channel: ch,
+            direction: v,
+            forward: None,
+            active_port_index: None,
+            origin_root_channel: None,
+            condition: cond.to_owned(),
+            children: Vec::new(),
+        },
+    };
+    let mk_branch_step = |via_ch: usize, tgt_ch: usize, v: Vector, rot: Matrix| {
+        consolidate::ConsolidatedProofStep {
+            channel: tgt_ch,
+            axis: v,
+            rotation_to_parent: rot,
+            child: consolidate::ConsolidatedProofNode {
+                tier: 1,
+                source: explore::RelationSource::DerivedRelation,
+                channel: tgt_ch,
+                direction: v,
+                forward: Some(true),
+                active_port_index: None,
+                origin_root_channel: Some(1),
+                condition: format!("ch{via_ch}->ch{tgt_ch}"),
+                children: vec![
+                    mk_leaf_step(via_ch, v, "via_leaf"),
+                    mk_leaf_step(tgt_ch, v, "target_leaf"),
+                ],
+            },
+        }
+    };
+    let proof_tree = consolidate::ConsolidatedProofNode {
+        tier: 2,
+        source: explore::RelationSource::ConvergentHigher,
+        channel: 4,
+        direction: X,
+        forward: None,
+        active_port_index: None,
+        origin_root_channel: None,
+        condition: "convergent_higher#0".to_owned(),
+        children: vec![
+            mk_branch_step(2, 4, X, id_mat),
+            mk_branch_step(3, 5, Y, rot_y_to_x),
+        ],
+    };
     let mk_witness = |title: &str| consolidate::LearningWitness {
         passage_title: title.to_owned(),
         signature: ((1, 2, 4), (1, 3, 5)),
@@ -1192,7 +1246,7 @@ fn consolidated_recall_rejects_different_target_positions_without_entity_equival
             },
         ],
         role_swap_rejected: true,
-        proof_tree: None,
+        proof_tree: Some(proof_tree.clone()),
     };
     let bank = consolidate::ConsolidatedBank::consolidate(&[mk_witness("篇一"), mk_witness("篇二")]);
     assert_eq!(bank.len(), 1);
@@ -2354,7 +2408,7 @@ fn recursive_descent_reverification_gates_corrupted_so3_axis_and_matrix() -> Res
     let id_mat = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let rot_y_to_x = crate::math3d::align_so3_single(Y, X);
     let k_id = wb.record_convergent_higher(
-        1, 0, 0, atoms[0], ga, gb, 2, 0, X, id_mat, rot_y_to_x, X, Y, 0.5,
+        1, 0, 0, atoms[0], 0, atoms[0], ga, gb, 2, 0, X, id_mat, rot_y_to_x, X, Y, 0.5,
     );
 
     // 0. Clean baseline must pass ALL checks!
@@ -2656,7 +2710,7 @@ fn budget_pause_and_resumption_matches_continuous_run_bit_for_bit() -> Result<()
 
     // Split run: 2 rounds -> pause & inspect -> resume 6 rounds!
     let mut stats_split = reread::Stats::default();
-    let mut state = explore::start_exploration(&d, &g, &q_vec, &s_vecs, &atoms, &empty_bank);
+    let mut state = explore::start_exploration(&d, &g, &base_scores, &q_vec, &s_vecs, &atoms, &empty_bank);
     explore::resume_exploration(
         &mut state, &cycle, &reader, &text, prompt, &g, None, &base_scores, 2, &mut stats_split,
     )?;
@@ -2994,6 +3048,7 @@ fn frozen_directed_reread_audit() -> Result<()> {
 /// hand-specified frozen `DualDynamicAttn` / `QkRoom3x6` matrices — zero corpus ingestion,
 /// zero parameter updates, zero optimization calls.
 mod no_learn_probes {
+    mod m4;
     use super::*;
     use crate::hippocampus::SlimHippocampus;
 
@@ -3212,6 +3267,11 @@ mod no_learn_probes {
         assert_eq!(a.total_first_checks, b.total_first_checks, "total_first_checks");
         assert_eq!(a.total_relay_checks, b.total_relay_checks, "total_relay_checks");
         assert_eq!(a.total_verification_checks, b.total_verification_checks, "total_verification_checks");
+        assert_eq!(
+            a.total_verification_forward_checks_upper_bound,
+            b.total_verification_forward_checks_upper_bound,
+            "total_verification_forward_checks_upper_bound"
+        );
         assert_eq!(a.higher_reused_total, b.higher_reused_total, "higher_reused_total");
         assert_eq!(a.material_only_count, b.material_only_count, "material_only_count");
         assert_eq!(a.termination, b.termination, "termination");
@@ -3240,6 +3300,22 @@ mod no_learn_probes {
                 }
             }
         }
+    }
+
+    fn attach_4tier_bindings(g: &mut Graph, q_end: usize, root_at: usize) {
+        // Shared room bindings on R->A, R->H, A->B, B->D, D->F, H->I (distinct from leaf slots).
+        g.rows[0][root_at].grounded.push((10_201, X));
+        g.rows[0][q_end + 1].grounded.push((10_201, X));
+        g.rows[0][root_at].grounded.push((10_202, Y));
+        g.rows[3][q_end + 1].grounded.push((10_202, Y));
+        g.rows[0][q_end + 1].grounded.push((10_203, X));
+        g.rows[1][q_end + 1].grounded.push((10_203, X));
+        g.rows[1][q_end + 1].grounded.push((10_204, X));
+        g.rows[2][q_end + 1].grounded.push((10_204, X));
+        g.rows[2][q_end + 1].grounded.push((10_205, X));
+        g.rows[4][q_end + 1].grounded.push((10_205, X));
+        g.rows[3][q_end + 1].grounded.push((10_206, Y));
+        g.rows[4][q_end + 1].grounded.push((10_206, Y));
     }
 
     fn build_static_4tier_passage(
@@ -3273,19 +3349,7 @@ mod no_learn_probes {
         ];
         let (text, reader, cycle, mut g, q_end, model, q_vec, s_vecs) =
             static_fixture(lines, "根？", &[], &d, None, &atoms, true)?;
-        // Shared room bindings on R->A, R->H, A->B, B->D, D->F, H->I (distinct from leaf slots).
-        g.rows[0][0].grounded.push((10_201, X));
-        g.rows[0][q_end + 1].grounded.push((10_201, X));
-        g.rows[0][0].grounded.push((10_202, Y));
-        g.rows[3][q_end + 1].grounded.push((10_202, Y));
-        g.rows[0][q_end + 1].grounded.push((10_203, X));
-        g.rows[1][q_end + 1].grounded.push((10_203, X));
-        g.rows[1][q_end + 1].grounded.push((10_204, X));
-        g.rows[2][q_end + 1].grounded.push((10_204, X));
-        g.rows[2][q_end + 1].grounded.push((10_205, X));
-        g.rows[4][q_end + 1].grounded.push((10_205, X));
-        g.rows[3][q_end + 1].grounded.push((10_206, Y));
-        g.rows[4][q_end + 1].grounded.push((10_206, Y));
+        attach_4tier_bindings(&mut g, q_end, 0);
         Ok((text, reader, cycle, g, d, model, q_vec, s_vecs, atoms))
     }
 
@@ -3729,6 +3793,7 @@ mod no_learn_probes {
         assert!(cost_a.route.as_ref().unwrap().accepted(), "assembly must genuinely close on PAIRS");
         assert_eq!(ans_a, "甲在红台前。红台上的灯亮了。");
         assert_eq!(cost_a.close.changed, 0);
+        assert!(cost_a.paused.is_none());
 
         // Case B: multi-round verified revision flips row 4 ("山很高。") ON from non-empty [0].
         let mut d_rev = empty_dual();
@@ -3745,6 +3810,7 @@ mod no_learn_probes {
         assert!(exp_b.verified_paths.iter().any(|p| p.round >= 2 && p.target.row == Some(4)));
         assert_check_accounting(exp_b);
         assert_eq!(cost_b.close.changed, 1);
+        assert!(cost_b.paused.is_none());
         assert_eq!(ans_b, "甲在红台前。山很高。", "Loop::answer must NOT let assembly overwrite verified directed revision");
 
         // Case C: ablate middle M2 block (`ch_yi -> ch_zhong`) -> revision disappears!
@@ -3754,6 +3820,7 @@ mod no_learn_probes {
         let mut cost_c = Cost::default();
         let ans_c = c_abl.answer(&r_abl, &text, prompt, &mut cost_c)?;
         assert_eq!(cost_c.close.changed, 0);
+        assert!(cost_c.paused.is_none());
         assert_eq!(ans_c, "甲在红台前。红台上的灯亮了。");
         Ok(())
     }
@@ -3797,7 +3864,7 @@ mod no_learn_probes {
         let disputed = vec![false; 4];
         let bank = consolidate::ConsolidatedBank::default();
         let mut stats = reread::Stats::default();
-        let mut state = explore::start_exploration(&d, &g, &q_vec, &s_vecs, &atoms, &bank);
+        let mut state = explore::start_exploration(&d, &g, &base, &q_vec, &s_vecs, &atoms, &bank);
         explore::resume_exploration(
             &mut state, &cycle, &reader, &text, prompt, &g, None, &base, 6, &mut stats,
         )?;
@@ -3964,7 +4031,7 @@ mod no_learn_probes {
         let atoms_no_bridge = &atoms_full[..3];
         let mut s_nb = s_vecs.clone();
         s_nb[2] = ActiveDVec::default();
-        let mut st_nb = explore::start_exploration(&d, &g, &q_vec, &s_nb, atoms_no_bridge, &bank);
+        let mut st_nb = explore::start_exploration(&d, &g, &base, &q_vec, &s_nb, atoms_no_bridge, &bank);
         let mut rstats = reread::Stats::default();
         explore::resume_exploration(
             &mut st_nb, &cycle, &reader, &text, "踏？", &g, Some(&opening), &base, 1, &mut rstats,
@@ -4024,9 +4091,9 @@ mod no_learn_probes {
             let ga = wb.record_verified_derivation(1, 0, root, 1, None, None, a_leaf, 2, b_leaf, true, X, 0.5, "ga".into());
             let gb = wb.record_verified_derivation(1, 0, root, 1, None, None, a_leaf, 3, c_leaf, true, Y, 0.5, "gb".into());
             let k_id = if swap_order {
-                wb.record_convergent_higher(1, 0, 0, root, gb, ga, 1, 0, X, ROT_Y_TO_X, ID3, Y, X, 0.5)
+                wb.record_convergent_higher(1, 0, 0, root, 0, root, gb, ga, 1, 0, X, ROT_Y_TO_X, ID3, Y, X, 0.5)
             } else {
-                wb.record_convergent_higher(1, 0, 0, root, ga, gb, 1, 0, X, ID3, ROT_Y_TO_X, X, Y, 0.5)
+                wb.record_convergent_higher(1, 0, 0, root, 0, root, ga, gb, 1, 0, X, ID3, ROT_Y_TO_X, X, Y, 0.5)
             };
             let ports: Vec<_> = wb
                 .active_premise_ports()
@@ -4083,7 +4150,7 @@ mod no_learn_probes {
         g_off.rows[0][0].grounded.push((10_410, X));
         g_off.rows[0][qe_off + 1].grounded.push((10_410, X));
         g_off.rows[0][qe_off + 1].grounded.push((10_402, X));
-        let mut st_off = explore::start_exploration(&d_off, &g_off, &q_off, &s_off, &atoms_off, &bank);
+        let mut st_off = explore::start_exploration(&d_off, &g_off, &base, &q_off, &s_off, &atoms_off, &bank);
         let mut rs_off = reread::Stats::default();
         explore::resume_exploration(
             &mut st_off, &c_off, &r_off, &t_off, "根？", &g_off, None, &[0.2, 0.2], 3, &mut rs_off,
@@ -4112,7 +4179,7 @@ mod no_learn_probes {
         g_o2.rows[0][0].grounded.push((10_410, X));
         g_o2.rows[0][qe_o2 + 1].grounded.push((10_410, X));
         g_o2.rows[0][qe_o2 + 1].grounded.push((10_402, X));
-        let mut st_o2 = explore::start_exploration(&d_off, &g_o2, &q_o2, &s_o2, &atoms_ord2, &bank);
+        let mut st_o2 = explore::start_exploration(&d_off, &g_o2, &base, &q_o2, &s_o2, &atoms_ord2, &bank);
         let mut rs_o2 = reread::Stats::default();
         explore::resume_exploration(
             &mut st_o2, &c_o2, &r_o2, &t_o2, "根？", &g_o2, None, &[0.2, 0.2], 3, &mut rs_o2,
@@ -4138,7 +4205,7 @@ mod no_learn_probes {
         g_o10.rows[0][0].grounded.push((10_410, X));
         g_o10.rows[0][qe_o10 + 1].grounded.push((10_410, X));
         g_o10.rows[0][qe_o10 + 1].grounded.push((10_402, X));
-        let mut st_o10 = explore::start_exploration(&d_off, &g_o10, &q_o10, &s_o10, &atoms_ord10, &bank);
+        let mut st_o10 = explore::start_exploration(&d_off, &g_o10, &base, &q_o10, &s_o10, &atoms_ord10, &bank);
         let mut rs_o10 = reread::Stats::default();
         explore::resume_exploration(
             &mut st_o10, &c_o10, &r_o10, &t_o10, "根？", &g_o10, None, &[0.2, 0.2], 4, &mut rs_o10,
@@ -4196,7 +4263,7 @@ mod no_learn_probes {
         assert!(entry.verify_proof_conditions_on_passage(&d3, &g3, &a3[0], &a3, &elig3).0);
 
         // Turn-11 #2: Post-recall causal replay & revocation on the recalled Consolidated node!
-        let mut st3 = explore::start_exploration(&d3, &g3, &q3, &s3, &a3, &bank);
+        let mut st3 = explore::start_exploration(&d3, &g3, &base, &q3, &s3, &a3, &bank);
         let c_id = st3
             .wb
             .nodes
@@ -4278,14 +4345,13 @@ mod no_learn_probes {
                 &a6,
                 true,
             )?;
-            // Give row 4 identical shared-room bindings so everything else is intact.
-            g6.rows[0][r_good.at].grounded.push((10_201, X));
-            g6.rows[0][qe6 + 1].grounded.push((10_201, X));
+            // Give row 0..4 identical shared-room bindings so every proof edge is grounded on g6.
+            attach_4tier_bindings(&mut g6, qe6, r_good.at);
             let elig6: BTreeSet<usize> = (2..a6.len()).collect();
             let (hits6, _) = bank.recall_on_passage(&d3, &g6, &a6, &elig6);
             assert_eq!(hits6.len(), 1, "good_first={good_first}");
             assert_eq!(hits6[0].root_ids, [good_idx, good_idx], "good_first={good_first}");
-            let st6 = explore::start_exploration(&d3, &g6, &q6, &s6, &a6, &bank);
+            let st6 = explore::start_exploration(&d3, &g6, &base, &q6, &s6, &a6, &bank);
             let c_node = st6
                 .wb
                 .nodes
@@ -4347,16 +4413,16 @@ mod no_learn_probes {
             let root = Atom { row: None, at: 0, slot: 10_010, channel: 1, vector: X };
             let a_leaf = Atom { row: Some(0), at: 0, slot: 10_011, channel: 2, vector: X };
             let b_leaf = Atom { row: Some(1), at: 0, slot: 10_012, channel: 6, vector: X };
-            let c_leaf = Atom { row: Some(0), at: 0, slot: 10_013, channel: 3, vector: Y };
+            let c_leaf = Atom { row: Some(0), at: 1, slot: 10_013, channel: 3, vector: Y };
             let d_leaf = Atom { row: Some(1), at: 0, slot: 10_014, channel: 6, vector: Y };
             let l_leaf = Atom { row: Some(2), at: 0, slot: 10_015, channel: 8, vector: Y };
             let mut wb = explore::RelationWorkbench::from_initial_atoms(&[root, a_leaf, b_leaf, c_leaf, d_leaf, l_leaf]);
             let ga = wb.record_verified_derivation(1, 0, root, 1, None, None, a_leaf, 2, b_leaf, true, X, 0.5, "ga".into());
             let gb = wb.record_verified_derivation(1, 0, root, 3, None, None, c_leaf, 4, d_leaf, true, Y, 0.5, "gb".into());
             let k_id = if swap_order {
-                wb.record_convergent_higher(1, 0, 0, root, gb, ga, 1, 0, X, ROT_Y_TO_X, ID3, Y, X, 0.5)
+                wb.record_convergent_higher(1, 0, 0, root, 0, root, gb, ga, 1, 0, X, ROT_Y_TO_X, ID3, Y, X, 0.5)
             } else {
-                wb.record_convergent_higher(1, 0, 0, root, ga, gb, 1, 0, X, ID3, ROT_Y_TO_X, X, Y, 0.5)
+                wb.record_convergent_higher(1, 0, 0, root, 0, root, ga, gb, 1, 0, X, ID3, ROT_Y_TO_X, X, Y, 0.5)
             };
             let gb_idx = if swap_order { 0 } else { 1 };
             let m_id = wb.record_verified_derivation(2, 0, root, k_id, Some(gb_idx), Some(gb), d_leaf, 5, l_leaf, true, Y, 0.5, "m".into());
@@ -4596,7 +4662,7 @@ mod no_learn_probes {
         let disp = vec![false; 6];
         let bank = consolidate::ConsolidatedBank::default();
 
-        let mut st_full = explore::start_exploration(&d, &g, &q_vec, &s_vecs, &atoms, &bank);
+        let mut st_full = explore::start_exploration(&d, &g, &base, &q_vec, &s_vecs, &atoms, &bank);
         let mut rs_full = reread::Stats::default();
         explore::resume_exploration(
             &mut st_full, &cycle, &reader, &text, "根？", &g, None, &base, 8, &mut rs_full,
@@ -4606,7 +4672,7 @@ mod no_learn_probes {
             &disp, &model, false, &mut rs_full,
         )?;
 
-        let mut st_split = explore::start_exploration(&d, &g, &q_vec, &s_vecs, &atoms, &bank);
+        let mut st_split = explore::start_exploration(&d, &g, &base, &q_vec, &s_vecs, &atoms, &bank);
         let mut rs_split = reread::Stats::default();
         explore::resume_exploration(
             &mut st_split, &cycle, &reader, &text, "根？", &g, None, &base, 2, &mut rs_split,
@@ -4877,9 +4943,8 @@ mod no_learn_probes {
             &["火起。", "水沸。", "汽升。", "盖动。", "壶响。"],
             "根？", &[], &d_dual, None, &a_dual, true,
         )?;
-        g_dual.rows[0][0].grounded.push((10_201, X));
-        g_dual.rows[0][qe_d + 1].grounded.push((10_201, X));
-        let st_dual = explore::start_exploration(&d_dual, &g_dual, &q_dual, &s_dual, &a_dual, &bank);
+        attach_4tier_bindings(&mut g_dual, qe_d, 0);
+        let st_dual = explore::start_exploration(&d_dual, &g_dual, &base, &q_dual, &s_dual, &a_dual, &bank);
         assert_eq!(st_dual.consolidated_hits.len(), 1);
         assert_eq!(st_dual.consolidated_hits[0].root_ids, [0, 1]);
         let cd_id = st_dual.wb.nodes.iter()
@@ -4941,11 +5006,12 @@ mod no_learn_probes {
             let mut a_mv = if weak_first { vec![r_weak, r_strong] } else { vec![r_strong, r_weak] };
             a_mv.extend_from_slice(&a3[1..]);
             a_mv.push(z_atom);
-            let (_, _, _, g_mv, _, _, q_mv, s_mv) = static_fixture(
+            let (_, _, _, mut g_mv, qe_mv, _, q_mv, s_mv) = static_fixture(
                 &["火起。", "水沸。", "汽升。", "盖动。", "壶响。", "客来。"],
                 "根？", &[], &d_mv, None, &a_mv, true,
             )?;
-            let mut st_mv = explore::start_exploration(&d_mv, &g_mv, &q_mv, &s_mv, &a_mv, &bank);
+            attach_4tier_bindings(&mut g_mv, qe_mv, 0);
+            let mut st_mv = explore::start_exploration(&d_mv, &g_mv, &base, &q_mv, &s_mv, &a_mv, &bank);
             let mut sigs: Vec<(usize, usize, u64)> = st_mv.wb.nodes.iter()
                 .filter(|n| n.source == explore::RelationSource::Consolidated)
                 .map(|n| {
@@ -5022,11 +5088,12 @@ mod no_learn_probes {
             a_dup.push(Atom { row: Some(0), at: 0, slot: 20_000 + k, channel: 2, vector: X });
             a_dup.push(Atom { row: Some(1), at: 0, slot: 21_000 + k, channel: 3, vector: X });
         }
-        let (t_dup, r_dup, c_dup, g_dup, _, _, q_dup, s_dup) = static_fixture(
+        let (t_dup, r_dup, c_dup, mut g_dup, qe_dup, _, q_dup, s_dup) = static_fixture(
             &["火起。", "水沸。", "汽升。", "盖动。", "壶响。"],
             "根？", &[], &d3, None, &a_dup, true,
         )?;
-        let mut st_res = explore::start_exploration(&d3, &g_dup, &q_dup, &s_dup, &a_dup, &bank);
+        attach_4tier_bindings(&mut g_dup, qe_dup, 0);
+        let mut st_res = explore::start_exploration(&d3, &g_dup, &base, &q_dup, &s_dup, &a_dup, &bank);
         assert!(st_res.recall_budget_exhausted && st_res.incomplete_recall_entry_ids == vec![entry.id]);
         assert_eq!(st_res.consolidated_hits.len(), 1);
         let checks_start = st_res.consolidation_recall_checks;
@@ -5034,13 +5101,13 @@ mod no_learn_probes {
         explore::resume_exploration(&mut st_res, &c_dup, &r_dup, &t_dup, "根？", &g_dup, None, &base, 4, &mut sr_res)?;
         assert!(!st_res.recall_budget_exhausted && st_res.incomplete_recall_entry_ids.is_empty(), "resume_exploration must drain saved recall cursor");
         assert!(st_res.consolidation_recall_checks > checks_start, "recall checks must advance past {checks_start}");
-        let st_full = explore::start_exploration_with_recall_budget(&d3, &g_dup, &q_dup, &s_dup, &a_dup, &bank, 100_000);
+        let st_full = explore::start_exploration_with_recall_budget(&d3, &g_dup, &base, &q_dup, &s_dup, &a_dup, &bank, 100_000);
         assert!(!st_full.recall_budget_exhausted);
         assert_eq!(st_res.consolidated_hits.len(), st_full.consolidated_hits.len());
         assert_eq!(st_res.consolidation_recall_checks, st_full.consolidation_recall_checks);
 
         // Tight chunk budget on clean Passage 3 resumes and lands the hit inside round 1.
-        let mut st_tight = explore::start_exploration_with_recall_budget(&d3, &g3, &q3, &s3, &a3, &bank, 6);
+        let mut st_tight = explore::start_exploration_with_recall_budget(&d3, &g3, &base, &q3, &s3, &a3, &bank, 6);
         assert!(st_tight.consolidated_hits.is_empty() && st_tight.recall_budget_exhausted);
         let mut sr_tight = reread::Stats::default();
         explore::resume_exploration(&mut st_tight, &c3, &r3, &t3, "根？", &g3, None, &base, 2, &mut sr_tight)?;
@@ -5051,11 +5118,17 @@ mod no_learn_probes {
         let mut a_cov = a3.clone();
         a_cov.push(Atom { row: Some(4), at: 1, slot: 10_115, channel: 6, vector: X }); // F2
         a_cov.push(Atom { row: Some(4), at: 1, slot: 10_116, channel: 7, vector: Y }); // I2
-        let (_, _, _, g_cov, _, _, q_cov, s_cov) = static_fixture(
+        let (_, _, _, mut g_cov, qe_cov, _, q_cov, s_cov) = static_fixture(
             &["火起。", "水沸。", "汽升。", "盖动。", "壶响。"],
             "根？", &[], &d3, None, &a_cov, true,
         )?;
-        let st_cov = explore::start_exploration(&d3, &g_cov, &q_cov, &s_cov, &a_cov, &bank);
+        attach_4tier_bindings(&mut g_cov, qe_cov, 0);
+        // Distinct shared bindings for F2/I2 at row 4 offset 1 (without aliasing offset 0).
+        g_cov.rows[2][qe_cov + 1].grounded.push((10_215, X));
+        g_cov.rows[4][qe_cov + 2].grounded.push((10_215, X));
+        g_cov.rows[3][qe_cov + 1].grounded.push((10_216, Y));
+        g_cov.rows[4][qe_cov + 2].grounded.push((10_216, Y));
+        let st_cov = explore::start_exploration(&d3, &g_cov, &base, &q_cov, &s_cov, &a_cov, &bank);
         let cids: Vec<usize> = st_cov.wb.nodes.iter()
             .filter(|n| n.source == explore::RelationSource::Consolidated)
             .map(|n| n.id)
@@ -5157,6 +5230,7 @@ mod no_learn_probes {
             let lns = ["火起。", "水沸。", "汽升。", "盖动。", "壶响。", "客来。", "雾散。"];
             let (tx, rd, cy, mut gg, qe, mut mm, qv, sv) =
                 static_fixture(&lns, "根？", &[], &dd, Some(&op), &ats, true).unwrap();
+            attach_4tier_bindings(&mut gg, qe, 0);
             // Shared room binding K ("壶", row 4 at=0) <-> Z ("客", row 5 at=0).
             gg.rows[4][qe + 1].grounded.push((10_301, X));
             gg.rows[5][qe + 1].grounded.push((10_301, X));
@@ -5175,7 +5249,7 @@ mod no_learn_probes {
         // --- Subtest 1 (Turn-13 #1 / B36/B39): Sideline RootTarget conflict K -> W must NOT revoke intact K ---
         for (w_z, w_w) in [(4.0, 2.0), (2.0, 4.0)] {
             let (tx, rd, cy, gg, op, dd, mm, qv, sv, ats, base, z_id, _w_id) = build_zw(w_z, w_w, 1, false);
-            let mut st = explore::start_exploration(&dd, &gg, &qv, &sv, &ats, &bank);
+            let mut st = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &bank);
             let k_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap().id;
             let mut rs = reread::Stats::default();
             explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, Some(&op), &base, 1, &mut rs)?;
@@ -5190,7 +5264,8 @@ mod no_learn_probes {
             let (acc, rep, vrep) = explore::finalize_exploration(
                 &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
             )?;
-            assert_eq!(vrep.messages.len(), 1);
+            // B51: 4 equivalent bound branch messages from active 4-tier K + 1 message from K -> Z.
+            assert_eq!(vrep.messages.len(), 5);
             assert!(acc[5], "valid K -> Z must be accepted despite sideline W conflict ({w_z},{w_w})");
             assert_check_accounting(&rep);
         }
@@ -5198,7 +5273,7 @@ mod no_learn_probes {
         // --- Subtest 2A (Turn-13 #2): Genuine RootVia conflict revokes K; within-batch order (4,2) vs (2,4) is invariant ---
         for (w_z, w_w) in [(4.0, 2.0), (2.0, 4.0)] {
             let (tx, rd, cy, gg, op, dd, mm, qv, sv, ats, base, z_id, _w_id) = build_zw(w_z, w_w, 2, false);
-            let mut st = explore::start_exploration(&dd, &gg, &qv, &sv, &ats, &bank);
+            let mut st = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &bank);
             let k_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap().id;
             let mut rs = reread::Stats::default();
             explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, Some(&op), &base, 1, &mut rs)?;
@@ -5215,8 +5290,18 @@ mod no_learn_probes {
             let (acc, rep, vrep) = explore::finalize_exploration(
                 &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
             )?;
-            assert!(vrep.messages.is_empty(), "revoked batch must leave 0 messages ({w_z},{w_w})");
-            assert!(rep.verified_paths.is_empty());
+            // B52: Because `PV#K` ("根" vs "壶") is attached to `gg` before round 1, `K` is revoked
+            // up front and leaves 0 `K` / `K->Z` / `->壶(row 4)` messages (only the innocent
+            // released leaf edge `A(10101)->B(10102)` on rows 0->1 may verify in round 1).
+            let k_or_z_msgs: Vec<_> = vrep
+                .messages
+                .iter()
+                .map(|&i| &vrep.proposals[i])
+                .filter(|p| p.via.row == Some(4) || p.target.row == Some(4) || p.target.row == Some(5))
+                .map(|p| (p.via.row, p.via.slot, p.target.row, p.target.slot))
+                .collect();
+            assert!(k_or_z_msgs.is_empty(), "revoked K must leave 0 K/Z messages ({w_z},{w_w}): {k_or_z_msgs:?}");
+            assert!(rep.verified_paths.iter().all(|p| p.via_id != k_id && p.target_id != z_id && p.target.row != Some(4)));
             assert!(!acc[5] && (rep.after[5] - 0.25).abs() <= 1e-9, "Z must stay at base 0.25 ({w_z},{w_w})");
             assert_check_accounting(&rep);
         }
@@ -5225,14 +5310,14 @@ mod no_learn_probes {
         // preserves historical audit trail, marks DagReplay/descent inactive, and spares Z if independent P -> Z exists ---
         {
             let (tx, rd, cy, gg, op, dd, mm, qv, sv, ats, base, z_id, _) = build_zw(4.0, 0.0, 0, false);
-            let mut st = explore::start_exploration(&dd, &gg, &qv, &sv, &ats, &bank);
+            let mut st = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &bank);
             let k_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap().id;
             let mut rs = reread::Stats::default();
             explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, Some(&op), &base, 1, &mut rs)?;
             let (acc_before, rep_before, vrep_before) = explore::finalize_exploration(
                 &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
             )?;
-            assert!(acc_before[5] && rep_before.after[5] > 0.5 && vrep_before.messages.len() == 1);
+            assert!(acc_before[5] && rep_before.after[5] > 0.5 && vrep_before.messages.len() == 5);
 
             // Directly revoke K on the workbench (without running another round!).
             st.wb.revoke_consolidated_node(k_id);
@@ -5264,7 +5349,7 @@ mod no_learn_probes {
         // Independent alternative proof P -> Z survives when K is revoked!
         {
             let (tx, rd, cy, gg, op, dd, mm, qv, sv, ats, base, z_id, _) = build_zw(4.0, 0.0, 0, true);
-            let mut st = explore::start_exploration(&dd, &gg, &qv, &sv, &ats, &bank);
+            let mut st = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &bank);
             let k_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap().id;
             let mut rs = reread::Stats::default();
             explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, Some(&op), &base, 4, &mut rs)?;
@@ -5301,8 +5386,9 @@ mod no_learn_probes {
             }
             ats.extend_from_slice(&a3[2..]); // B, D, H, F, I
             ats.push(z_atom);
-            let (_, _, _, gg, _, _, qv, sv) = static_fixture(&lns6, "根？", &[], &d_alt, None, &ats, true)?;
-            let st = explore::start_exploration(&d_alt, &gg, &qv, &sv, &ats, &bank);
+            let (_, _, _, mut gg, qe_alt, _, qv, sv) = static_fixture(&lns6, "根？", &[], &d_alt, None, &ats, true)?;
+            attach_4tier_bindings(&mut gg, qe_alt, 0);
+            let st = explore::start_exploration(&d_alt, &gg, &base5, &qv, &sv, &ats, &bank);
             let weights_bits: Vec<u64> = st.wb.nodes.iter()
                 .filter(|n| n.source == explore::RelationSource::Consolidated)
                 .map(|n| n.premise_weight.to_bits())
@@ -5354,11 +5440,12 @@ mod no_learn_probes {
         let mut ats_sib = a3.clone();
         let a2_id = ats_sib.len();
         ats_sib.push(Atom { row: Some(0), at: 0, slot: 20_101, channel: 2, vector: X });
-        let (ts, rs_r, cs, gs, _, _, qs, ss) = static_fixture(
+        let (ts, rs_r, cs, mut gs, qe_s, _, qs, ss) = static_fixture(
             &["火起。", "水沸。", "汽升。", "盖动。", "壶响。"],
             "根？", &[], &d3, None, &ats_sib, true,
         )?;
-        let mut st_sib = explore::start_exploration(&d3, &gs, &qs, &ss, &ats_sib, &bank);
+        attach_4tier_bindings(&mut gs, qe_s, 0);
+        let mut st_sib = explore::start_exploration(&d3, &gs, &base5, &qs, &ss, &ats_sib, &bank);
         assert_eq!(st_sib.consolidated_hits.len(), 1);
         let k_a1 = st_sib.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap().id;
         let checks_before_rev = st_sib.consolidation_recall_checks;
@@ -5430,6 +5517,7 @@ mod no_learn_probes {
             let lns = ["火起。", "水沸。", "汽升。", "盖动。", "壶响。", "客来。", "雾散。"];
             let (tx, rd, cy, mut gg, qe, mut mm, qv, sv) =
                 static_fixture(&lns, "根？", &[], &dd, None, &ats, true)?;
+            attach_4tier_bindings(&mut gg, qe, 0);
             gg.rows[4][qe + 1].grounded.push((10_301, X));
             gg.rows[5][qe + 1].grounded.push((10_301, X));
             gg.rows[0][0].grounded.push((10_410, X));
@@ -5439,7 +5527,7 @@ mod no_learn_probes {
             mm.ports.m1.insert((2, 17), [scale3(X, 25.0), [0.; 3], [0.; 3]]); // lifts Z (2*8+1=17)
             let base = [0.20, 0.20, 0.20, 0.20, 0.10, 0.25, 0.10];
 
-            let mut st = explore::start_exploration(&dd, &gg, &qv, &sv, &ats, &bank);
+            let mut st = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &bank);
             let k1_id = st.wb.nodes.iter()
                 .filter(|n| n.source == explore::RelationSource::Consolidated)
                 .max_by(|a, b| a.premise_weight.total_cmp(&b.premise_weight))
@@ -5492,11 +5580,12 @@ mod no_learn_probes {
             ats.push(Atom { row: Some(0), at: 0, slot: 20_101, channel: 2, vector: X }); // A2
             let r2_id = ats.len();
             ats.push(Atom { row: None, at: 0, slot: 10_300, channel: 1, vector: [0.6, 0.8, 0.0] }); // R2
-            let (tx, rd, cy, gg, _, _, qv, sv) = static_fixture(
+            let (tx, rd, cy, mut gg, qe_mr, _, qv, sv) = static_fixture(
                 &["火起。", "水沸。", "汽升。", "盖动。", "壶响。"],
                 "根？", &[], &d3, None, &ats, true,
             )?;
-            let mut st = explore::start_exploration(&d3, &gg, &qv, &sv, &ats, &bank);
+            attach_4tier_bindings(&mut gg, qe_mr, 0);
+            let mut st = explore::start_exploration(&d3, &gg, &base5, &qv, &sv, &ats, &bank);
             let active_k_ids = |s: &explore::ExplorationState| -> Vec<usize> {
                 s.wb.nodes.iter()
                     .filter(|n| n.source == explore::RelationSource::Consolidated && s.wb.is_node_currently_active(n.id))
@@ -5527,98 +5616,1691 @@ mod no_learn_probes {
             assert!(st.wb.nodes[recovered].premises.contains(&a2_id) && !st.wb.nodes[recovered].premises.contains(&1));
         }
 
-        // --- Subtest 3 & 4 (Turn-14 #3 + Full Lifecycle + #4 JSON trace):
-        // Natural stop -> idempotent resume -> revoke P1 (both via revoke_consolidated and bare wb
-        // revoke) -> reactivate & P2 takes over -> revoke P2 -> Z reverts -> inject new valid
-        // evidence & reactivate -> Z accepted again! ---
-        for (a2_vec, use_bare_wb_revoke) in [(X, false), ([0.6, 0.8, 0.0], true)] {
+        // --- Subtest 3 & 4 (Turn-14 #3 + Full Lifecycle + #4 JSON trace + P1 2x2 contract matrix):
+        // Natural stop -> idempotent resume -> full `{same_geom, diff_geom} x {revoke_consolidated,
+        // bare wb.revoke_consolidated_node}` matrix -> reactivate & check takeover contract ->
+        // revoke P2 (when present) -> Z reverts -> inject new valid evidence & reactivate -> Z accepted! ---
+        for (a2_vec, is_same_geom) in [(X, true), ([0.6, 0.8, 0.0], false)] {
+            for use_bare_wb_revoke in [false, true] {
+                let mut dd = d3.clone();
+                dd.m2.insert((6, 8), [scale3(X, 4.0), [0.; 3], [0.; 3]]); // K -> Z
+                dd.m1.insert((1, 10), [scale3(X, 1.0), [0.; 3], [0.; 3]]); // R -> E_new
+                dd.m2.insert((10, 8), [scale3(X, 1.0), [0.; 3], [0.; 3]]); // E_new -> Z
+                let mut ats = a3.clone();
+                ats.push(Atom { row: Some(0), at: 0, slot: 20_101, channel: 2, vector: a2_vec }); // A2
+                ats.push(Atom { row: Some(5), at: 0, slot: 10_108, channel: 8, vector: X }); // Z
+                let lns = ["火起。", "水沸。", "汽升。", "盖动。", "壶响。", "客来。", "雾散。"];
+                let (tx, rd, cy, mut gg, qe, mut mm, qv, sv) =
+                    static_fixture(&lns, "根？", &[], &dd, None, &ats, true)?;
+                attach_4tier_bindings(&mut gg, qe, 0);
+                gg.rows[4][qe + 1].grounded.push((10_301, X));
+                gg.rows[5][qe + 1].grounded.push((10_301, X));
+                gg.rows[0][0].grounded.push((10_420, X));
+                gg.rows[0][qe + 2].grounded.push((10_400, X));
+                gg.rows[0][qe + 2].grounded.push((10_420, X));
+                gg.rows[0][qe + 2].grounded.push((10_421, X));
+                gg.rows[5][qe + 1].grounded.push((10_421, X));
+                mm.ports.m1.insert((2, 17), [scale3(X, 25.0), [0.; 3], [0.; 3]]);
+                let base = [0.20, 0.20, 0.20, 0.20, 0.10, 0.25, 0.10];
+
+                let mut st = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &bank);
+                let mut rs = reread::Stats::default();
+                explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
+                assert_ne!(st.termination, explore::TerminationReason::BudgetReached, "must reach natural stop");
+                let stopped_rounds = st.completed_rounds;
+                // Idempotent when idle with no intervention!
+                explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
+                assert_eq!(st.completed_rounds, stopped_rounds, "idle resume without revocation must be a no-op");
+
+                let (acc_init, _, _) = explore::finalize_exploration(
+                    &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
+                )?;
+                assert!(acc_init[5]);
+
+                // Stage 1: revoke P1 (strongest K) AFTER natural stop.
+                let k1 = st.wb.nodes.iter()
+                    .filter(|n| n.source == explore::RelationSource::Consolidated && st.wb.is_node_currently_active(n.id))
+                    .max_by(|a, b| a.premise_weight.total_cmp(&b.premise_weight))
+                    .unwrap().id;
+                let expect_takeover = !(is_same_geom && use_bare_wb_revoke);
+                if use_bare_wb_revoke {
+                    st.wb.revoke_consolidated_node(k1);
+                    // Workbench-only contract: never reopens `recall_cursor` or `incomplete_recall_entry_ids`.
+                    assert!(!st.recall_budget_exhausted, "bare wb revoke must not reopen recall cursor");
+                    assert!(st.incomplete_recall_entry_ids.is_empty());
+                } else {
+                    st.revoke_consolidated(k1);
+                    assert_eq!(st.termination, explore::TerminationReason::BudgetReached);
+                    assert_eq!(
+                        st.recall_budget_exhausted, is_same_geom,
+                        "only same-geometry sibling needs warm-cache cursor reopen (same={is_same_geom})"
+                    );
+                }
+                explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
+                assert!(!st.recall_budget_exhausted);
+                let active_ks: Vec<usize> = st.wb.nodes.iter()
+                    .filter(|n| n.source == explore::RelationSource::Consolidated && st.wb.is_node_currently_active(n.id))
+                    .map(|n| n.id)
+                    .collect();
+                let (acc_p2, rep_p2, _) = explore::finalize_exploration(
+                    &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
+                )?;
+                if expect_takeover {
+                    assert!(st.completed_rounds > stopped_rounds, "scheduler must restart after post-stop revocation (same={is_same_geom}, bare={use_bare_wb_revoke})");
+                    assert_eq!(active_ks.len(), 1, "expected exactly 1 active P2 shortcut (same={is_same_geom}, bare={use_bare_wb_revoke})");
+                    assert!(acc_p2[5] && rep_p2.after[5] > 0.5, "P2 must take over and accept Z (same={is_same_geom}, bare={use_bare_wb_revoke})");
+                } else {
+                    // Only `(same_geom, bare wb revoke)` intentionally skips cursor recovery (`active_ks` stays empty,
+                    // no K2 Consolidated hit recalled). Because B52 requires intact grounded bindings on `gg`, running
+                    // 8 rounds lets the restored lower leaves re-derive the 4-tier proof from scratch (instead of
+                    // hitting a Consolidated shortcut), so verify Z is NOT derived via any active Consolidated node.
+                    assert!(active_ks.is_empty(), "bare wb revoke must not recall identical-geometry sibling K2");
+                    assert!(
+                        !st.active_verified_paths().iter().any(|p| p.target.row == Some(5) && st.wb.nodes[p.via_id].source == explore::RelationSource::Consolidated),
+                        "without K2 recall Z must not come from a Consolidated shortcut"
+                    );
+                    assert!(
+                        st.wb.nodes.iter().any(|n| n.source == explore::RelationSource::ConvergentHigher && st.wb.is_node_currently_active(n.id)),
+                        "restored grounded leaves re-derive ConvergentHigher from scratch when cursor is not reopened"
+                    );
+                    assert!(acc_p2[5] && rep_p2.after[5] > 0.5);
+                }
+
+                // Check serialized JSON of revoked trace carries `currently_active: false, verified: false`!
+                let traces_json = serde_json::to_value(&rep_p2.recursive_descents).unwrap();
+                let rev_trace = traces_json.as_array().unwrap().iter()
+                    .find(|t| t["start_node_id"] == k1)
+                    .expect("revoked K1 trace must be serialized");
+                assert_eq!(rev_trace["acyclic"], true);
+                assert_eq!(rev_trace["all_so3_valid"], true);
+                assert_eq!(rev_trace["currently_active"], false);
+                assert_eq!(rev_trace["verified"], false);
+                assert_check_accounting(&rep_p2);
+
+                // Stage 2: when P2 took over, revoke P2 -> K exhausted -> Z reverts to base 0.25!
+                if let Some(&k2) = active_ks.first() {
+                    st.revoke_consolidated(k2);
+                    let (acc_none, rep_none, _) = explore::finalize_exploration(
+                        &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
+                    )?;
+                    assert!(!acc_none[5] && (rep_none.after[5] - 0.25).abs() <= 1e-9, "Z must revert when all K proofs revoked");
+                }
+
+                // Stage 3: inject fresh valid evidence E_new & reactivate -> Z accepted again!
+                let next_round = st.completed_rounds + 1;
+                let e_id = st.wb.inject_reread_split_atom(next_round, Some(0), 3, 6, 1, 10_400, 0, 10, X).unwrap();
+                st.all_split_evidence.push_static_for_test(Some(0), 3, 6, 10_400, 0, 10, X);
+                st.ss_work[0].push(10, X);
+                assert_eq!(st.wb.nodes[e_id].source, explore::RelationSource::RereadSplit);
+                st.reactivate_for_new_evidence();
+                explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
+                let (acc_reborn, rep_reborn, _) = explore::finalize_exploration(
+                    &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
+                )?;
+                assert!(acc_reborn[5] && rep_reborn.after[5] > 0.5, "Z must be re-accepted after injecting valid new evidence (same={is_same_geom}, bare={use_bare_wb_revoke})");
+                assert_check_accounting(&rep_reborn);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_turn15_round_invariant_acceptance_and_downstream_chain() -> Result<()> {
+        let base5 = [0.20, 0.20, 0.20, 0.20, 0.10];
+        let disp5 = vec![false; 5];
+        let empty_bank = consolidate::ConsolidatedBank::default();
+        let (t1, r1, c1, g1, _, m1, q1, s1, a1) =
+            build_static_4tier_passage(&["风起。", "云涌。", "雨落。", "雷鸣。", "润土。"])?;
+        let mut st1 = reread::Stats::default();
+        let (_, rep1, _) = explore::run_exploration_with_budget(
+            &c1, &r1, &t1, "根？", &g1, None, &base5, &q1, &s1, &base5, &a1, &disp5, &m1,
+            &empty_bank, 8, false, &mut st1,
+        )?;
+        let (t2, r2, c2, g2, _, m2, q2, s2, a2) =
+            build_static_4tier_passage(&["春暖。", "冰融。", "溪涨。", "燕归。", "草青。"])?;
+        let mut st2 = reread::Stats::default();
+        let (_, rep2, _) = explore::run_exploration_with_budget(
+            &c2, &r2, &t2, "根？", &g2, None, &base5, &q2, &s2, &base5, &a2, &disp5, &m2,
+            &empty_bank, 8, false, &mut st2,
+        )?;
+        let mut witnesses = Vec::new();
+        for (title, rep) in [("篇甲", &rep1), ("篇乙", &rep2)] {
+            for hr in &rep.higher_relations {
+                if let Some(w) = consolidate::LearningWitness::from_higher_with_workbench(
+                    title, hr, &rep.workbench.nodes,
+                ) {
+                    witnesses.push(w);
+                }
+            }
+        }
+        let bank = consolidate::ConsolidatedBank::consolidate(&witnesses);
+        assert_eq!(bank.len(), 1);
+        let (_, _, _, _, d3, _, _, _, a3) =
+            build_static_4tier_passage(&["火起。", "水沸。", "汽升。", "盖动。", "壶响。"])?;
+        let lns = ["火起。", "水沸。", "汽升。", "盖动。", "壶响。", "客来。", "雾散。"];
+        let bits_vec = |xs: &[f64]| xs.iter().map(|v| v.to_bits()).collect::<Vec<u64>>();
+
+        // --- Subtest A (B36 / R1 / R4): Exact 6th-review repro + round perturbation invariance ---
+        // Under `disputed = [false; 7]` with non-empty initial `forward_passage` scores:
+        // K2 -> Z later-round takeover (round 2 or 3) MUST NOT flip unrelated Round-1 `P -> Q`,
+        // and mutating only `round` on verified paths MUST preserve `accepted_bits`, `half`, and
+        // `after` bit-for-bit (both with `P -> Q` present and with `P -> Q` absent as control).
+        for (a2_vec, expected_takeover_round, w_kz, enable_z_port, enable_pq) in [
+            (X, 3usize, 4.0f64, false, true),
+            ([0.6, 0.8, 0.0], 2usize, 4.0f64, false, true),
+            (X, 3usize, 4.0f64, false, false),
+            (X, 3usize, 0.01f64, true, true),
+            ([0.6, 0.8, 0.0], 2usize, 0.01f64, true, true),
+        ] {
             let mut dd = d3.clone();
-            dd.m2.insert((6, 8), [scale3(X, 4.0), [0.; 3], [0.; 3]]); // K -> Z
-            dd.m1.insert((1, 10), [scale3(X, 1.0), [0.; 3], [0.; 3]]); // R -> E_new
-            dd.m2.insert((10, 8), [scale3(X, 1.0), [0.; 3], [0.; 3]]); // E_new -> Z
+            dd.m2.insert((6, 8), [scale3(X, w_kz), [0.; 3], [0.; 3]]); // K -> Z
+            dd.m1.insert((1, 10), [scale3(X, 1.0), [0.; 3], [0.; 3]]); // R -> P
+            if enable_pq {
+                dd.m2.insert((10, 11), [scale3(X, 0.01), [0.; 3], [0.; 3]]); // P -> Q
+            }
             let mut ats = a3.clone();
             ats.push(Atom { row: Some(0), at: 0, slot: 20_101, channel: 2, vector: a2_vec }); // A2
-            ats.push(Atom { row: Some(5), at: 0, slot: 10_108, channel: 8, vector: X }); // Z
-            let lns = ["火起。", "水沸。", "汽升。", "盖动。", "壶响。", "客来。", "雾散。"];
+            let z_id = ats.len();
+            ats.push(Atom { row: Some(5), at: 0, slot: 10_108, channel: 8, vector: X }); // Z: 客
+            ats.push(Atom { row: Some(0), at: 1, slot: 10_400, channel: 10, vector: X }); // P: 起
+            let q_id = ats.len();
+            ats.push(Atom { row: Some(6), at: 0, slot: 10_401, channel: 11, vector: X }); // Q: 雾
             let (tx, rd, cy, mut gg, qe, mut mm, qv, sv) =
                 static_fixture(&lns, "根？", &[], &dd, None, &ats, true)?;
+            attach_4tier_bindings(&mut gg, qe, 0);
             gg.rows[4][qe + 1].grounded.push((10_301, X));
             gg.rows[5][qe + 1].grounded.push((10_301, X));
-            gg.rows[0][0].grounded.push((10_420, X));
-            gg.rows[0][qe + 2].grounded.push((10_400, X));
-            gg.rows[0][qe + 2].grounded.push((10_420, X));
-            gg.rows[0][qe + 2].grounded.push((10_421, X));
-            gg.rows[5][qe + 1].grounded.push((10_421, X));
-            mm.ports.m1.insert((2, 17), [scale3(X, 25.0), [0.; 3], [0.; 3]]);
-            let base = [0.20, 0.20, 0.20, 0.20, 0.10, 0.25, 0.10];
+            gg.rows[0][0].grounded.push((10_410, X));
+            gg.rows[0][qe + 2].grounded.push((10_410, X));
+            if enable_pq {
+                gg.rows[0][qe + 2].grounded.push((10_411, X));
+                gg.rows[6][qe + 1].grounded.push((10_411, X));
+            }
+            if enable_z_port {
+                mm.ports.m1.insert((2, 17), [scale3(X, 25.0), [0.; 3], [0.; 3]]);
+            }
+            mm.ports.m1.insert((2, 23), [scale3(X, 25.0), [0.; 3], [0.; 3]]);
+            let base = [0.20, 0.20, 0.20, 0.20, 0.80, 0.25, 0.10];
+            let before = dd.forward_passage(&base, &qv, &sv).3;
+            assert!(before.iter().any(|&v| v > 0.5), "initial score must be non-empty: {before:?}");
+            assert!(before[6] < 0.5, "Q must start below 0.5: {}", before[6]);
+            if enable_z_port {
+                assert!(before[5] < 0.5, "Z must start below 0.5 when testing self-round invariance: {}", before[5]);
+            } else {
+                assert!(before[5] > 0.5, "Z must start above 0.5 in 6th-review fixture: {}", before[5]);
+            }
 
-            let mut st = explore::start_exploration(&dd, &gg, &qv, &sv, &ats, &bank);
-            let mut rs = reread::Stats::default();
-            explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
-            assert_ne!(st.termination, explore::TerminationReason::BudgetReached, "must reach natural stop");
-            let stopped_rounds = st.completed_rounds;
-            // Idempotent when idle with no intervention!
-            explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
-            assert_eq!(st.completed_rounds, stopped_rounds, "idle resume without revocation must be a no-op");
-
-            let (acc_init, _, _) = explore::finalize_exploration(
-                &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
-            )?;
-            assert!(acc_init[5]);
-
-            // Stage 1: revoke P1 (strongest K) AFTER natural stop -> scheduler MUST reactivate!
-            let k1 = st.wb.nodes.iter()
-                .filter(|n| n.source == explore::RelationSource::Consolidated && st.wb.is_node_currently_active(n.id))
+            let mut st = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &bank);
+            let k1_id = st.wb.nodes.iter()
+                .filter(|n| n.source == explore::RelationSource::Consolidated)
                 .max_by(|a, b| a.premise_weight.total_cmp(&b.premise_weight))
                 .unwrap().id;
-            if use_bare_wb_revoke {
-                st.wb.revoke_consolidated_node(k1);
+            let mut rs = reread::Stats::default();
+            explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
+            assert_ne!(st.termination, explore::TerminationReason::BudgetReached);
+            assert!(
+                st.active_verified_paths()
+                    .iter()
+                    .filter(|p| !p.is_direct_hop)
+                    .all(|p| p.round == 1),
+                "unexpected 2+ hop round before revoke (a2={a2_vec:?}, w_kz={w_kz}, pq={enable_pq}): {:?}",
+                st.active_verified_paths()
+                    .iter()
+                    .map(|p| (p.round, p.is_direct_hop, p.via_id, p.target_id))
+                    .collect::<Vec<_>>()
+            );
+            let (acc_init, rep_init, vrep_init) = explore::finalize_exploration(
+                &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &[false; 7], &mm, false, &mut rs,
+            )?;
+            assert_check_accounting(&rep_init);
+
+            // Revoke K1 without resuming yet: K1 -> Z disappears while unrelated P -> Q is untouched.
+            st.revoke_consolidated(k1_id);
+            let (acc_mid, rep_mid, _) = explore::finalize_exploration(
+                &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &[false; 7], &mm, false, &mut rs,
+            )?;
+            assert_check_accounting(&rep_mid);
+
+            // Resume 8 rounds: K2 -> Z takes over in round 2 or 3; P -> Q stays unchanged in round 1.
+            explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
+            let z_path = st.active_verified_paths().into_iter().find(|p| p.target_id == z_id)
+                .expect("K2 -> Z must take over");
+            if enable_pq {
+                assert_eq!(
+                    z_path.round, expected_takeover_round,
+                    "a2={a2_vec:?} w_kz={w_kz} pq={enable_pq} active={:?}",
+                    st.active_verified_paths()
+                        .iter()
+                        .map(|p| (p.round, p.is_direct_hop, p.via_id, p.target_id))
+                        .collect::<Vec<_>>()
+                );
             } else {
-                st.revoke_consolidated(k1);
-                assert_eq!(st.termination, explore::TerminationReason::BudgetReached);
+                assert!(z_path.round >= 2, "expected later-round takeover, got {}", z_path.round);
             }
-            explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
-            assert!(st.completed_rounds > stopped_rounds, "scheduler must restart after post-stop revocation");
-            assert!(!st.recall_budget_exhausted);
-            let (acc_p2, rep_p2, _) = explore::finalize_exploration(
-                &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
+            if enable_pq {
+                let pq_path = st.active_verified_paths().into_iter().find(|p| p.target_id == q_id)
+                    .expect("P -> Q must remain active");
+                assert_eq!(pq_path.round, 1);
+            }
+            let (acc_take, rep_take, vrep_take) = explore::finalize_exploration(
+                &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &[false; 7], &mm, false, &mut rs,
             )?;
-            assert!(acc_p2[5] && rep_p2.after[5] > 0.5, "P2 must take over and accept Z");
+            assert_check_accounting(&rep_take);
+            // B51: active 4-tier K emits its 4 equivalent branch messages alongside K->Z (and optional P->Q).
+            // B51: active 4-tier K emits its 4 equivalent branch messages alongside K->Z (and optional P->Q);
+            // when `a2_vec != X`, both K1 (10101->10102) and K2 (20101->10102) are active initially (+1 edge,
+            // while their shared B->D, D->F, H->I edges deduplicate in `verified_report`).
+            let expected_take = if enable_pq { 6 } else { 5 };
+            let expected_init = expected_take + usize::from(a2_vec != X);
+            assert_eq!(vrep_init.messages.len(), expected_init, "init a2={a2_vec:?} pq={enable_pq}");
+            assert_eq!(vrep_take.messages.len(), expected_take, "take a2={a2_vec:?} pq={enable_pq}");
 
-            // Check serialized JSON of revoked trace carries `currently_active: false, verified: false`!
-            let traces_json = serde_json::to_value(&rep_p2.recursive_descents).unwrap();
-            let rev_trace = traces_json.as_array().unwrap().iter()
-                .find(|t| t["start_node_id"] == k1)
-                .expect("revoked K1 trace must be serialized");
-            assert_eq!(rev_trace["acyclic"], true);
-            assert_eq!(rev_trace["all_so3_valid"], true);
-            assert_eq!(rev_trace["currently_active"], false);
-            assert_eq!(rev_trace["verified"], false);
+            // Unified round-invariant criterion: Q's acceptance bit and score are identical across
+            // initial (round 1), post-revoke, and post-takeover (round 2/3) — and false when absent.
+            assert_eq!(acc_init[6], enable_pq, "enable_pq={enable_pq} a2={a2_vec:?}");
+            assert_eq!(acc_mid[6], enable_pq, "revoking unrelated K1 must not flip Q");
+            assert_eq!(acc_take[6], enable_pq, "later-round K2->Z takeover must not flip Q");
+            assert_eq!(rep_init.after[6].to_bits(), rep_mid.after[6].to_bits());
+            assert_eq!(rep_mid.after[6].to_bits(), rep_take.after[6].to_bits());
+            if enable_pq && !enable_z_port {
+                let expected_q = if a2_vec == X { 10.3399341115 } else { 10.2806435989624 };
+                assert!(
+                    (rep_take.after[6] - expected_q).abs() < 1e-6,
+                    "expected Q={expected_q}, got {}",
+                    rep_take.after[6]
+                );
+                assert!(
+                    (rep_take.after[5] - 1.1575).abs() < 1e-6,
+                    "expected Z=1.1575, got {}",
+                    rep_take.after[5]
+                );
+            }
+            if !enable_pq {
+                assert_eq!(rep_take.after[6].to_bits(), before[6].to_bits());
+            }
+            // Z is also round-invariant between K1->Z (r1) and K2->Z (r2/3), and drops cleanly in mid when port-driven.
+            assert_eq!(acc_init[5], true);
+            assert_eq!(acc_take[5], true);
+            assert_eq!(rep_init.after[5].to_bits(), rep_take.after[5].to_bits());
+            assert_eq!(acc_mid[5], !enable_z_port);
+            if enable_z_port {
+                assert_eq!(rep_mid.after[5].to_bits(), before[5].to_bits());
+            } else {
+                assert_eq!(rep_take.after[5].to_bits(), before[5].to_bits());
+            }
+            assert_eq!(acc_init, acc_take);
 
-            // Stage 2: revoke P2 -> K exhausted -> Z reverts to base 0.25!
-            let k2 = st.wb.nodes.iter()
-                .filter(|n| n.source == explore::RelationSource::Consolidated && st.wb.is_node_currently_active(n.id))
-                .next().unwrap().id;
-            st.revoke_consolidated(k2);
-            let (acc_none, rep_none, _) = explore::finalize_exploration(
-                &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
+            // Mutate ONLY `round` on verified paths (Z -> 1, and Z -> 1 with Q -> 5): output is bit-exact!
+            let mut st_r1 = st.clone();
+            for vp in &mut st_r1.verified_paths {
+                if vp.target_id == z_id {
+                    vp.round = 1;
+                }
+            }
+            let (acc_r1, rep_r1, vrep_r1) = explore::finalize_exploration(
+                &st_r1, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &[false; 7], &mm, false, &mut rs,
             )?;
-            assert!(!acc_none[5] && (rep_none.after[5] - 0.25).abs() <= 1e-9, "Z must revert when all K proofs revoked");
+            assert_eq!(acc_r1, acc_take, "relabelling Z round -> 1 must not change accepted_bits");
+            assert_eq!(bits_vec(&rep_r1.half), bits_vec(&rep_take.half));
+            assert_eq!(bits_vec(&rep_r1.after), bits_vec(&rep_take.after));
+            assert_eq!(vrep_r1.messages, vrep_take.messages);
 
-            // Stage 3: inject fresh valid evidence E_new & reactivate -> Z accepted again!
-            let next_round = st.completed_rounds + 1;
-            let e_id = st.wb.inject_reread_split_atom(next_round, Some(0), 3, 6, 1, 10_400, 0, 10, X).unwrap();
-            st.all_split_evidence.push_static_for_test(Some(0), 3, 6, 10_400, 0, 10, X);
-            st.ss_work[0].push(10, X);
-            assert_eq!(st.wb.nodes[e_id].source, explore::RelationSource::RereadSplit);
-            st.reactivate_for_new_evidence();
-            explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
-            let (acc_reborn, rep_reborn, _) = explore::finalize_exploration(
-                &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[true; 7], &mm, false, &mut rs,
+            let mut st_swap = st.clone();
+            for vp in &mut st_swap.verified_paths {
+                vp.round = if vp.target_id == z_id { 1 } else { 5 };
+            }
+            let (acc_swap, rep_swap, _) = explore::finalize_exploration(
+                &st_swap, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &[false; 7], &mm, false, &mut rs,
             )?;
-            assert!(acc_reborn[5] && rep_reborn.after[5] > 0.5, "Z must be re-accepted after injecting valid new evidence");
-            assert_check_accounting(&rep_reborn);
+            assert_eq!(acc_swap, acc_take, "swapping path round labels must not change accepted_bits");
+            assert_eq!(bits_vec(&rep_swap.after), bits_vec(&rep_take.after));
         }
+
+        // --- Subtest B (positive control): Downstream chain `K -> Z -> W` stays `2 -> 0 -> 2` ---
+        // Tested across both sibling geometries, both `disputed = [true; 7]` (base) and
+        // `disputed = [false; 7]` (non-empty `forward_passage`), plus round-label perturbation.
+        for a2_vec in [X, [0.6, 0.8, 0.0]] {
+            for use_undisputed_nonempty in [false, true] {
+                let mut dd = d3.clone();
+                let w_edge = if use_undisputed_nonempty { 0.01 } else { 4.0 };
+                dd.m2.insert((6, 8), [scale3(X, w_edge), [0.; 3], [0.; 3]]); // K -> Z
+                dd.m2.insert((8, 9), [scale3(X, w_edge), [0.; 3], [0.; 3]]); // Z -> W
+                let mut ats = a3.clone();
+                ats.push(Atom { row: Some(0), at: 0, slot: 20_101, channel: 2, vector: a2_vec }); // A2
+                ats.push(Atom { row: Some(5), at: 0, slot: 10_108, channel: 8, vector: X }); // Z: 客
+                ats.push(Atom { row: Some(6), at: 0, slot: 10_109, channel: 9, vector: X }); // W: 雾
+                let (tx, rd, cy, mut gg, qe, mut mm, qv, sv) =
+                    static_fixture(&lns, "根？", &[], &dd, None, &ats, true)?;
+                attach_4tier_bindings(&mut gg, qe, 0);
+                gg.rows[4][qe + 1].grounded.push((10_301, X));
+                gg.rows[5][qe + 1].grounded.push((10_301, X));
+                gg.rows[5][qe + 1].grounded.push((10_302, X));
+                gg.rows[6][qe + 1].grounded.push((10_302, X));
+                mm.ports.m1.insert((2, 17), [scale3(X, 25.0), [0.; 3], [0.; 3]]); // Z
+                mm.ports.m1.insert((2, 19), [scale3(X, 50.0), [0.; 3], [0.; 3]]); // W
+                let base = if use_undisputed_nonempty {
+                    [0.20, 0.20, 0.20, 0.20, 0.80, 0.25, 0.10]
+                } else {
+                    [0.20, 0.20, 0.20, 0.20, 0.10, 0.25, 0.10]
+                };
+                let before = if use_undisputed_nonempty {
+                    dd.forward_passage(&base, &qv, &sv).3
+                } else {
+                    base.to_vec()
+                };
+                let disp = if use_undisputed_nonempty { [false; 7] } else { [true; 7] };
+                if use_undisputed_nonempty {
+                    assert!(before[4] > 0.5 && before[5] < 0.5 && before[6] < 0.5, "{before:?}");
+                }
+
+                let mut st = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &bank);
+                let k1_id = st.wb.nodes.iter()
+                    .filter(|n| n.source == explore::RelationSource::Consolidated)
+                    .max_by(|a, b| a.premise_weight.total_cmp(&b.premise_weight))
+                    .unwrap().id;
+                let mut rs = reread::Stats::default();
+                explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
+                let (acc0, rep0, vrep0) = explore::finalize_exploration(
+                    &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &disp, &mm, false, &mut rs,
+                )?;
+                let extra_k2 = usize::from(a2_vec != X);
+                assert_eq!(vrep0.messages.len(), 6 + extra_k2, "initial 4-tier K1 + Z + W must emit 6 messages (+1 distinct A2 edge when K2 is also active)");
+                assert!(acc0[5] && acc0[6], "initial Z and W must both be accepted");
+                assert_check_accounting(&rep0);
+
+                // Revoke K1 -> cascades to Z and W (and drops K1's 4 branch messages; when a2_vec != X,
+                // independent K2 remains active with its 4 own branch messages, while Z and W drop to 0).
+                st.revoke_consolidated(k1_id);
+                let (acc_rev, rep_rev, vrep_rev) = explore::finalize_exploration(
+                    &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &disp, &mm, false, &mut rs,
+                )?;
+                assert_eq!(vrep_rev.messages.len(), 4 * extra_k2, "revoking K1 must drop Z, W, and K1's messages");
+                assert!(!acc_rev[5] && !acc_rev[6], "revoking K1 must drop both Z and W");
+                assert_eq!(rep_rev.after[5].to_bits(), before[5].to_bits());
+                assert_eq!(rep_rev.after[6].to_bits(), before[6].to_bits());
+
+                // Resume 8 rounds -> K2 recovers Z and downstream W: 0 -> 2.
+                explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &gg, None, &base, 8, &mut rs)?;
+                let (acc_rec, rep_rec, vrep_rec) = explore::finalize_exploration(
+                    &st, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &disp, &mm, false, &mut rs,
+                )?;
+                assert_eq!(vrep_rec.messages.len(), 6, "K2 takeover must restore 4-tier K2 + Z + W messages (a2={a2_vec:?}, undisp={use_undisputed_nonempty})");
+                assert!(acc_rec[5] && acc_rec[6]);
+                assert_eq!(rep_rec.after[5].to_bits(), rep0.after[5].to_bits());
+                assert_eq!(rep_rec.after[6].to_bits(), rep0.after[6].to_bits());
+                assert_check_accounting(&rep_rec);
+
+                // Relabel all verified paths to round 1 -> bit-exact result.
+                let mut st_r1 = st.clone();
+                for vp in &mut st_r1.verified_paths {
+                    vp.round = 1;
+                }
+                let (acc_r1, rep_r1, _) = explore::finalize_exploration(
+                    &st_r1, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &before, &ats, &disp, &mm, false, &mut rs,
+                )?;
+                assert_eq!(acc_r1, acc_rec);
+                assert_eq!(bits_vec(&rep_r1.after), bits_vec(&rep_rec.after));
+            }
+        }
+
+        // --- Subtest C: Split evidence placed in `r1_evidence` vs `combined_evidence` is identical ---
+        {
+            let dd = empty_dual();
+            let ats = [
+                Atom { row: None, at: 0, slot: 10_000, channel: 1, vector: X },
+                Atom { row: Some(0), at: 0, slot: 10_001, channel: 2, vector: X },
+                Atom { row: Some(1), at: 0, slot: 10_002, channel: 3, vector: X },
+            ];
+            let (tx, rd, cy, gg, _, mut mm, qv, sv) =
+                static_fixture(&["甲起。", "乙落。"], "根？", &[], &dd, None, &ats, true)?;
+            mm.ports.m1.insert((2, 2 * 9 + 1), [scale3(X, 25.0), [0.; 3], [0.; 3]]);
+            let base = [0.70, 0.20];
+            let mut st_r1 = explore::start_exploration(&dd, &gg, &base, &qv, &sv, &ats, &empty_bank);
+            let mut st_r2 = st_r1.clone();
+            st_r1.r1_evidence.push_static_for_test(Some(1), 0, 3, 10_555, 0, 9, X);
+            st_r2.combined_evidence.push_static_for_test(Some(1), 0, 3, 10_555, 0, 9, X);
+            let mut rs = reread::Stats::default();
+            let (a1, rep_e1, v1) = explore::finalize_exploration(
+                &st_r1, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[false; 2], &mm, false, &mut rs,
+            )?;
+            let (a2, rep_e2, v2) = explore::finalize_exploration(
+                &st_r2, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &ats, &[false; 2], &mm, false, &mut rs,
+            )?;
+            assert_eq!(a1, vec![true, true]);
+            assert_eq!(a1, a2);
+            assert_eq!(bits_vec(&rep_e1.after), bits_vec(&rep_e2.after));
+            assert!(v1.joint_review && v2.joint_review);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b44_dual_root_convergence_ports_and_replay() -> Result<()> {
+        let lines = ["甲起。", "丙起。", "合点。", "旁起。", "再合。", "终结。"];
+        let base = [0.20, 0.20, 0.10, 0.20, 0.10, 0.10];
+        let high_base = [0.60; 6];
+        let disp = vec![false; 6];
+        let bank = consolidate::ConsolidatedBank::default();
+        let mut results = Vec::new();
+        for g2_stronger in [false, true] {
+            let (w_a, w_c) = if g2_stronger { (6.0, 9.0) } else { (9.0, 6.0) };
+            let mut d = empty_dual();
+            d.m1.insert((1, 2), [scale3(X, w_a), [0.; 3], [0.; 3]]); // R_x -> A
+            d.m1.insert((1, 3), [[0.; 3], scale3(Y, w_c), [0.; 3]]); // R_y -> C (moved to Y row)
+            d.m1.insert((1, 4), [scale3(Z, 5.0), [0.; 3], [0.; 3]]); // R_x -> H
+            d.m2.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]); // A -> B => G1 (ch 6)
+            d.m2.insert((3, 7), [[0.; 3], scale3(Y, 8.0), [0.; 3]]); // C -> D => G2 (ch 7)
+            d.m2.insert((7, 8), [[0.; 3], scale3(X, 8.0), [0.; 3]]); // G2 port (ch 7) -> L => M
+            d.m2.insert((4, 9), [[0.; 3], [0.; 3], scale3(Z, 8.0)]); // H -> I => M2 (ch 9)
+            d.m2.insert((8, 10), [scale3(X, 7.0), [0.; 3], [0.; 3]]); // N port (ch 8) -> J => P
+            let r_x = Atom { row: None, at: 0, slot: 10_700, channel: 1, vector: X };
+            let r_y = Atom { row: None, at: 0, slot: 10_709, channel: 1, vector: Y };
+            let atoms = [
+                r_x,                                                               // 0: R_x
+                Atom { row: Some(0), at: 0, slot: 10_701, channel: 2, vector: X }, // 1: A
+                Atom { row: Some(1), at: 0, slot: 10_702, channel: 3, vector: Y }, // 2: C
+                Atom { row: Some(2), at: 0, slot: 10_704, channel: 6, vector: X }, // 3: B
+                Atom { row: Some(2), at: 0, slot: 10_705, channel: 7, vector: Y }, // 4: D
+                Atom { row: Some(3), at: 0, slot: 10_703, channel: 4, vector: Z }, // 5: H
+                Atom { row: Some(4), at: 0, slot: 10_706, channel: 8, vector: X }, // 6: L
+                Atom { row: Some(4), at: 0, slot: 10_707, channel: 9, vector: Z }, // 7: I
+                Atom { row: Some(5), at: 0, slot: 10_708, channel: 10, vector: X }, // 8: J
+                r_y,                                                               // 9: R_y
+            ];
+            let (text, reader, cycle, mut g, qe, model, q_vec, s_vecs) =
+                static_fixture(&lines, "根？", &[], &d, None, &atoms, true)?;
+            for (slot, v, r_b) in [(10_751, X, 0), (10_752, Y, 1), (10_753, Z, 3)] {
+                g.rows[0][0].grounded.push((slot, v));
+                g.rows[r_b][qe + 1].grounded.push((slot, v));
+            }
+            for (slot, v, r_a, r_b) in [
+                (10_754, X, 0, 2),
+                (10_755, Y, 1, 2),
+                (10_756, Y, 2, 4),
+                (10_757, Z, 3, 4),
+                (10_758, X, 4, 5),
+            ] {
+                g.rows[r_a][qe + 1].grounded.push((slot, v));
+                g.rows[r_b][qe + 1].grounded.push((slot, v));
+            }
+            let mut st = explore::start_exploration(&d, &g, &base, &q_vec, &s_vecs, &atoms, &bank);
+            let mut stats = reread::Stats::default();
+            let mut checked_k_ports = false;
+            for _ in 0..10 {
+                explore::resume_exploration(
+                    &mut st, &cycle, &reader, &text, "根？", &g, None, &base, 1, &mut stats,
+                )?;
+                if !checked_k_ports {
+                    if let Some(kn) = st.wb.nodes.iter().find(|n| {
+                        n.source == explore::RelationSource::ConvergentHigher && n.atom.row == Some(2)
+                    }) {
+                        let ports: Vec<_> = st
+                            .wb
+                            .active_premise_ports()
+                            .into_iter()
+                            .filter(|p| p.node_id == kn.id)
+                            .collect();
+                        let p_g1 = ports.iter().find(|p| p.atom.channel == 6).expect("G1 port");
+                        let p_g2 = ports.iter().find(|p| p.atom.channel == 7).expect("G2 port");
+                        assert_eq!(p_g1.root_id, 0, "G1 port must keep R_x (g2_stronger={g2_stronger})");
+                        assert_eq!(p_g1.root.slot, r_x.slot);
+                        assert_eq!(p_g2.root_id, 9, "G2 port must keep R_y (g2_stronger={g2_stronger})");
+                        assert_eq!(p_g2.root.slot, r_y.slot);
+                        checked_k_ports = true;
+                    }
+                }
+            }
+            assert!(checked_k_ports, "K must form and expose distinct per-branch roots");
+            let (_, rep, _) = explore::finalize_exploration(
+                &st, &cycle, &reader, &text, "根？", &g, &base, &q_vec, &s_vecs, &base, &atoms,
+                &disp, &model, false, &mut stats,
+            )?;
+            assert!(rep.descent_verified_total >= 2, "g2_stronger={g2_stronger}: {rep:?}");
+            assert_eq!(rep.candidate_causal_only_count, 0, "g2_stronger={g2_stronger}");
+            assert!(rep.higher_relations.len() >= 2);
+            assert_eq!(rep.higher_relations[0].status, explore::HigherStatus::Verified);
+            assert_eq!(rep.higher_relations[1].status, explore::HigherStatus::Verified);
+            assert!(rep.workbench.max_tier >= 5);
+            assert!(rep.verified_paths.iter().any(|p| p.target.row == Some(5)));
+            assert!(rep.recursive_descents.iter().all(|t| t.verified));
+            assert_check_accounting(&rep);
+            assert_no_verified_reentry(&rep);
+
+            let k_id = st.wb.nodes.iter().find(|n| {
+                n.source == explore::RelationSource::ConvergentHigher && n.atom.row == Some(2)
+            }).unwrap().id;
+            let m_id = st.wb.nodes.iter().find(|n| {
+                n.source == explore::RelationSource::DerivedRelation
+                    && n.atom.row == Some(4)
+                    && n.derivation.as_ref().is_some_and(|op| op.via_node_id == k_id)
+            }).unwrap().id;
+            let n_id = st.wb.nodes.iter().find(|n| {
+                n.source == explore::RelationSource::ConvergentHigher && n.atom.row == Some(4)
+            }).unwrap().id;
+
+            let empty = BTreeSet::new();
+            let rev_x = Atom { vector: [-1.0, 0.0, 0.0], ..r_x };
+            let rev_y = Atom { vector: [0.0, -1.0, 0.0], ..r_y };
+            let foreign_x = Atom { row: None, at: 0, slot: 99_999, channel: 1, vector: X };
+            let foreign_y = Atom { row: None, at: 0, slot: 99_999, channel: 1, vector: Y };
+            for nid in [k_id, m_id, n_id] {
+                for root in [r_x, r_y] {
+                    let ok = st.wb.evaluate_dag_node(nid, &d, &base, &q_vec.lex_seq, Some(root), &empty);
+                    assert!(
+                        ok.nomination_matches_forward && ok.nomination_weight > 0.0 && ok.causal_activation > 0.0,
+                        "intact replay failed for nid={nid}, root={root:?}, g2_stronger={g2_stronger}: {ok:?}"
+                    );
+                }
+                for bad in [rev_x, rev_y, foreign_x, foreign_y] {
+                    let rep_bad = st.wb.evaluate_dag_node(nid, &d, &high_base, &q_vec.lex_seq, Some(bad), &empty);
+                    assert_eq!(
+                        (rep_bad.nomination_weight, rep_bad.causal_activation),
+                        (0.0, 0.0),
+                        "bad root {bad:?} must collapse nid={nid} even at high base: {rep_bad:?}"
+                    );
+                    assert!(!rep_bad.nomination_matches_forward);
+                }
+                for rid in [0usize, 9usize] {
+                    let abl: BTreeSet<usize> = [rid].into_iter().collect();
+                    let rep_abl = st.wb.evaluate_dag_node(nid, &d, &high_base, &q_vec.lex_seq, Some(r_x), &abl);
+                    assert_eq!((rep_abl.nomination_weight, rep_abl.causal_activation), (0.0, 0.0));
+                    let ov_none: BTreeMap<usize, Option<Atom>> = [(rid, None)].into_iter().collect();
+                    let rep_ov_none = st.wb.evaluate_dag_node_with_root_overrides(
+                        nid, &d, &high_base, &q_vec.lex_seq, Some(r_x), &ov_none, &empty,
+                    );
+                    assert_eq!((rep_ov_none.nomination_weight, rep_ov_none.causal_activation), (0.0, 0.0));
+                    let rev = if rid == 0 { rev_x } else { rev_y };
+                    let ov_rev: BTreeMap<usize, Option<Atom>> = [(rid, Some(rev))].into_iter().collect();
+                    let rep_ov_rev = st.wb.evaluate_dag_node_with_root_overrides(
+                        nid, &d, &high_base, &q_vec.lex_seq, Some(r_x), &ov_rev, &empty,
+                    );
+                    assert_eq!((rep_ov_rev.nomination_weight, rep_ov_rev.causal_activation), (0.0, 0.0));
+                }
+            }
+            results.push((rep.workbench.max_tier, rep.descent_verified_total));
+        }
+        assert_eq!(results[0], results[1], "branch strength order must preserve tier and verified count");
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b43_tier2_recall_enforces_archived_direction() -> Result<()> {
+        let mut d = empty_dual();
+        d.m1.insert((1, 2), [scale3(X, 9.0), [0.; 3], [0.; 3]]);
+        d.m1.insert((1, 3), [scale3(Y, 6.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((3, 7), [[0.; 3], scale3(Y, 8.0), [0.; 3]]);
+        d.m2_bwd.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        let base = [0.20, 0.20, 0.10, 0.20];
+        let disp = vec![false; 4];
+        let empty_bank = consolidate::ConsolidatedBank::default();
+
+        let build_p = |lines: &[&str; 4], a_after_target: bool| {
+            let a_row = if a_after_target { 3 } else { 0 };
+            let atoms = [
+                Atom { row: None, at: 0, slot: 10_800, channel: 1, vector: X },
+                Atom { row: Some(a_row), at: 0, slot: 10_801, channel: 2, vector: X },
+                Atom { row: Some(1), at: 0, slot: 10_802, channel: 3, vector: Y },
+                Atom { row: Some(2), at: 0, slot: 10_804, channel: 6, vector: X },
+                Atom { row: Some(2), at: 0, slot: 10_805, channel: 7, vector: Y },
+            ];
+            let (text, reader, cycle, mut g, qe, model, q_vec, s_vecs) =
+                static_fixture(lines, "根？", &[], &d, None, &atoms, true).unwrap();
+            for (slot, v, r_b) in [(10_851, X, a_row), (10_852, Y, 1)] {
+                g.rows[0][0].grounded.push((slot, v));
+                g.rows[r_b][qe + 1].grounded.push((slot, v));
+            }
+            for (slot, v, r_a, r_b) in [(10_854, X, a_row, 2), (10_855, Y, 1, 2)] {
+                g.rows[r_a][qe + 1].grounded.push((slot, v));
+                g.rows[r_b][qe + 1].grounded.push((slot, v));
+            }
+            (text, reader, cycle, g, model, q_vec, s_vecs, atoms)
+        };
+
+        let collect_witness = |title: &str, lines: &[&str; 4], a_after: bool| -> Result<consolidate::LearningWitness> {
+            let (tx, rd, cy, gg, mm, qv, sv, ats) = build_p(lines, a_after);
+            let mut st = reread::Stats::default();
+            let (_, rep, _) = explore::run_exploration_with_budget(
+                &cy, &rd, &tx, "根？", &gg, None, &base, &qv, &sv, &base, &ats,
+                &disp, &mm, &empty_bank, 8, false, &mut st,
+            )?;
+            let hr = rep.higher_relations.iter().find(|h| h.status == explore::HigherStatus::Verified)
+                .expect("verified tier-2 convergence");
+            Ok(consolidate::LearningWitness::from_higher_with_workbench(title, hr, &rep.workbench.nodes)
+                .expect("witness with proof_tree"))
+        };
+
+        let mut fwd = vec![
+            collect_witness("篇一", &["甲起。", "丙起。", "合点。", "空句。"], false)?,
+            collect_witness("篇二", &["风起。", "云起。", "聚点。", "闲句。"], false)?,
+        ];
+        let bank_fwd = consolidate::ConsolidatedBank::consolidate(&fwd);
+        assert_eq!(bank_fwd.len(), 1);
+        let entry = &bank_fwd.entries[0];
+        assert_eq!(entry.max_proof_tier, 2);
+
+        // Passage 3 forward: both strict verify and start_exploration recall succeed (1 shortcut, 0 competing).
+        let (_, _, _, g3f, _, q3f, s3f, a3f) =
+            build_p(&["火起。", "烟起。", "汇点。", "余句。"], false);
+        let elig3: BTreeSet<usize> = [1, 2, 3, 4].into_iter().collect();
+        assert!(entry.verify_proof_conditions_on_passage(&d, &g3f, &a3f[0], &a3f, &elig3).0);
+        let st3f = explore::start_exploration(&d, &g3f, &base, &q3f, &s3f, &a3f, &bank_fwd);
+        assert_eq!(st3f.consolidated_hits.len(), 1);
+        assert!(st3f.wb.competing_node_ids().is_empty());
+
+        // Passage 3 with A moved after target while B stays before target: both strict verify and recall fail!
+        let (_, _, _, g3r, _, q3r, s3r, a3r) =
+            build_p(&["余句。", "烟起。", "汇点。", "火起。"], true);
+        assert!(!entry.verify_proof_conditions_on_passage(&d, &g3r, &a3r[0], &a3r, &elig3).0);
+        let st3r = explore::start_exploration(&d, &g3r, &base, &q3r, &s3r, &a3r, &bank_fwd);
+        assert!(st3r.consolidated_hits.is_empty());
+        assert_eq!(st3r.wb.competing_node_ids().len(), 4);
+
+        // Mixing 1 forward + 1 backward witness MUST NOT merge into one consolidated entry.
+        let wf_mix = collect_witness("篇一", &["甲起。", "丙起。", "合点。", "空句。"], false)?;
+        let wb_mix = collect_witness("篇三反", &["余句。", "烟起。", "汇点。", "火起。"], true)?;
+        assert!(consolidate::ConsolidatedBank::consolidate(&[wf_mix, wb_mix]).is_empty());
+        let wb1 = collect_witness("篇三反", &["余句。", "烟起。", "汇点。", "火起。"], true)?;
+        let wb2 = collect_witness("篇四反", &["静句。", "霜起。", "凝点。", "露起。"], true)?;
+        let bank_bwd = consolidate::ConsolidatedBank::consolidate(&[wb1, wb2]);
+        assert_eq!(bank_bwd.len(), 1);
+        assert!(explore::start_exploration(&d, &g3f, &base, &q3f, &s3f, &a3f, &bank_bwd).consolidated_hits.is_empty());
+        assert_eq!(explore::start_exploration(&d, &g3r, &base, &q3r, &s3r, &a3r, &bank_bwd).consolidated_hits.len(), 1);
+
+        // Missing proof_tree fails closed both in consolidate and in recall.
+        fwd[0].proof_tree = None;
+        fwd[1].proof_tree = None;
+        assert!(consolidate::ConsolidatedBank::consolidate(&fwd).is_empty());
+        let mut bank_none = bank_fwd.clone();
+        bank_none.entries[0].proof_tree = None;
+        let st_none = explore::start_exploration(&d, &g3f, &base, &q3f, &s3f, &a3f, &bank_none);
+        assert!(st_none.consolidated_hits.is_empty());
+        assert_eq!(st_none.wb.competing_node_ids().len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b42_revoke_sole_consolidated_after_natural_stop_rearms() -> Result<()> {
+        let base = [0.20, 0.20, 0.20, 0.20, 0.10];
+        let disp = vec![false; 5];
+        let empty_bank = consolidate::ConsolidatedBank::default();
+        let (t1, r1, c1, g1, _, m1, q1, s1, a1) =
+            build_static_4tier_passage(&["风起。", "云涌。", "雨落。", "雷鸣。", "润土。"])?;
+        let mut rs = reread::Stats::default();
+        let (_, rep1, _) = explore::run_exploration_with_budget(
+            &c1, &r1, &t1, "根？", &g1, None, &base, &q1, &s1, &base, &a1,
+            &disp, &m1, &empty_bank, 8, false, &mut rs,
+        )?;
+        let (t2, r2, c2, g2, _, m2, q2, s2, a2) =
+            build_static_4tier_passage(&["春暖。", "冰融。", "溪涨。", "燕归。", "草青。"])?;
+        let (_, rep2, _) = explore::run_exploration_with_budget(
+            &c2, &r2, &t2, "根？", &g2, None, &base, &q2, &s2, &base, &a2,
+            &disp, &m2, &empty_bank, 8, false, &mut rs,
+        )?;
+        let mut witnesses = Vec::new();
+        for (title, rep) in [("篇甲", &rep1), ("篇乙", &rep2)] {
+            for hr in &rep.higher_relations {
+                if let Some(w) = consolidate::LearningWitness::from_higher_with_workbench(
+                    title, hr, &rep.workbench.nodes,
+                ) {
+                    witnesses.push(w);
+                }
+            }
+        }
+        let bank = consolidate::ConsolidatedBank::consolidate(&witnesses);
+        assert_eq!(bank.len(), 1);
+
+        let (t3, r3, c3, g3, d3, _, q3, s3, a3) =
+            build_static_4tier_passage(&["火起。", "水沸。", "汽升。", "盖动。", "壶响。"])?;
+        let mut st3 = explore::start_exploration(&d3, &g3, &base, &q3, &s3, &a3, &bank);
+        assert_eq!(st3.consolidated_hits.len(), 1);
+        let k_id = st3.wb.nodes.iter()
+            .find(|n| n.source == explore::RelationSource::Consolidated)
+            .expect("sole consolidated node")
+            .id;
+
+        explore::resume_exploration(&mut st3, &c3, &r3, &t3, "根？", &g3, None, &base, 8, &mut rs)?;
+        assert_eq!(st3.termination, explore::TerminationReason::PoolExhausted);
+
+        // Idle resume after natural stop is a strict no-op.
+        let snap_idle = st3.clone();
+        explore::resume_exploration(&mut st3, &c3, &r3, &t3, "根？", &g3, None, &base, 8, &mut rs)?;
+        assert_exploration_state_eq(&snap_idle, &st3);
+
+        // Revoking the sole consolidated node restores 1..=6 and MUST re-arm BudgetReached.
+        let mut restored = st3.revoke_consolidated(k_id);
+        restored.sort_unstable();
+        assert_eq!(restored, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(st3.termination, explore::TerminationReason::BudgetReached);
+
+        let m1_before = st3.total_first_checks;
+        let vp_before = st3.active_verified_paths().len();
+        explore::resume_exploration(&mut st3, &c3, &r3, &t3, "根？", &g3, None, &base, 8, &mut rs)?;
+        assert_eq!(st3.total_first_checks - m1_before, 9, "restored leaves must execute M1 checks");
+        assert!(st3.active_verified_paths().len() >= vp_before + 4);
+        assert_ne!(st3.termination, explore::TerminationReason::BudgetReached);
+
+        // Another idle resume is a strict no-op, and double-revoking does not re-arm.
+        let snap_done = st3.clone();
+        explore::resume_exploration(&mut st3, &c3, &r3, &t3, "根？", &g3, None, &base, 8, &mut rs)?;
+        assert_exploration_state_eq(&snap_done, &st3);
+        let term_done = st3.termination;
+        assert!(st3.revoke_consolidated(k_id).is_empty());
+        assert_eq!(st3.termination, term_done);
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b41_paused_exploration_and_loop_answer_resume() -> Result<()> {
+        // Part A: 10-row chain via run_exploration_outcome_with_budget (8 + 2 == continuous 10).
+        let lines = ["甲。", "乙。", "丙。", "丁。", "戊。", "己。", "庚。", "辛。", "壬。", "癸。"];
+        let mut d = empty_dual();
+        d.m1.insert((1, 2), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        for i in 0..9 {
+            d.m2.insert((2 + i, 3 + i), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        }
+        let mut atoms = vec![Atom { row: None, at: 0, slot: 10_900, channel: 1, vector: X }];
+        for i in 0..10 {
+            atoms.push(Atom { row: Some(i), at: 0, slot: 10_901 + i, channel: 2 + i, vector: X });
+        }
+        let (tx, rd, cy, mut gg, qe, mut mm, qv, sv) =
+            static_fixture(&lines, "根？", &[], &d, None, &atoms, true)?;
+        mm.ports.m1.insert((2, 23), [scale3(X, 25.0), [0.; 3], [0.; 3]]);
+        gg.rows[0][0].grounded.push((10_950, X));
+        gg.rows[0][qe + 1].grounded.push((10_950, X));
+        for i in 0..9 {
+            gg.rows[i][qe + 1].grounded.push((10_951 + i, X));
+            gg.rows[i + 1][qe + 1].grounded.push((10_951 + i, X));
+        }
+        let base = [0.20; 10];
+        let disp = vec![false; 10];
+        let bank = consolidate::ConsolidatedBank::default();
+        let mut rs = reread::Stats::default();
+        let out8 = explore::run_exploration_outcome_with_budget(
+            &cy, &rd, &tx, "根？", &gg, None, &base, &qv, &sv, &base, &atoms,
+            &disp, &mm, &bank, explore::DEFAULT_MAX_EXPLORE_ROUNDS, false, &mut rs,
+        )?;
+        let (partial8, rep8, mut state8) = match out8 {
+            explore::ExplorationOutcome::Paused { partial_bits, report, state, .. } => {
+                (partial_bits, report, state)
+            }
+            explore::ExplorationOutcome::Completed { .. } => panic!("expected Paused at round 8"),
+        };
+        assert_eq!(rep8.termination, explore::TerminationReason::BudgetReached);
+        assert_eq!(rep8.verified_paths.len(), 8);
+        assert!(!partial8[9]);
+        assert_eq!(state8.completed_rounds, 8);
+
+        let (compat_bits, compat_rep, _) = explore::run_exploration_with_budget(
+            &cy, &rd, &tx, "根？", &gg, None, &base, &qv, &sv, &base, &atoms,
+            &disp, &mm, &bank, 8, false, &mut rs,
+        )?;
+        assert_eq!(compat_bits, partial8);
+        assert_eq!(compat_rep.termination, explore::TerminationReason::BudgetReached);
+
+        explore::resume_exploration(&mut state8, &cy, &rd, &tx, "根？", &gg, None, &base, 2, &mut rs)?;
+        let (acc10, rep10, _) = explore::finalize_exploration(
+            &state8, &cy, &rd, &tx, "根？", &gg, &base, &qv, &sv, &base, &atoms,
+            &disp, &mm, false, &mut rs,
+        )?;
+        assert_eq!(rep10.termination, explore::TerminationReason::PoolExhausted);
+        assert_eq!(rep10.verified_paths.len(), 9);
+        assert!(acc10[9]);
+        assert_check_accounting(&rep10);
+        assert_no_verified_reentry(&rep10);
+
+        let out_cont = explore::run_exploration_outcome_with_budget(
+            &cy, &rd, &tx, "根？", &gg, None, &base, &qv, &sv, &base, &atoms,
+            &disp, &mm, &bank, 10, false, &mut rs,
+        )?;
+        let (acc_cont, rep_cont) = match out_cont {
+            explore::ExplorationOutcome::Completed { accepted_bits, report, .. } => (accepted_bits, report),
+            explore::ExplorationOutcome::Paused { .. } => panic!("expected Completed at round 10"),
+        };
+        assert_eq!(acc10, acc_cont);
+        assert_eq!(rep10.total_actual_checks, rep_cont.total_actual_checks);
+        assert_eq!(rep10.verified_paths.len(), rep_cont.verified_paths.len());
+
+        // Part B: End-to-end zero-corpus Loop::answer_resumable / resume_answer / Loop::answer.
+        let chars = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
+        let text: Vec<String> = lines.iter().map(|s| (*s).to_owned()).collect();
+        let prompt = "根？";
+        let memory = SlimHippocampus::from_blocks(std::iter::empty::<&str>(), 31, None, None);
+        let brain = Brain {
+            context: crate::real_recursive_flywheel::self_explanation::ContextIndex::from_memory(&memory),
+            rooms: vec![],
+            links: vec![],
+            paths: BTreeMap::new(),
+            biases: vec![],
+            changes: vec![],
+        };
+        let mut book = blocks::Book::new(&memory, &brain, 31);
+        book.known.insert("根".into(), vec![(10_900, X), (10_950, X)]);
+        for (i, ch) in chars.iter().enumerate() {
+            let mut entries = vec![(10_901 + i, X), (10_950 + i, X)];
+            if i + 1 < chars.len() {
+                entries.push((10_951 + i, X));
+            }
+            book.known.insert((*ch).to_owned(), entries);
+        }
+        let book = std::sync::Arc::new(book);
+        let mk_rc = |dual: DualDynamicAttn, port_w: Option<(usize, usize)>| {
+            let mut model = Model {
+                ports: dual.with_relation_ports(),
+                joint: None,
+                strength: 1.0,
+                consolidated: consolidate::ConsolidatedBank::default(),
+            };
+            if let Some((qc, tc)) = port_w {
+                model.ports.m1.insert((qc, tc), [scale3(X, 25.0), [0.; 3], [0.; 3]]);
+            }
+            let encoder = Encoder {
+                book: Some(book.clone()),
+                memory: None,
+                vocab: Default::default(),
+                contexts: Default::default(),
+                referents: Default::default(),
+                singletons: Default::default(),
+                prior: Default::default(),
+                inferred: Default::default(),
+                seed: 31,
+                frozen: Vec::new(),
+                relay: false,
+            };
+            let reader = Reader {
+                assemble: false,
+                directed_reread: true,
+                inference: Some(model),
+                silent: None,
+                student: None,
+                primer: None,
+                memory: SlimHippocampus::from_blocks(std::iter::empty::<&str>(), 31, None, None),
+                encoder,
+                switch: empty_field(),
+                cycle: None,
+                course: None,
+                verbose: false,
+                reread: false,
+                cross: true,
+            };
+            let cycle = Loop {
+                guards: Vec::new(),
+                feedback: false,
+                detail: None,
+                abstract_bank: chunks::AbstractRelationBank::default(),
+                dual: Some(dual),
+                upper: empty_field(),
+                middle: None,
+                before: None,
+            };
+            (reader, cycle)
+        };
+        let (r_probe, c_probe) = mk_rc(empty_dual(), None);
+        let op_probe = r_probe.open(&text);
+        let g_probe = Graph::with_view(&r_probe, &text, prompt, op_probe.as_ref())?;
+        let (_, _, packed) = c_probe.pack_atoms(&r_probe, &g_probe, &g_probe.rows);
+        let ch_of = |slot: usize| packed.iter().find(|a| a.slot == slot).map(|a| a.channel).unwrap();
+        let ch_r = ch_of(10_900);
+        let chs: Vec<usize> = (0..10).map(|i| ch_of(10_901 + i)).collect();
+
+        let mut d_e2e = empty_dual();
+        d_e2e.m1.insert((ch_r, chs[0]), [scale3(X, 18.0), [0.; 3], [0.; 3]]);
+        for i in 0..9 {
+            d_e2e.m2.insert((chs[i], chs[i + 1]), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        }
+        let (r_e2e, c_e2e) = mk_rc(d_e2e, Some((2 * ch_r, 2 * chs[9] + 1)));
+
+        let mut cost_cont = Cost::default();
+        let ans_cont_e2e = match c_e2e.answer_resumable(&r_e2e, &text, prompt, Some(10), &mut cost_cont)? {
+            AnswerOutcome::Completed(ans) => ans,
+            AnswerOutcome::Paused { .. } => panic!("continuous 10-round answer must complete"),
+        };
+        assert!(cost_cont.paused.is_none());
+        assert!(ans_cont_e2e.contains("癸。"));
+        let exp_cont_e2e = cost_cont.route.as_ref().unwrap().exploration.as_ref().unwrap().clone();
+
+        let mut cost_p = Cost::default();
+        let (partial_e2e, cp) = match c_e2e.answer_resumable(&r_e2e, &text, prompt, None, &mut cost_p)? {
+            AnswerOutcome::Paused { partial, checkpoint } => (partial, checkpoint),
+            AnswerOutcome::Completed(_) => panic!("default 8-round answer must pause"),
+        };
+        assert!(cost_p.paused.is_none());
+        assert!(!partial_e2e.contains("癸。"));
+        assert_eq!(cp.state().completed_rounds, 8);
+        assert_eq!(cost_p.close.changed, 0);
+        assert_eq!(
+            cost_p.route.as_ref().unwrap().exploration.as_ref().unwrap().termination,
+            explore::TerminationReason::BudgetReached
+        );
+
+        let ans_resumed = match c_e2e.resume_answer(&r_e2e, *cp, 2, &mut cost_p)? {
+            AnswerOutcome::Completed(ans) => ans,
+            AnswerOutcome::Paused { .. } => panic!("resuming 2 rounds must complete"),
+        };
+        assert!(cost_p.paused.is_none());
+        assert_eq!(cost_p.close.changed, 1);
+        assert_eq!(ans_resumed, ans_cont_e2e);
+        let exp_res_e2e = cost_p.route.as_ref().unwrap().exploration.as_ref().unwrap();
+        // Inert shared-room atoms from `Book::known` stay in the pool with zero M1/M2 signal, so
+        // the end-to-end run naturally stops with `ZeroSignal` once all 9 chain hops finish.
+        assert_eq!(exp_res_e2e.termination, exp_cont_e2e.termination);
+        assert_eq!(exp_res_e2e.termination, explore::TerminationReason::ZeroSignal);
+        assert_eq!(exp_res_e2e.verified_paths.len(), exp_cont_e2e.verified_paths.len());
+        assert_eq!(exp_res_e2e.verified_paths.len(), 9);
+        assert_eq!(exp_res_e2e.total_actual_checks, exp_cont_e2e.total_actual_checks);
+        assert_check_accounting(exp_res_e2e);
+        assert_no_verified_reentry(exp_res_e2e);
+
+        // Compatibility Loop::answer preserves paused checkpoint in cost.paused and clears on completion.
+        let mut cost_compat = Cost::default();
+        let partial_compat = c_e2e.answer(&r_e2e, &text, prompt, &mut cost_compat)?;
+        assert!(!partial_compat.contains("癸。"));
+        assert_eq!(cost_compat.close.changed, 0);
+        let cp_compat = cost_compat.paused.take().expect("Loop::answer must keep checkpoint in cost.paused");
+        let ans_compat = match c_e2e.resume_answer(&r_e2e, *cp_compat, 2, &mut cost_compat)? {
+            AnswerOutcome::Completed(ans) => ans,
+            AnswerOutcome::Paused { .. } => panic!("resuming compat checkpoint must complete"),
+        };
+        assert_eq!(ans_compat, ans_cont_e2e);
+        assert!(cost_compat.paused.is_none());
+        let short_text = text[..2].to_vec();
+        let _ = c_e2e.answer(&r_e2e, &short_text, prompt, &mut cost_compat)?;
+        assert!(cost_compat.paused.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b45_forward_passage_counted_actual_vs_upper_bound() -> Result<()> {
+        let mut d = empty_dual();
+        d.m1.insert((1, 2), [scale3(X, 9.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        let base = [0.20, 0.20, 0.10, 0.20, 0.10, 0.10];
+        let mut s_vecs = vec![ActiveDVec::default(); 6];
+        s_vecs[0].push(2, X);
+        s_vecs[2].push(6, X);
+        let q_empty = ActiveDVec::default();
+
+        // 1. Unrooted, all alpha1 == 0: 0 actual checks, upper bound 2.
+        let (y1, a1, z2, y2, c0) = d.forward_passage_counted(&base, &q_empty, &s_vecs);
+        let (ry1, ra1, rz2, ry2) = d.forward_passage(&base, &q_empty, &s_vecs);
+        assert_eq!((y1, a1.clone(), z2, y2), (ry1, ra1, rz2, ry2));
+        assert!(a1.iter().all(|&v| v == 0.0));
+        assert_eq!((c0.m1_checks, c0.m2_checks, c0.actual(), c0.theoretical_upper_bound), (0, 0, 0, 2));
+
+        // 2. Unrooted, base[0] > tau1 -> alpha1[0] > 0: only forward M2(2, 6) runs.
+        let base_hi = [0.50, 0.20, 0.10, 0.20, 0.10, 0.10];
+        let (_, a1_hi, _, _, c_hi) = d.forward_passage_counted(&base_hi, &q_empty, &s_vecs);
+        assert!(a1_hi[0] > 0.0 && a1_hi[2] == 0.0);
+        assert_eq!((c_hi.m1_checks, c_hi.m2_checks, c_hi.actual(), c_hi.theoretical_upper_bound), (0, 1, 1, 2));
+
+        // 3. Both alpha1[0] and alpha1[2] > 0, absent m2_bwd(6, 2) still skipped.
+        let base_both = [0.50, 0.20, 0.50, 0.20, 0.10, 0.10];
+        let (_, _, _, _, c_both) = d.forward_passage_counted(&base_both, &q_empty, &s_vecs);
+        assert_eq!((c_both.m1_checks, c_both.m2_checks, c_both.actual(), c_both.theoretical_upper_bound), (0, 1, 1, 2));
+
+        // 4. Rooted at base[0] = 0.20: M1(1, 2) fires (M1(1, 6) absent), M2(2, 6) fires -> 2 actual, 4 upper.
+        let mut q_root = ActiveDVec::default();
+        q_root.push(1, X);
+        let (_, a1_r, _, _, c_r) = d.forward_passage_counted(&base, &q_root, &s_vecs);
+        assert!(a1_r[0] > 0.0);
+        assert_eq!((c_r.m1_checks, c_r.m2_checks, c_r.actual(), c_r.theoretical_upper_bound), (1, 1, 2, 4));
+
+        // 5. Full exploration report separates upper bound from actual verification_checks / total_actual_checks.
+        d.m1.insert((1, 3), [scale3(Y, 6.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((3, 7), [[0.; 3], scale3(Y, 8.0), [0.; 3]]);
+        let atoms = [
+            Atom { row: None, at: 0, slot: 10_880, channel: 1, vector: X },
+            Atom { row: Some(0), at: 0, slot: 10_881, channel: 2, vector: X },
+            Atom { row: Some(1), at: 0, slot: 10_882, channel: 3, vector: Y },
+            Atom { row: Some(2), at: 0, slot: 10_884, channel: 6, vector: X },
+            Atom { row: Some(2), at: 0, slot: 10_885, channel: 7, vector: Y },
+        ];
+        let (tx, rd, cy, mut gg, qe, mm, qv, sv) =
+            static_fixture(&["甲起。", "丙起。", "合点。", "空句。", "闲句。", "余句。"], "根？", &[], &d, None, &atoms, true)?;
+        for (slot, v, r_b) in [(10_891, X, 0), (10_892, Y, 1)] {
+            gg.rows[0][0].grounded.push((slot, v));
+            gg.rows[r_b][qe + 1].grounded.push((slot, v));
+        }
+        for (slot, v, r_a, r_b) in [(10_894, X, 0, 2), (10_895, Y, 1, 2)] {
+            gg.rows[r_a][qe + 1].grounded.push((slot, v));
+            gg.rows[r_b][qe + 1].grounded.push((slot, v));
+        }
+        let bank = consolidate::ConsolidatedBank::default();
+        let mut rs = reread::Stats::default();
+        let (_, rep, _) = explore::run_exploration_with_budget(
+            &cy, &rd, &tx, "根？", &gg, None, &base, &qv, &sv, &base, &atoms,
+            &[false; 6], &mm, &bank, 8, false, &mut rs,
+        )?;
+        assert_eq!(rep.descent_verified_total, 1);
+        assert!(rep.verification_forward_checks_upper_bound > 0);
+        assert!(
+            rep.verification_checks < rep.verification_forward_checks_upper_bound,
+            "sparse actual checks ({}) should stay below dense upper bound ({})",
+            rep.verification_checks,
+            rep.verification_forward_checks_upper_bound
+        );
+        assert_check_accounting(&rep);
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b47_causal_activation_gates_takeover_and_convergence() -> Result<()> {
+        // Part A: Consolidated takeover must respect current-passage `base_scores` causal gating.
+        let mut d = empty_dual();
+        d.m1.insert((1, 2), [scale3(X, 9.0), [0.; 3], [0.; 3]]);
+        d.m1.insert((1, 3), [scale3(Y, 6.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((3, 7), [[0.; 3], scale3(Y, 8.0), [0.; 3]]);
+        let base_ok = [0.20, 0.20, 0.10, 0.20];
+        let base_one_dead = [0.20, -10.0, 0.10, 0.20];
+        let base_both_dead = [-10.0, -10.0, 0.10, 0.20];
+        let disp = vec![false; 4];
+        let empty_bank = consolidate::ConsolidatedBank::default();
+        let build_p = |lines: &[&str; 4]| {
+            let atoms = [
+                Atom { row: None, at: 0, slot: 11_000, channel: 1, vector: X },
+                Atom { row: Some(0), at: 0, slot: 11_001, channel: 2, vector: X },
+                Atom { row: Some(1), at: 0, slot: 11_002, channel: 3, vector: Y },
+                Atom { row: Some(2), at: 0, slot: 11_004, channel: 6, vector: X },
+                Atom { row: Some(2), at: 0, slot: 11_005, channel: 7, vector: Y },
+            ];
+            let (tx, rd, cy, mut g, qe, mm, qv, sv) =
+                static_fixture(lines, "根？", &[], &d, None, &atoms, true).unwrap();
+            for (slot, v, r_b) in [(11_051, X, 0), (11_052, Y, 1)] {
+                g.rows[0][0].grounded.push((slot, v));
+                g.rows[r_b][qe + 1].grounded.push((slot, v));
+            }
+            for (slot, v, r_a, r_b) in [(11_054, X, 0, 2), (11_055, Y, 1, 2)] {
+                g.rows[r_a][qe + 1].grounded.push((slot, v));
+                g.rows[r_b][qe + 1].grounded.push((slot, v));
+            }
+            (tx, rd, cy, g, mm, qv, sv, atoms)
+        };
+        let mut witnesses = Vec::new();
+        for (title, lns) in [
+            ("篇一", &["甲起。", "丙起。", "合点。", "空句。"]),
+            ("篇二", &["风起。", "云起。", "聚点。", "闲句。"]),
+        ] {
+            let (tx, rd, cy, g, mm, qv, sv, ats) = build_p(lns);
+            let mut rs = reread::Stats::default();
+            let (_, rep, _) = explore::run_exploration_with_budget(
+                &cy, &rd, &tx, "根？", &g, None, &base_ok, &qv, &sv, &base_ok, &ats,
+                &disp, &mm, &empty_bank, 8, false, &mut rs,
+            )?;
+            let hr = rep.higher_relations.iter().find(|h| h.status == explore::HigherStatus::Verified).unwrap();
+            witnesses.push(consolidate::LearningWitness::from_higher_with_workbench(
+                title, hr, &rep.workbench.nodes,
+            ).unwrap());
+        }
+        let bank = consolidate::ConsolidatedBank::consolidate(&witnesses);
+        assert_eq!(bank.len(), 1);
+
+        let (tx3, rd3, cy3, g3, mm3, q3, s3, a3) = build_p(&["火起。", "烟起。", "汇点。", "余句。"]);
+        let mut rs = reread::Stats::default();
+        // Without bank: Verified -> CandidateOnly -> CandidateOnly.
+        for (b, expect_verified) in [(base_ok, true), (base_one_dead, false), (base_both_dead, false)] {
+            let (_, rep, _) = explore::run_exploration_with_budget(
+                &cy3, &rd3, &tx3, "根？", &g3, None, &b, &q3, &s3, &b, &a3,
+                &disp, &mm3, &empty_bank, 8, false, &mut rs,
+            )?;
+            assert_eq!(rep.descent_verified_total == 1, expect_verified, "without bank base={b:?}");
+        }
+        // With bank: takeover ONLY when both branches are causally active.
+        let st_ok = explore::start_exploration(&d, &g3, &base_ok, &q3, &s3, &a3, &bank);
+        assert_eq!(st_ok.consolidated_hits.len(), 1);
+        assert!(st_ok.wb.competing_node_ids().is_empty());
+        let c_id = st_ok.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap().id;
+        let rep_ok = st_ok.wb.evaluate_dag_node(c_id, &d, &base_ok, &q3.lex_seq, Some(a3[0]), &BTreeSet::new());
+        assert!(rep_ok.nomination_matches_forward && rep_ok.causal_activation > 0.0);
+        for b_dead in [base_one_dead, base_both_dead] {
+            let st_dead = explore::start_exploration(&d, &g3, &b_dead, &q3, &s3, &a3, &bank);
+            assert!(st_dead.consolidated_hits.is_empty(), "inactive base={b_dead:?} must not take over");
+            assert_eq!(st_dead.wb.competing_node_ids().len(), 4);
+            let rep_dead = st_ok.wb.evaluate_dag_node(c_id, &d, &b_dead, &q3.lex_seq, Some(a3[0]), &BTreeSet::new());
+            assert!((rep_dead.nomination_weight - st_ok.wb.nodes[c_id].premise_weight).abs() < 1e-9);
+            assert_eq!(rep_dead.causal_activation, 0.0);
+        }
+
+        // Part B: Weak G2 with positive nomination but zero activation cannot borrow G1's activation.
+        let mut d2 = empty_dual();
+        d2.m1.insert((1, 2), [scale3(X, 9.0), [0.; 3], [0.; 3]]);
+        d2.m1.insert((1, 3), [[0.; 3], scale3(Y, 6.0), [0.; 3]]);
+        d2.m1.insert((1, 4), [scale3(Z, 5.0), [0.; 3], [0.; 3]]);
+        d2.m2.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        d2.m2.insert((3, 7), [[0.; 3], scale3(Y, 8.0), [0.; 3]]);
+        d2.m2.insert((7, 8), [[0.; 3], scale3(X, 8.0), [0.; 3]]);
+        d2.m2.insert((4, 9), [[0.; 3], [0.; 3], scale3(Z, 8.0)]);
+        let r_x = Atom { row: None, at: 0, slot: 11_100, channel: 1, vector: X };
+        let r_y = Atom { row: None, at: 0, slot: 11_109, channel: 1, vector: Y };
+        let ats2 = [
+            r_x,
+            Atom { row: Some(0), at: 0, slot: 11_101, channel: 2, vector: X },
+            Atom { row: Some(1), at: 0, slot: 11_102, channel: 3, vector: Y },
+            Atom { row: Some(2), at: 0, slot: 11_104, channel: 6, vector: X },
+            Atom { row: Some(2), at: 0, slot: 11_105, channel: 7, vector: Y },
+            Atom { row: Some(3), at: 0, slot: 11_103, channel: 4, vector: Z },
+            Atom { row: Some(4), at: 0, slot: 11_106, channel: 8, vector: X },
+            Atom { row: Some(4), at: 0, slot: 11_107, channel: 9, vector: Z },
+            r_y,
+        ];
+        let (tx, rd, cy, mut g, qe, _, qv, sv) = static_fixture(
+            &["甲起。", "丙起。", "合点。", "旁起。", "再合。"],
+            "根？", &[], &d2, None, &ats2, true,
+        )?;
+        for (slot, v, r_b) in [(11_151, X, 0), (11_152, Y, 1), (11_153, Z, 3)] {
+            g.rows[0][0].grounded.push((slot, v));
+            g.rows[r_b][qe + 1].grounded.push((slot, v));
+        }
+        for (slot, v, r_a, r_b) in [(11_154, X, 0, 2), (11_155, Y, 1, 2), (11_156, Y, 2, 4), (11_157, Z, 3, 4)] {
+            g.rows[r_a][qe + 1].grounded.push((slot, v));
+            g.rows[r_b][qe + 1].grounded.push((slot, v));
+        }
+        let base5 = [0.20, 0.20, 0.10, 0.20, 0.10];
+        let mut st = explore::start_exploration(&d2, &g, &base5, &qv, &sv, &ats2, &empty_bank);
+        explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &g, None, &base5, 10, &mut rs)?;
+        let g2_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::DerivedRelation && n.atom.channel == 7).unwrap().id;
+        let k_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::ConvergentHigher && n.atom.row == Some(2)).unwrap().id;
+        let m_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::DerivedRelation && n.atom.row == Some(4) && n.derivation.as_ref().is_some_and(|op| op.via_node_id == k_id)).unwrap().id;
+        let n_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::ConvergentHigher && n.atom.row == Some(4)).unwrap().id;
+        let weak_ry = Atom { vector: [0.0, 0.01, (0.9999f64).sqrt()], ..r_y };
+        let ov_weak: BTreeMap<usize, Option<Atom>> = [(8, Some(weak_ry))].into_iter().collect();
+        let empty = BTreeSet::new();
+        for nid in [g2_id, k_id, m_id, n_id] {
+            let intact = st.wb.evaluate_dag_node(nid, &d2, &base5, &qv.lex_seq, Some(r_y), &empty);
+            assert!(intact.nomination_matches_forward && intact.causal_activation > 0.0, "intact nid={nid}");
+            let weak = st.wb.evaluate_dag_node_with_root_overrides(nid, &d2, &base5, &qv.lex_seq, Some(r_x), &ov_weak, &empty);
+            assert!(weak.nomination_weight > 0.0, "nomination stays positive for nid={nid}");
+            assert_eq!(weak.causal_activation, 0.0, "weak G2 must gate causal_activation to 0 for nid={nid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b48_multilevel_port_lift_and_nested_dual_root_recall() -> Result<()> {
+        b48_cases(|_| Ok(()))
+    }
+
+    // Share the exact two-passage proof construction with the M4 successor probe.
+    fn b48_cases(mut inspect: impl FnMut(m4::Nested<'_>) -> Result<()>) -> Result<()> {
+        let p1_lines = ["甲起。", "丙起。", "合点。", "旁起。", "再合。", "终结。"];
+        let p2_lines = ["甲来。", "丙来。", "合流。", "旁来。", "再来。", "终点。"];
+        let p3_lines = ["甲生。", "丙生。", "合处。", "旁生。", "再生。", "终处。"];
+        let base = [0.20, 0.20, 0.10, 0.20, 0.10, 0.10];
+        let high_base = [0.60; 6];
+        let disp = vec![false; 6];
+        let empty_bank = consolidate::ConsolidatedBank::default();
+
+        for (dual_root, ry_ch) in [(false, 1usize), (true, 1usize), (true, 12usize)] {
+            let mut sigs = Vec::new();
+            let mut cross_order = Vec::new();
+            for g2_stronger in [false, true] {
+                let (w_a, w_c) = if g2_stronger { (6.0, 9.0) } else { (9.0, 6.0) };
+                let mut d = empty_dual();
+                d.m1.insert((1, 2), [scale3(X, w_a), [0.; 3], [0.; 3]]);
+                if dual_root {
+                    d.m1.insert((ry_ch, 3), [[0.; 3], scale3(Y, w_c), [0.; 3]]);
+                } else {
+                    d.m1.insert((1, 3), [scale3(Y, w_c), [0.; 3], [0.; 3]]);
+                }
+                d.m1.insert((1, 4), [scale3(Z, 5.0), [0.; 3], [0.; 3]]);
+                d.m2.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+                d.m2.insert((3, 7), [[0.; 3], scale3(Y, 8.0), [0.; 3]]);
+                d.m2.insert((7, 8), [[0.; 3], scale3(X, 8.0), [0.; 3]]);
+                d.m2.insert((4, 9), [[0.; 3], [0.; 3], scale3(Z, 8.0)]);
+                d.m2.insert((8, 10), [scale3(X, 7.0), [0.; 3], [0.; 3]]);
+                let r_x = Atom { row: None, at: 0, slot: 11_200, channel: 1, vector: X };
+                let r_y = Atom { row: None, at: 0, slot: 11_209, channel: ry_ch, vector: Y };
+                let mut atoms = vec![
+                    r_x,
+                    Atom { row: Some(0), at: 0, slot: 11_201, channel: 2, vector: X },
+                    Atom { row: Some(1), at: 0, slot: 11_202, channel: 3, vector: Y },
+                    Atom { row: Some(2), at: 0, slot: 11_204, channel: 6, vector: X },
+                    Atom { row: Some(2), at: 0, slot: 11_205, channel: 7, vector: Y },
+                    Atom { row: Some(3), at: 0, slot: 11_203, channel: 4, vector: Z },
+                    Atom { row: Some(4), at: 0, slot: 11_206, channel: 8, vector: X },
+                    Atom { row: Some(4), at: 0, slot: 11_207, channel: 9, vector: Z },
+                    Atom { row: Some(5), at: 0, slot: 11_208, channel: 10, vector: X },
+                ];
+                if dual_root {
+                    atoms.push(r_y);
+                }
+                let mk_graph = |lines: &[&str; 6], ats: &[Atom]| {
+                    let (tx, rd, cy, mut g, qe, mm, qv, sv) =
+                        static_fixture(lines, "根？", &[], &d, None, ats, true).unwrap();
+                    for (slot, v, r_b) in [(11_251, X, 0), (11_252, Y, 1), (11_253, Z, 3)] {
+                        g.rows[0][0].grounded.push((slot, v));
+                        g.rows[r_b][qe + 1].grounded.push((slot, v));
+                    }
+                    for (slot, v, r_a, r_b) in [
+                        (11_254, X, 0, 2),
+                        (11_255, Y, 1, 2),
+                        (11_256, Y, 2, 4),
+                        (11_257, Z, 3, 4),
+                        (11_258, X, 4, 5),
+                    ] {
+                        g.rows[r_a][qe + 1].grounded.push((slot, v));
+                        g.rows[r_b][qe + 1].grounded.push((slot, v));
+                    }
+                    (tx, rd, cy, g, mm, qv, sv)
+                };
+                let mut n_witnesses = Vec::new();
+                for (title, lns) in [("篇一", &p1_lines), ("篇二", &p2_lines)] {
+                    let (tx, rd, cy, g, mm, qv, sv) = mk_graph(lns, &atoms);
+                    let mut rs = reread::Stats::default();
+                    let (_, rep, _) = explore::run_exploration_with_budget(
+                        &cy, &rd, &tx, "根？", &g, None, &base, &qv, &sv, &base, &atoms,
+                        &disp, &mm, &empty_bank, 10, false, &mut rs,
+                    )?;
+                    let hr_n = rep.higher_relations.iter()
+                        .find(|h| h.status == explore::HigherStatus::Verified && h.shared_target_row == 4)
+                        .expect("verified second convergence N");
+                    let w_n = consolidate::LearningWitness::from_higher_with_workbench(
+                        title, hr_n, &rep.workbench.nodes,
+                    ).expect("witness for N");
+                    let tree = w_n.proof_tree.as_ref().unwrap();
+                    assert_eq!(tree.verify_descent_tree(), (true, 4, 7), "dual={dual_root} ry_ch={ry_ch} g2s={g2_stronger}");
+                    n_witnesses.push(w_n);
+                }
+                sigs.push(n_witnesses[0].proof_tree.as_ref().unwrap().structural_signature());
+                let bank_n = consolidate::ConsolidatedBank::consolidate(&n_witnesses);
+                assert_eq!(bank_n.len(), 1, "N must consolidate (dual={dual_root} ry_ch={ry_ch} g2s={g2_stronger})");
+                assert_eq!(bank_n.entries[0].max_proof_tier, 4);
+                cross_order.push(n_witnesses.swap_remove(usize::from(g2_stronger)));
+
+                // Negative control: flip M's active_port_index to wrong port -> verify_descent_tree fails!
+                let mut bad_tree = bank_n.entries[0].proof_tree.clone().unwrap();
+                let m_node = bad_tree.children.iter_mut()
+                    .find(|s| s.child.children.first().is_some_and(|v| v.child.source == explore::RelationSource::ConvergentHigher))
+                    .unwrap();
+                m_node.child.active_port_index = Some(1 - m_node.child.active_port_index.unwrap());
+                assert!(!bad_tree.verify_descent_tree().0);
+
+                // Recall on fresh passage 3 (and original passage 1).
+                for lns in [&p1_lines, &p3_lines] {
+                    let (tx, rd, cy, g3, mm, q3, s3) = mk_graph(lns, &atoms);
+                    if lns == &p3_lines {
+                        inspect(m4::Nested {
+                            text: &tx, reader: &rd, cycle: &cy, graph: &g3, model: &mm,
+                            query: &q3, rows: &s3, base: &base, atoms: &atoms, bank: &bank_n,
+                        })?;
+                    }
+                    let elig: BTreeSet<usize> = (1..=8).collect();
+                    let mut cur = consolidate::RecallCursor::default();
+                    let (hits, status) = bank_n.recall_on_passage_with_budget(&d, &g3, &atoms, &elig, 4096, &mut cur);
+                    assert_eq!(hits.len(), 1, "N must recall (dual={dual_root} ry_ch={ry_ch} g2s={g2_stronger})");
+                    assert!(!status.budget_exhausted && status.incomplete_entry_ids.is_empty());
+                    assert_eq!(hits[0].bound_root_tuple.len(), 3);
+                    if dual_root {
+                        assert!(hits[0].bound_root_tuple.contains(&0) && hits[0].bound_root_tuple.contains(&9));
+                    }
+                    let st = explore::start_exploration(&d, &g3, &base, &q3, &s3, &atoms, &bank_n);
+                    assert_eq!(st.consolidated_hits.len(), 1);
+                    let n_cons = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::Consolidated).unwrap().id;
+                    assert!(st.wb.verify_recursive_descent(n_cons, &d, &g3, None).verified);
+                    let empty = BTreeSet::new();
+                    let ok_x = st.wb.evaluate_dag_node(n_cons, &d, &base, &q3.lex_seq, Some(r_x), &empty);
+                    assert!(ok_x.nomination_matches_forward && ok_x.causal_activation > 0.0);
+                    if dual_root {
+                        let ok_y = st.wb.evaluate_dag_node(n_cons, &d, &base, &q3.lex_seq, Some(r_y), &empty);
+                        assert!(ok_y.nomination_matches_forward && ok_y.causal_activation > 0.0);
+                        for rid in [0usize, 9usize] {
+                            let abl = st.wb.evaluate_dag_node(n_cons, &d, &high_base, &q3.lex_seq, Some(r_x), &BTreeSet::from([rid]));
+                            assert_eq!((abl.nomination_weight, abl.causal_activation), (0.0, 0.0));
+                        }
+                        // Dropping R_y from atoms prevents recall of nested dual-root N.
+                        let ats_no_ry = &atoms[..9];
+                        let (_, _, _, g_no, _, _, _) = mk_graph(lns, ats_no_ry);
+                        assert!(bank_n.recall_on_passage(&d, &g_no, ats_no_ry, &elig).0.is_empty());
+                    }
+                }
+            }
+            assert_eq!(sigs[0], sigs[1], "N structural_signature must be invariant to branch strength order");
+            assert_eq!(
+                consolidate::ConsolidatedBank::consolidate(&cross_order).len(),
+                1,
+                "opposite branch-strength orders must merge into one entry (dual={dual_root} ry_ch={ry_ch})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b46_batch_answer_all_and_grade_isolate_paused() -> Result<()> {
+        let lines = ["甲。", "乙。", "丙。", "丁。", "戊。", "己。", "庚。", "辛。", "壬。", "癸。"];
+        let chars = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
+        let text: Vec<String> = lines.iter().map(|s| (*s).to_owned()).collect();
+        let memory = SlimHippocampus::from_blocks(std::iter::empty::<&str>(), 31, None, None);
+        let brain = Brain {
+            context: crate::real_recursive_flywheel::self_explanation::ContextIndex::from_memory(&memory),
+            rooms: vec![],
+            links: vec![],
+            paths: BTreeMap::new(),
+            biases: vec![],
+            changes: vec![],
+        };
+        let mut book = blocks::Book::new(&memory, &brain, 31);
+        book.known.insert("根".into(), vec![(11_300, X), (11_350, X)]);
+        for (i, ch) in chars.iter().enumerate() {
+            let mut entries = vec![(11_301 + i, X), (11_350 + i, X)];
+            if i + 1 < chars.len() {
+                entries.push((11_351 + i, X));
+            }
+            book.known.insert((*ch).to_owned(), entries);
+        }
+        let book = std::sync::Arc::new(book);
+        let mk_reader = |dual: DualDynamicAttn, port_w: Option<(usize, usize)>, assemble: bool, with_student: bool| {
+            let mut model = Model {
+                ports: dual.with_relation_ports(),
+                joint: None,
+                strength: 1.0,
+                consolidated: consolidate::ConsolidatedBank::default(),
+            };
+            if let Some((qc, tc)) = port_w {
+                model.ports.m1.insert((qc, tc), [scale3(X, 25.0), [0.; 3], [0.; 3]]);
+            }
+            let cycle = Loop {
+                guards: Vec::new(),
+                feedback: false,
+                detail: None,
+                abstract_bank: chunks::AbstractRelationBank::default(),
+                dual: Some(dual),
+                upper: empty_field(),
+                middle: None,
+                before: None,
+            };
+            Reader {
+                assemble,
+                directed_reread: true,
+                inference: Some(model),
+                silent: None,
+                student: with_student.then(seminar::Student::default),
+                primer: None,
+                memory: SlimHippocampus::from_blocks(std::iter::empty::<&str>(), 31, None, None),
+                encoder: Encoder {
+                    book: Some(book.clone()),
+                    memory: None,
+                    vocab: Default::default(),
+                    contexts: Default::default(),
+                    referents: Default::default(),
+                    singletons: Default::default(),
+                    prior: Default::default(),
+                    inferred: Default::default(),
+                    seed: 31,
+                    frozen: Vec::new(),
+                    relay: false,
+                },
+                switch: empty_field(),
+                cycle: Some(cycle),
+                course: None,
+                verbose: false,
+                reread: false,
+                cross: true,
+            }
+        };
+        let r_probe = mk_reader(empty_dual(), None, false, false);
+        let op = r_probe.open(&text);
+        let g = Graph::with_view(&r_probe, &text, "根？", op.as_ref())?;
+        let (_, _, packed) = r_probe.cycle.as_ref().unwrap().pack_atoms(&r_probe, &g, &g.rows);
+        let ch_of = |slot: usize| packed.iter().find(|a| a.slot == slot).map(|a| a.channel).unwrap();
+        let ch_r = ch_of(11_300);
+        let chs: Vec<usize> = (0..10).map(|i| ch_of(11_301 + i)).collect();
+        let mut d = empty_dual();
+        d.m1.insert((ch_r, chs[0]), [scale3(X, 18.0), [0.; 3], [0.; 3]]);
+        for i in 0..9 {
+            d.m2.insert((chs[i], chs[i + 1]), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        }
+        let mut lessons = BTreeMap::new();
+        lessons.insert("链篇".to_owned(), text.clone());
+
+        // Case A: Both pause at default 8 rounds with assemble=true; answer/swapped stay empty.
+        let r_a = mk_reader(d.clone(), Some((2 * ch_r, 2 * chs[9] + 1)), true, false);
+        let qs_paused = vec![
+            ["链篇".to_owned(), "根？".to_owned()],
+            ["链篇".to_owned(), "根？".to_owned()],
+        ];
+        let mut atts_a = super::super::super::super::answer_all(&r_a, &lessons, &qs_paused)?;
+        assert_eq!(atts_a.len(), 2);
+        for a in &atts_a {
+            assert!(a.paused.is_some());
+            assert!(a.answer.is_empty() && a.swapped.is_empty() && !a.rotated);
+            assert!(a.original.is_none() && a.silent.is_none());
+            let partial = a.partial.as_deref().unwrap();
+            assert!(partial.contains("甲。") && !partial.contains("癸。"));
+        }
+        let key_a = vec![
+            ["链篇".to_owned(), "根？".to_owned(), "甲。乙。癸。".to_owned()],
+            ["链篇".to_owned(), "根？".to_owned(), "甲。乙。癸。".to_owned()],
+        ];
+        super::super::super::super::grade("全暂停", &lessons, &qs_paused, &atts_a, &key_a, false)?;
+        let cp = atts_a[0].paused.take().unwrap();
+        let mut rc = Cost::default();
+        match r_a.cycle.as_ref().unwrap().resume_answer(&r_a, *cp, 2, &mut rc)? {
+            AnswerOutcome::Completed(ans) => assert!(ans.contains("癸。")),
+            AnswerOutcome::Paused { .. } => panic!("resuming 2 rounds must complete"),
+        }
+
+        // Case B: Enabling Student::default() (and silent) MUST NOT panic on missing draft.
+        let mut r_stu = mk_reader(d.clone(), Some((2 * ch_r, 2 * chs[9] + 1)), true, true);
+        r_stu.silent = Some(seminar::Student::default());
+        let atts_b = super::super::super::super::answer_all(&r_stu, &lessons, &qs_paused)?;
+        assert!(atts_b.iter().all(|a| a.paused.is_some() && a.original.is_none() && a.silent.is_none() && a.answer.is_empty()));
+
+        // Case C: Mixed [paused, completed] on same title -> paused never leaks into completed swapped.
+        let r_c = mk_reader(d, Some((2 * ch_r, 2 * chs[9] + 1)), false, true);
+        let qs_mix = vec![
+            ["链篇".to_owned(), "根？".to_owned()],
+            ["链篇".to_owned(), "旁？".to_owned()],
+        ];
+        let atts_c = super::super::super::super::answer_all(&r_c, &lessons, &qs_mix)?;
+        assert!(atts_c[0].paused.is_some() && atts_c[1].paused.is_none());
+        assert!(atts_c[0].swapped.is_empty() && atts_c[1].swapped.is_empty());
+        assert!(!atts_c[0].rotated && !atts_c[1].rotated);
+        let key_c = vec![
+            ["链篇".to_owned(), "根？".to_owned(), "甲。乙。癸。".to_owned()],
+            ["链篇".to_owned(), "旁？".to_owned(), "甲。".to_owned()],
+        ];
+        super::super::super::super::grade("混合", &lessons, &qs_mix, &atts_c, &key_c, false)?;
+
+        // Case D: [paused, completed, completed] -> only the 2 completed attempts rotate.
+        let qs_mix3 = vec![
+            ["链篇".to_owned(), "根？".to_owned()],
+            ["链篇".to_owned(), "旁？".to_owned()],
+            ["链篇".to_owned(), "止？".to_owned()],
+        ];
+        let atts_d = super::super::super::super::answer_all(&r_c, &lessons, &qs_mix3)?;
+        assert!(atts_d[0].paused.is_some() && !atts_d[0].rotated && atts_d[0].swapped.is_empty());
+        assert!(atts_d[1].paused.is_none() && atts_d[1].rotated);
+        assert!(atts_d[2].paused.is_none() && atts_d[2].rotated);
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b49_unbound_foreign_root_rejected_even_when_dual_projecting() -> Result<()> {
+        let mut d = empty_dual();
+        d.m1.insert((1, 2), [scale3(X, 9.0), [0.; 3], [0.; 3]]);
+        d.m1.insert((1, 3), [[0.; 3], scale3(Y, 6.0), [0.; 3]]);
+        d.m1.insert((1, 4), [scale3(Z, 5.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((3, 7), [[0.; 3], scale3(Y, 8.0), [0.; 3]]);
+        d.m2.insert((7, 8), [[0.; 3], scale3(X, 8.0), [0.; 3]]);
+        d.m2.insert((4, 9), [[0.; 3], [0.; 3], scale3(Z, 8.0)]);
+        let r_x = Atom { row: None, at: 0, slot: 11_400, channel: 1, vector: X };
+        let r_y = Atom { row: None, at: 0, slot: 11_409, channel: 1, vector: Y };
+        let atoms = [
+            r_x,
+            Atom { row: Some(0), at: 0, slot: 11_401, channel: 2, vector: X },
+            Atom { row: Some(1), at: 0, slot: 11_402, channel: 3, vector: Y },
+            Atom { row: Some(2), at: 0, slot: 11_404, channel: 6, vector: X },
+            Atom { row: Some(2), at: 0, slot: 11_405, channel: 7, vector: Y },
+            Atom { row: Some(3), at: 0, slot: 11_403, channel: 4, vector: Z },
+            Atom { row: Some(4), at: 0, slot: 11_406, channel: 8, vector: X },
+            Atom { row: Some(4), at: 0, slot: 11_407, channel: 9, vector: Z },
+            r_y,
+        ];
+        let (tx, rd, cy, mut g, qe, _, qv, sv) = static_fixture(
+            &["甲起。", "丙起。", "合点。", "旁起。", "再合。"],
+            "根？", &[], &d, None, &atoms, true,
+        )?;
+        for (slot, v, r_b) in [(11_451, X, 0), (11_452, Y, 1), (11_453, Z, 3)] {
+            g.rows[0][0].grounded.push((slot, v));
+            g.rows[r_b][qe + 1].grounded.push((slot, v));
+        }
+        for (slot, v, r_a, r_b) in [(11_454, X, 0, 2), (11_455, Y, 1, 2), (11_456, Y, 2, 4), (11_457, Z, 3, 4)] {
+            g.rows[r_a][qe + 1].grounded.push((slot, v));
+            g.rows[r_b][qe + 1].grounded.push((slot, v));
+        }
+        let base = [0.20, 0.20, 0.10, 0.20, 0.10];
+        let high = [0.60; 5];
+        let empty_bank = consolidate::ConsolidatedBank::default();
+        let mut st = explore::start_exploration(&d, &g, &base, &qv, &sv, &atoms, &empty_bank);
+        let mut rs = reread::Stats::default();
+        explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &g, None, &base, 10, &mut rs)?;
+        let g1_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::DerivedRelation && n.atom.channel == 6).unwrap().id;
+        let k_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::ConvergentHigher && n.atom.row == Some(2)).unwrap().id;
+        let m_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::DerivedRelation && n.atom.row == Some(4) && n.derivation.as_ref().is_some_and(|op| op.via_node_id == k_id)).unwrap().id;
+        let n_id = st.wb.nodes.iter().find(|n| n.source == explore::RelationSource::ConvergentHigher && n.atom.row == Some(4)).unwrap().id;
+
+        let foreign_diag_unit = Atom { row: None, at: 0, slot: 99_999, channel: 1, vector: unit3([1.0, 1.0, 0.0]) };
+        let foreign_diag_raw = Atom { row: None, at: 0, slot: 99_999, channel: 1, vector: [1.0, 1.0, 0.0] };
+        let foreign_x = Atom { row: None, at: 0, slot: 99_999, channel: 1, vector: X };
+        let empty = BTreeSet::new();
+        for nid in [g1_id, k_id, m_id, n_id] {
+            for b in [base, high] {
+                for bad in [foreign_diag_unit, foreign_diag_raw, foreign_x] {
+                    let rep = st.wb.evaluate_dag_node(nid, &d, &b, &qv.lex_seq, Some(bad), &empty);
+                    assert_eq!((rep.nomination_weight, rep.causal_activation), (0.0, 0.0), "nid={nid} bad={bad:?}");
+                    assert!(!rep.nomination_matches_forward);
+                }
+            }
+        }
+        // Bound roots and explicit per-ID overrides continue to work; same-slot scaled root does not spoof exact match.
+        assert!(st.wb.evaluate_dag_node(k_id, &d, &base, &qv.lex_seq, Some(r_x), &empty).nomination_matches_forward);
+        assert!(st.wb.evaluate_dag_node(k_id, &d, &base, &qv.lex_seq, Some(r_y), &empty).nomination_matches_forward);
+        let scaled_x = Atom { vector: [2.0, 0.0, 0.0], ..r_x };
+        assert!(!st.wb.evaluate_dag_node(k_id, &d, &base, &qv.lex_seq, Some(scaled_x), &empty).nomination_matches_forward);
+        let ov_ok: BTreeMap<usize, Option<Atom>> = [(0, Some(r_x))].into_iter().collect();
+        assert!(st.wb.evaluate_dag_node_with_root_overrides(k_id, &d, &base, &qv.lex_seq, None, &ov_ok, &empty).nomination_weight > 0.0);
+        let rev_x = Atom { vector: [-1.0, 0.0, 0.0], ..r_x };
+        let ov_rev: BTreeMap<usize, Option<Atom>> = [(0, Some(rev_x))].into_iter().collect();
+        assert_eq!(st.wb.evaluate_dag_node_with_root_overrides(k_id, &d, &high, &qv.lex_seq, None, &ov_rev, &empty).causal_activation, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn no_learn_probe_b50_truncated_proof_tree_and_bound_proof_rejected() -> Result<()> {
+        let mut d = empty_dual();
+        d.m1.insert((1, 2), [scale3(X, 9.0), [0.; 3], [0.; 3]]);
+        d.m1.insert((1, 3), [scale3(Y, 6.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((2, 6), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+        d.m2.insert((3, 7), [[0.; 3], scale3(Y, 8.0), [0.; 3]]);
+        let base = [0.20, 0.20, 0.10, 0.20];
+        let disp = vec![false; 4];
+        let empty_bank = consolidate::ConsolidatedBank::default();
+        let collect = |title: &str, lns: &[&str; 4]| -> Result<consolidate::LearningWitness> {
+            let atoms = [
+                Atom { row: None, at: 0, slot: 11_500, channel: 1, vector: X },
+                Atom { row: Some(0), at: 0, slot: 11_501, channel: 2, vector: X },
+                Atom { row: Some(1), at: 0, slot: 11_502, channel: 3, vector: Y },
+                Atom { row: Some(2), at: 0, slot: 11_504, channel: 6, vector: X },
+                Atom { row: Some(2), at: 0, slot: 11_505, channel: 7, vector: Y },
+            ];
+            let (tx, rd, cy, mut g, qe, mm, qv, sv) = static_fixture(lns, "根？", &[], &d, None, &atoms, true)?;
+            for (slot, v, r_b) in [(11_551, X, 0), (11_552, Y, 1)] {
+                g.rows[0][0].grounded.push((slot, v));
+                g.rows[r_b][qe + 1].grounded.push((slot, v));
+            }
+            for (slot, v, r_a, r_b) in [(11_554, X, 0, 2), (11_555, Y, 1, 2)] {
+                g.rows[r_a][qe + 1].grounded.push((slot, v));
+                g.rows[r_b][qe + 1].grounded.push((slot, v));
+            }
+            let mut rs = reread::Stats::default();
+            let (_, rep, _) = explore::run_exploration_with_budget(
+                &cy, &rd, &tx, "根？", &g, None, &base, &qv, &sv, &base, &atoms,
+                &disp, &mm, &empty_bank, 8, false, &mut rs,
+            )?;
+            let hr = rep.higher_relations.iter().find(|h| h.status == explore::HigherStatus::Verified).unwrap();
+            Ok(consolidate::LearningWitness::from_higher_with_workbench(title, hr, &rep.workbench.nodes).unwrap())
+        };
+        let mut w1 = collect("篇一", &["甲起。", "丙起。", "合点。", "空句。"])?;
+        let mut w2 = collect("篇二", &["风起。", "云起。", "聚点。", "闲句。"])?;
+        let w1_t = collect("篇一", &["甲起。", "丙起。", "合点。", "空句。"])?;
+        let w2_t = collect("篇二", &["风起。", "云起。", "聚点。", "闲句。"])?;
+        let bank_ok = consolidate::ConsolidatedBank::consolidate(&[w1_t, w2_t]);
+        assert_eq!(bank_ok.len(), 1);
+
+        // Passage with ONLY root and target channels 6, 7 (missing intermediate premises A & C).
+        let ats_short = [
+            Atom { row: None, at: 0, slot: 11_500, channel: 1, vector: X },
+            Atom { row: Some(2), at: 0, slot: 11_504, channel: 6, vector: X },
+            Atom { row: Some(2), at: 0, slot: 11_505, channel: 7, vector: Y },
+        ];
+        let (_, _, _, g_s, _, q_s, s_s) = {
+            let (tx, rd, cy, g, _, mm, qv, sv) =
+                static_fixture(&["空。", "空。", "合点。", "空。"], "根？", &[], &d, None, &ats_short, true)?;
+            (tx, rd, cy, g, mm, qv, sv)
+        };
+        let elig_s: BTreeSet<usize> = [1, 2].into_iter().collect();
+        let st_ok = explore::start_exploration(&d, &g_s, &base, &q_s, &s_s, &ats_short, &bank_ok);
+        assert!(st_ok.consolidated_hits.is_empty());
+        assert_eq!(st_ok.wb.competing_node_ids().len(), 2);
+
+        // Truncate both DerivedRelation branches (empty children, forward=None / Some(true)).
+        for fwd_val in [None, Some(true)] {
+            for orc_val in [None, Some(1)] {
+                let mut bank_trunc = bank_ok.clone();
+                let tree = bank_trunc.entries[0].proof_tree.as_mut().unwrap();
+                for step in &mut tree.children {
+                    step.child.children.clear();
+                    step.child.forward = fwd_val;
+                    step.child.origin_root_channel = orc_val;
+                }
+                assert!(!tree.is_well_formed());
+                assert!(!tree.verify_descent_tree().0);
+                assert!(!bank_trunc.entries[0].verify_proof_conditions_on_passage(&d, &g_s, &ats_short[0], &ats_short, &elig_s).0);
+                let st_t = explore::start_exploration(&d, &g_s, &base, &q_s, &s_s, &ats_short, &bank_trunc);
+                assert!(st_t.consolidated_hits.is_empty(), "truncated DerivedRelation must be rejected");
+                assert_eq!(st_t.wb.competing_node_ids().len(), 2);
+            }
+        }
+        // ConvergentHigher with raw Original leaves directly as branches is rejected.
+        let mut bank_raw = bank_ok.clone();
+        for step in &mut bank_raw.entries[0].proof_tree.as_mut().unwrap().children {
+            step.child.source = explore::RelationSource::Original;
+            step.child.children.clear();
+            step.child.forward = None;
+            step.child.origin_root_channel = None;
+        }
+        assert!(!bank_raw.entries[0].proof_tree.as_ref().unwrap().verify_descent_tree().0);
+        assert!(explore::start_exploration(&d, &g_s, &base, &q_s, &s_s, &ats_short, &bank_raw).consolidated_hits.is_empty());
+
+        // Truncated witnesses cannot consolidate.
+        for w in [&mut w1, &mut w2] {
+            for step in &mut w.proof_tree.as_mut().unwrap().children {
+                step.child.children.clear();
+                step.child.forward = None;
+            }
+        }
+        assert!(consolidate::ConsolidatedBank::consolidate(&[w1, w2]).is_empty());
+
+        // Direct BoundProofNode::Convergent(Leaf, Leaf) is rejected by compute_consolidated_weight.
+        let wb = explore::RelationWorkbench::from_initial_atoms(&ats_short);
+        let bad_proof = workbench::ConsolidatedNodeProof {
+            root_id_a: 0,
+            root_a: ats_short[0],
+            root_id_b: 0,
+            root_b: ats_short[0],
+            bound_roots: vec![(0, ats_short[0])],
+            root_tuple: vec![0, 0],
+            tree: workbench::BoundProofNode::Convergent {
+                branch_a: Box::new(workbench::BoundProofNode::Leaf { atom_id: 1, root_id: None }),
+                rot_a: ID3,
+                branch_b: Box::new(workbench::BoundProofNode::Leaf { atom_id: 2, root_id: None }),
+                rot_b: ROT_Y_TO_X,
+            },
+        };
+        let (nom, act, axis, checks) = wb.compute_consolidated_weight(&bad_proof, &d, &base, &q_s.lex_seq);
+        assert_eq!((nom, act, checks), (0.0, 0.0, 0));
+        assert!(axis.is_none());
         Ok(())
     }
 }

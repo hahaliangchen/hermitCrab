@@ -331,11 +331,17 @@ impl Episode {
 #[derive(Default)]
 pub(in super::super) struct Student {
     bank: Vec<Trace>,
+    /// Original indices of `bank` items inside the full `Teacher` reserve slice (B54).
+    bank_ids: Vec<usize>,
+    /// Total length of the original `Teacher` reserve slice (including any paused bank items, B54).
+    reserve_len: Option<usize>,
     // Local copy only. A failed replay drops the trial without changing
     // any of the course's original weights or positions.
     layers: Option<cascade::Layers>,
     pub(in super::super) state: Option<known::Classroom>,
     history: Vec<Episode>,
+    /// Original indices of `history` items inside the full `Teacher` train slice (B54).
+    history_ids: Vec<usize>,
     // Unanswered contrasts are private requests, not evidence.
     pending: BTreeMap<String, (BTreeSet<usize>, Vec<Dependency>)>,
     asked: BTreeSet<usize>,
@@ -345,7 +351,46 @@ pub(in super::super) struct Student {
 }
 
 impl Student {
+    fn push_bank(&mut self, orig_bank_id: usize, trace: Trace) {
+        self.bank.push(trace);
+        self.bank_ids.push(orig_bank_id);
+    }
+
+    fn teacher_reserve_len(&self) -> usize {
+        self.reserve_len.unwrap_or(self.bank.len())
+    }
+
+    fn teacher_bank_id(&self, pos: usize) -> usize {
+        self.bank_ids.get(pos).copied().unwrap_or(pos)
+    }
+
+    fn teacher_train_id(&self, pos: usize) -> usize {
+        self.history_ids.get(pos).copied().unwrap_or(pos)
+    }
+
+    fn trace_by_teacher_id(&self, old: usize) -> Option<&Trace> {
+        let reserve = self.teacher_reserve_len();
+        if old < reserve {
+            self.bank
+                .iter()
+                .enumerate()
+                .find_map(|(i, t)| (self.teacher_bank_id(i) == old).then_some(t))
+        } else {
+            let target_train = old - reserve;
+            self.history
+                .iter()
+                .enumerate()
+                .find_map(|(i, e)| (self.teacher_train_id(i) == target_train).then_some(&e.trace))
+        }
+    }
+
+    #[cfg(test)]
     fn remember(&mut self, episode: Episode) {
+        let id = self.history.len();
+        self.remember_with_id(id, episode);
+    }
+
+    fn remember_with_id(&mut self, orig_train_id: usize, episode: Episode) {
         if let Some(yes) = episode.accepted().filter(|b| *b != &episode.trace.initial) {
             for (path, b) in &episode.trace.paths {
                 if b != yes {
@@ -363,6 +408,7 @@ impl Student {
             }
         }
         self.history.push(episode);
+        self.history_ids.push(orig_train_id);
         // Veto on a single counterexample. An untried route cannot
         // override a previously approved decision either.
         self.rules.retain(|word, paths| {
@@ -459,12 +505,18 @@ impl Student {
     fn ask(&self, t: &Trace, candidates: &Paths) -> Option<Question> {
         let mut best = None;
         let here_diff = disputed(candidates);
+        let reserve = self.teacher_reserve_len();
         for (old, (trace, graded)) in self
             .bank
             .iter()
-            .map(|t| (t, None))
-            .chain(self.history.iter().map(|e| (&e.trace, Some(e))))
             .enumerate()
+            .map(|(i, t)| (self.teacher_bank_id(i), (t, None)))
+            .chain(
+                self.history
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (reserve + self.teacher_train_id(i), (&e.trace, Some(e)))),
+            )
         {
             if self.asked.contains(&old) || t.text == trace.text || t.prompt == trace.prompt {
                 continue;
@@ -548,6 +600,8 @@ struct Stats {
     failed: usize,
     ambiguity: usize,
     question_effect: usize,
+    paused_bank: usize,
+    paused_train: usize,
 }
 
 fn distinct(paths: &Paths) -> BTreeSet<&Bits> {
@@ -557,6 +611,7 @@ fn distinct(paths: &Paths) -> BTreeSet<&Bits> {
 impl Student {
     fn practice(
         &mut self,
+        id: usize,
         t: Trace,
         r: &Reader,
         check: bool,
@@ -565,7 +620,6 @@ impl Student {
         may_ask: bool,
         verbose: bool,
     ) -> Result<()> {
-        let id = self.history.len();
         let first = self.replay(&t);
         let marks = teacher.mark(id, &first);
         stats.first += usize::from(marks.whole);
@@ -627,9 +681,8 @@ impl Student {
                     let old = question.old;
                     self.asked.insert(old);
                     let other = self
-                        .bank
-                        .get(old)
-                        .unwrap_or_else(|| &self.history[old - self.bank.len()].trace);
+                        .trace_by_teacher_id(old)
+                        .expect("asked teacher index must exist in student bank or history");
                     let yes = teacher.check_other(id, old, &question.proposal);
                     stats.asked += 1;
                     stats.yes += usize::from(yes);
@@ -711,7 +764,7 @@ impl Student {
         if episode.accepted().is_some() {
             self.pending.remove(&episode.trace.prompt);
         }
-        self.remember(episode);
+        self.remember_with_id(id, episode);
         Ok(())
     }
 }
@@ -726,8 +779,10 @@ pub(in super::super) fn teach(
     if !bank.is_empty() {
         let (silent, stats) = session(r, read, train, &[], false, false)?;
         println!(
-            "静默课堂 总题 {} 前题经验 {} 修订后 {}",
+            "静默课堂 总题 {} 完成 {} 暂停 {} 前题经验 {} 修订后 {}",
             train.len(),
+            silent.history.len(),
+            stats.paused_train,
             stats.first,
             stats.final_ok
         );
@@ -752,7 +807,10 @@ fn session(
     verbose: bool,
 ) -> Result<(Student, Stats)> {
     let mut teacher = examiner::Teacher::with_bank(read, train, bank)?;
-    let mut student = Student::default();
+    let mut student = Student {
+        reserve_len: Some(bank.len()),
+        ..Student::default()
+    };
     let mut stats = Stats::default();
     if r.cycle.as_ref().unwrap().feedback {
         let state = r.course.as_ref().unwrap().classroom();
@@ -772,24 +830,43 @@ fn session(
         let n = split.len();
         split.entry(title).or_insert(n % 4 == 3);
     }
-    for [title, q, _] in bank.iter().chain(train) {
+    for (idx, [title, q, _]) in bank.iter().chain(train).enumerate() {
         if !seen.insert(q) {
             return Err("duplicate classroom prompt".into());
         }
         let text = &read[title];
-        r.cycle.as_ref().unwrap().answer(r, text, q, &mut cost)?;
-        let trace = Trace::observe(
-            r,
-            text,
-            q,
-            cost.draft.take().unwrap(),
-            &student,
-            &mut stats.flow,
-        )?;
-        if student.bank.len() < bank.len() {
-            student.bank.push(trace);
+        match r
+            .cycle
+            .as_ref()
+            .unwrap()
+            .answer_resumable(r, text, q, None, &mut cost)?
+        {
+            AnswerOutcome::Completed(_) => {}
+            AnswerOutcome::Paused { .. } => {
+                // B46 / B54: Skip paused prompts without unwrapping a missing draft or shifting
+                // subsequent `Teacher` indices; count paused reserve vs train prompts separately.
+                cost.draft = None;
+                if idx < bank.len() {
+                    stats.paused_bank += 1;
+                } else {
+                    stats.paused_train += 1;
+                }
+                if verbose {
+                    println!("  课堂跳过暂停题 {q}");
+                }
+                continue;
+            }
+        }
+        let draft = cost
+            .draft
+            .take()
+            .ok_or("missing completed draft for classroom observation")?;
+        let trace = Trace::observe(r, text, q, draft, &student, &mut stats.flow)?;
+        if idx < bank.len() {
+            student.push_bank(idx, trace);
             continue;
         }
+        let train_id = idx - bank.len();
         if verbose {
             if let Some(rd) = &trace.graph.reading {
                 let grouped = |kind: usize| {
@@ -825,6 +902,7 @@ fn session(
             }
         }
         student.practice(
+            train_id,
             trace,
             r,
             split[title],
@@ -837,9 +915,11 @@ fn session(
     if let Some(state) = &mut student.state {
         r.course.as_ref().unwrap().finish_class(state);
     }
-    // Read keys for paired reporting only after the last submission.
+    // Read keys for paired reporting using original train indices (never compressed zip, B54).
     stats.base = 0;
-    for (e, [_, _, gold]) in student.history.iter().zip(train) {
+    for (pos, e) in student.history.iter().enumerate() {
+        let orig = student.teacher_train_id(pos);
+        let [_, _, gold] = &train[orig];
         let base = render(&e.trace.text, &e.trace.initial) == *gold;
         let prune = protect(e.first.clone(), &e.marks);
         stats.prune += usize::from(render(&e.trace.text, &prune) == *gold);
@@ -851,8 +931,8 @@ fn session(
     if !may_ask {
         return Ok((student, stats));
     }
-    println!("整题课堂 总题 {} 原答 {} 前题经验 {} 修订后 {} 迁移改对 {} 改错 {} 异路同答 {} 分歧 {} 追问 {} 肯定 {} 缩小 {} 缺另例 {} 复交 {} 修正 {} 未解 {} 可用条件 {}",
-        train.len(),stats.base,stats.first,stats.final_ok,stats.improved,stats.regressed,stats.same,stats.ambiguity,
+    println!("整题课堂 总题 {} 完成 {} 暂停(备用/练习) {}/{} 原答 {} 前题经验 {} 修订后 {} 迁移改对 {} 改错 {} 异路同答 {} 分歧 {} 追问 {} 肯定 {} 缩小 {} 缺另例 {} 复交 {} 修正 {} 未解 {} 可用条件 {}",
+        train.len(),student.history.len(),stats.paused_bank,stats.paused_train,stats.base,stats.first,stats.final_ok,stats.improved,stats.regressed,stats.same,stats.ambiguity,
         stats.asked,stats.yes,stats.question_effect,stats.unanswered,stats.changed,stats.repaired,stats.failed,student.rules.len());
     println!(
         "课堂核验 只删错句 {} 补选正确 {} 工作台试调 {} 验收 {} 回退 {}",
@@ -1106,6 +1186,75 @@ mod tests {
         )?;
         assert_eq!(state.shortcuts.count(), n);
         assert_eq!(s.history.len(), drills.len());
+        Ok(())
+    }
+
+
+    // B54: Student preserves original Teacher indices when reserve or train prompts are paused.
+    #[test]
+    fn m4_b54_skipped_prompt_preserves_teacher_address() -> Result<()> {
+        let read = Lessons::from([
+            ("p".into(), vec!["a".into(), "b".into()]),
+            ("s".into(), vec!["c".into()]),
+        ]);
+        let bank = [["p", "b0", "a"], ["p", "b1", "b"]].map(|row| row.map(String::from));
+        let train = [["p", "q0", "a"], ["s", "q1", "c"]].map(|row| row.map(String::from));
+        let mut teacher = examiner::Teacher::with_bank(&read, &train, &bank)?;
+        let mut student = Student {
+            reserve_len: Some(bank.len()),
+            ..Student::default()
+        };
+        // Simulate bank[0] paused -> only bank[1] recorded with original reserve id 1.
+        let mut b1 = example("B1");
+        b1.words = BTreeSet::from(["w".into()]);
+        b1.active = Effects::from([(Dependency::Readout(7), BTreeSet::from([1]))]);
+        b1.paths = Paths::from([
+            (Route::Lower, vec![true, false]),
+            (Route::Middle, vec![false, true]),
+        ]);
+        student.push_bank(1, b1);
+        assert_eq!(student.teacher_reserve_len(), 2);
+        assert_eq!(student.trace_by_teacher_id(0).map(|t| t.prompt.as_str()), None);
+        assert_eq!(student.trace_by_teacher_id(1).map(|t| t.prompt.as_str()), Some("B1"));
+
+        // Simulate train[0] paused -> train[1] ("s", length 1) graded with original train id 1.
+        let mut q1 = example("Q1");
+        q1.text = vec!["c".into()];
+        q1.initial = vec![false];
+        q1.words = BTreeSet::from(["z".into()]);
+        q1.active = Effects::from([(Dependency::Readout(7), BTreeSet::from([0]))]);
+        q1.paths = Paths::from([
+            (Route::Lower, vec![true]),
+            (Route::Middle, vec![false]),
+        ]);
+        let cands = Paths::from([
+            (Route::Lower, vec![false, true]),
+            (Route::Middle, vec![true, false]),
+        ]);
+        let ask = student.ask(&q1, &cands).expect("must discriminate using bank[1]");
+        assert_eq!(ask.old, 1, "must address original bank[1], not compressed 0");
+        assert_eq!(
+            student.trace_by_teacher_id(ask.old).unwrap().prompt,
+            "B1"
+        );
+        let verdict = teacher.mark(1, &[true]);
+        assert!(verdict.whole);
+        assert_eq!(teacher.check_other(1, ask.old, &ask.proposal), ask.proposal == vec![false, true]);
+
+        // Record train[1] with original id 1 -> teacher_old = reserve(2) + 1 = 3.
+        student.remember_with_id(
+            1,
+            Episode {
+                trace: q1,
+                first: vec![true],
+                marks: verdict,
+                retry: None,
+            },
+        );
+        assert_eq!(student.teacher_train_id(0), 1);
+        assert_eq!(student.trace_by_teacher_id(2).map(|t| t.prompt.as_str()), None);
+        assert_eq!(student.trace_by_teacher_id(3).map(|t| t.prompt.as_str()), Some("Q1"));
+        assert_eq!(train[student.teacher_train_id(0)][2], "c");
         Ok(())
     }
 

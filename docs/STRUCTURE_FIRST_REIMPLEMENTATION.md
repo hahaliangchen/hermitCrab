@@ -1,6 +1,6 @@
 # 寄居蟹停训与递归闭环重实现计划
 
-**当前决定：停止训练，先重实现并验收结构。** 阶段状态以[核心闭环规格](HERMITCRAB_CLOSED_LOOP_SPEC.md)为准。本文是执行清单，不是已通过的验收报告。旧实验保留作调查线索，不作为重实现版本的成绩。
+**当前决定：禁止正式训练，允许隔离、可复现的小规模研究实验，并继续重实现和验收结构。** 阶段状态以[核心闭环规格](HERMITCRAB_CLOSED_LOOP_SPEC.md)为准。本文是执行清单，不是已通过的验收报告。旧实验保留作调查线索，不作为重实现版本的成绩。
 
 ## 1. 为什么停训
 
@@ -10,9 +10,11 @@
 
 ## 2. 停训期的操作边界
 
-- **允许**：读代码与历史轨迹、重实现主链、编译检查；使用固定输入、固定权重、隔离临时状态做确定性正反例、因果干预和中断恢复检查。不得写入正式记忆、覆盖旧实验或把夹具规则带入正式路径。
-- **暂停**：教材训练、续训、以成绩为目标的调参和补题、五种子及正式评测。不得从局部失分直接推导出扩维、加层、改阈值或引入词表、题型特判的决定。
-- **按实际调用判断**：先检查测试及其夹具是否调用 `Reader::learn`、`fit`、更新权重或启动训练子进程。测试名带“隔离”不等于免训练。含学习步骤的用例先换成固定夹具，未拆开前不整组运行。遇到必须学习才能回答的问题，登记待验证假设，不绕过停训决定。
+- **允许**：读代码、重实现、编译、固定权重隔离探针，以及经隔离、可复现的小规模研究性训练实验。记录研究假设、输入、对照、随机种子、步数、结果和局限；实验状态与输出单独隔离，不得写入正式权重或记忆、覆盖既有实验结果，也不得把夹具规则带入正式路径。
+- **禁止**：正式训练、正式续训、正式评测，以及以成绩为目标的教材全量训练、调参和补题；不得从局部失分直接推导出扩维、加层、改阈值或引入词表、题型特判的决定。
+- **按实际调用判断**：先检查夹具及间接调用是否学习、更新权重、启动训练子进程或写入持久状态，确认实验符合隔离和规模边界后再运行；不因测试名而假设其安全，不直接运行范围不明的测试组。
+- **无法验证时**：如果实验性训练无法验证数学理论是否正确，重新回顾整体代码，定位并补全妨碍验证的实现，再用可复现对照重验；证据不足时保持结论未定，不能直接认定理论错误。
+- **正式阶段授权**：结构验收、冻结基线并获负责人明确许可后，才可进入正式训练；正式评测另须确认。
 
 ## 3. 重实现顺序：先统一一份真实推导记录
 
@@ -44,7 +46,7 @@
 
 1. **结构验收**：R1–R7 有可复核的正反例记录，正式入口与验证共用真实依赖；阻断问题已解决。未验不算通过。
 2. **冻结基线**：记录代码版本及未提交差异、固定夹具、验收标准、追踪字段和对照方案。先由项目负责人确认，**不自动复训**。
-3. **获准后做最小受控学习**：每次只变一个因素。保留关系换词/材料，保留词语换角色/条件，分别关闭递归回送与高层捷径。比较答案、实际路径、原始依据、配对及耗时；关闭捷径后答案不变但底层重算增加，也可能说明捷径有效。
+3. **隔离的小规模研究性学习实验**：每次只变一个因素。保留关系换词/材料，保留词语换角色/条件，分别关闭递归回送与高层捷径。比较答案、实际路径、原始依据、配对及耗时；关闭捷径后答案不变但底层重算增加，也可能说明捷径有效。
 4. **另行确认后才做正式训练和多种子评测**：报告新材料迁移、旧知识保持和错误归因。若结构对照失效，回到首个断点，不用追加训练掩盖。结构通过只证明实现符合设计，不证明数学假设或泛化能力成立。
 
 ## 6. 里程碑 `f7611c9` 之后的待办清单
@@ -53,15 +55,45 @@
 
 ### 6.1 冻结前必须完成（下一版）
 
-- [ ] **P0 · B36 / R1、R4：消除 `round >= 2` 全局复算带来的无关路径资格漂移**
-  - **位置**：[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs#L3695-L3729)（`has_later_evidence`）、[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs#L1519-L1575)（`selective_accept_scoped`），并核对 [bidirectional.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs#L933-L963) 的争议计算。
-  - **现象**：在 `disputed = [false; 7]` 下，任一路径 `round >= 2` 会打开全题复算，使无关且未改变的首轮路径 `P → Q` 因其他路径（如 `K₂ → Z`）在第 2/3 轮接管而顺带翻转为选中；仅将 `Z` 路径的 `round` 标回 `1`（不改消息、输入或权重），`Q` 即回落不选。
-  - **要求**：保证同一份有效证据不因无关路径的重验轮次而改变采纳资格——统一首轮与后轮判据，或按实际发生变化的证明及其依赖后继界定复算与改答范围；**必须保留 `K → Z → W` 这类真实依赖后继的正例**，不得简单限制为仅允许直接目标改判。
-  - **验收**：固化进 `mod no_learn_probes`，同时覆盖「`K₂ → Z` 后轮接管不翻动无关首轮 `P → Q`」「仅改 `round` 不改变 `Q` 采纳位」「下游 `K → Z → W` 随撤销与恢复仍呈 `2 → 0 → 2`」。
-- [ ] **P1 · 收口裸调 `RelationWorkbench::revoke_consolidated_node` 的恢复契约**
-  - **位置**：[workbench.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/workbench.rs#L1071)、[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs#L2073-L2092)。
-  - **现象**：正式冲突路径已统一走 `ExplorationState::revoke_consolidated`；仅「同几何兄弟叶 + 外部直接裸调 `wb.revoke_consolidated_node`」不会自动重开 `recall_cursor`（已在 [DIRECTED_REREAD_RUN.md](DIRECTED_REREAD_RUN.md) 披露）。
-  - **要求**：收紧裸入口可见性，或在接口文档/签名中显式标明仅作用于工作台而不触发召回游标恢复；在 `mod no_learn_probes` 补全四格组合断言（`{同几何, 异几何} × {revoke_consolidated, 裸调}`）。
+- [x] **P0 · B36 / R1、R4：消除 `round >= 2` 全局复算带来的无关路径资格漂移**（`04239c6` 后工作区已完成，待独立复审）
+  - **位置**：[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs)（`finalize_exploration` 中的 `has_review_input`）、[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs#L1503-L1623)（`selective_accept_scoped`），并已核对 [bidirectional.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs#L933-L963) 的 `disputed_rows`（逐行独立且无轮次依赖）。
+  - **修复**：移除 `has_later_evidence` 对 `p.round >= 2`、`HigherStatus::Verified` 与 `!state.combined_evidence.is_empty()` 的独享门控，统一为轮次无关的 `has_review_input = has_dispute || !v_report.proposals.is_empty() || !full_ev.is_empty() || has_unrebutted_conflict`（同步更新 `v_report.joint_review`）；`disputed` 仍仅控制未访问争议行的传统 `Detail::discover` 补查及无新证据时的 `mistakes` 复算。
+  - **验收**：已固化为 `no_learn_probe_turn15_round_invariant_acceptance_and_downstream_chain`（覆盖 `K₂ → Z` 第 2/3 轮接管不翻动无关首轮 `P → Q`、移除 `P → Q` 负例、仅改 `round` 逐比特不变、`K → Z` 自身轮次不变、`K → Z → W` 维持 `2 → 0 → 2` 及 `r1_evidence`/`combined_evidence` 等价）。
+- [x] **P1 · 收口裸调 `RelationWorkbench::revoke_consolidated_node` 的恢复契约**（`04239c6` 后工作区已完成，待独立复审）
+  - **位置**：[workbench.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/workbench.rs#L1067-L1085)、[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs#L1993-L2103)。
+  - **修复**：将 `RelationWorkbench::revoke_consolidated_node` 可见性从 `pub(in super::super)` 收紧为 `pub(super)`（仅限 `inference` 内部与工作台单测），并在 `# Contract` 文档与 `ExplorationState::revoke_consolidated` 注释中显式标明仅作用于工作台而不触发 `recall_cursor` 恢复。
+  - **验收**：已在 `no_learn_probe_turn14_full_lifecycle_takeover_multiroots_and_reactivation` 中补全四格组合断言（`{同几何, 异几何} × {revoke_consolidated, 裸调}`），仅 `(同几何, 裸调)` 按契约不重开 `recall_cursor`（`0` 个在役 `K`、`Z = 0.25`）。
+- [x] **B44 / R2–R4：双根汇聚逐支根绑定、端口暴露与按根 ID 回放**（`04239c6` 后工作区已完成，待独立复审）
+  - **位置**：[workbench.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/workbench.rs)、[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs)。
+  - **修复与验收**：`DescentLink` 新增 `branch_root_id / branch_root`，`record_convergent_higher` 与 `apply_consolidated_hits` 逐支写入根绑定，`active_premise_ports()` 暴露各支根；以 `collect_subgraph_roots` + `resolve_branch_root` 统一四类节点回放、将 `(node_id, branch_root)` 纳入 `memo` 键、显式激活根要求叶 `z1 > 0.0`（并修正 `by_slot` 提前求值越界为惰性 `.then`）。固化为 `no_learn_probe_b44_dual_root_convergence_ports_and_replay`。
+- [x] **B43 / R7：二层沉淀召回与跨篇合并统一按存档证明树严格复验**（`04239c6` 后工作区已完成，待独立复审）
+  - **位置**：[consolidate.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/consolidate.rs)。
+  - **修复与验收**：移除平层 tier-2 宽松召回分支，全层级统一走 `visit_proof_witnesses`（`forward` 或 `proof_tree` 缺失均 fail-closed）；`consolidate` 全层级按 `(DualBranchSig, ProofSig)` 分组并要求相同 `structural_signature()`。固化为 `no_learn_probe_b43_tier2_recall_enforces_archived_direction`。
+- [x] **B42 / R6、R7：自然停机后撤销唯一沉淀捷径重臂调度**（`04239c6` 后工作区已完成，待独立复审）
+  - **位置**：[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs)（`ExplorationState::revoke_consolidated`）。
+  - **修复与验收**：将重启条件改为 `!restored.is_empty() || self.has_pending_work()`，同时保持空续跑与重复撤销幂等。固化为 `no_learn_probe_b42_revoke_sole_consolidated_after_natural_stop_rearms`。
+- [x] **B41 / R6：显式区分预算暂停与完成并保留续算断点**（`04239c6` 后工作区已完成，待独立复审）
+  - **位置**：[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs)、[bidirectional.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional.rs)、[grade1_qa.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa.rs)。
+  - **修复与验收**：新增 `ExplorationOutcome` / `run_exploration_outcome_with_budget` 与 `AnswerOutcome` / `PausedAnswer` / `Loop::answer_resumable` / `Loop::resume_answer` / `Cost.paused`，暂停时推迟 `cost.close.changed` 与装配提前提交至 `Completed`，并在 `Attempt.paused` / `grade` 汇报暂停数（CLI 自动多轮续算留待后续接线）。固化为 `no_learn_probe_b41_paused_exploration_and_loop_answer_resume`。
+- [x] **B45 / R4：前向验证计数改为实际 `gated_cell` 配对并与理论上限分离**（`04239c6` 后工作区已完成，待独立复审）
+  - **位置**：[independent.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent.rs)、[mistakes.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/independent/mistakes.rs)、[explore.rs](../hermitcrab_rs/src/real_recursive_flywheel/self_explanation/events/grade1_qa/bidirectional/inference/explore.rs)。
+  - **修复与验收**：移除 `count_forward_checks`，新增 `ForwardPassCounts` / `forward_passage_counted` 并在 `ExplorationReport` 另列 `verification_forward_checks_upper_bound`（不计入 `total_actual_checks`）。固化为 `no_learn_probe_b45_forward_passage_counted_actual_vs_upper_bound`。
+- [x] **B47 / R4、R7：当前底分因果激活门控与汇聚全支激活**（`04239c6` 后工作区已完成，待独立复审）
+  - **修复与验收**：保持 `nomination_weight` 独立于 `base_scores`；汇聚回放要求全支 `act > 0.0` 否则 `causal_activation = 0.0`；`start_exploration` / `apply_consolidated_hits` / `compute_consolidated_weight` 显式传入当前 `base_scores`，接管前要求正提名且正因果激活。固化为 `no_learn_probe_b47_causal_activation_gates_takeover_and_convergence`。
+- [x] **B48 / R3、R7：多端口共同轴升回、规范化通道与嵌套多根跨篇召回**（`04239c6` 后工作区已完成，待独立复审）
+  - **修复与验收**：`workbench.rs` 与 `consolidate.rs` 共用 `lift_port_axis_to_parent`，`from_workbench_node` 按排序后 `children[0].channel` 规范化 `ConvergentHigher` 通道；升级 `origin_root_channel`、`BoundProofNode::Leaf.root_id` 与 `bound_roots` / `root_tuple` 支持任意嵌套多根（含异通道）召回、回放与撤销。固化为 `no_learn_probe_b48_multilevel_port_lift_and_nested_dual_root_recall`。
+- [x] **B46 / R6：批答与课堂调用方严格隔离暂停态**（`04239c6` 后工作区已完成，待独立复审）
+  - **修复与验收**：`answer_resumable` / `resume_answer` 入口清 `cost.draft` / `cost.control`；`grade1_qa.rs` 与 `seminar.rs` 直接分流 `Paused`（跳过 `silent`/`student`/`rotate_answers`、不计入 `grade` 准确率与分母、保持 `idx < bank.len()` 分界），并保护 `bidirectional.rs:2067`、`memory_audit.rs:343` 与 `chain.rs:590`。固化为 `no_learn_probe_b46_batch_answer_all_and_grade_isolate_paused`。
+- [x] **B49 / R3、R4：回放接口拒绝未唯一匹配的显式外根**（`04239c6` 后工作区已完成，待独立复审）
+  - **修复与验收**：单/多根统一要求显式 `active_root` 精确匹配（含向量差范数 `≤ 1e-6`）或唯一 `(row, at, slot)` 匹配，否则 `Err(())` 拒绝。固化为 `no_learn_probe_b49_unbound_foreign_root_rejected_even_when_dual_projecting`。
+- [x] **B50 / R7：证明树与绑定证明结构完整性校验**（`04239c6` 后工作区已完成，待独立复审）
+  - **修复与验收**：新增 `is_well_formed()` 并按 `source` 分派校验元数、方向、`origin_root_channel` 与端口；拒绝非叶空子节点、直挂原始叶的汇聚与 `Convergent(Leaf, Leaf)`；`from_workbench_node` / `from_higher_with_workbench` 失效即返回 `None`。固化为 `no_learn_probe_b50_truncated_proof_tree_and_bound_proof_rejected`。
+- [x] **B51–B54 / R1、R3、R4、R6、R7：接管回送等价、当前证据校验、活动根归属与课堂原编号**（第十轮已完成，待独立复审）
+  - **修复与验收**：`BoundDerivedEdge` + `active_report_paths` 恢复在役 `Consolidated` 节点等价回送（撤销即清）；共用 `branches_have_independent_vias` + `verify_bound_edge_no_split` 校验当前冲突/缺绑定；`ProofWitness` 沿活动端口传递 `active_root_id`；`seminar.rs` 保留教师原编号并单列 `paused_bank`/`paused_train`（`Student::remember` 标 `#[cfg(test)]`）。`m4::b51..b53` 与 `seminar::tests::m4_b54_*` 已反转为等价验收并通过。
+- [x] **B55–B58、B60 / R2、R4–R6：`directed-reread` 单跳饥饿、槽位碰撞、失败/冲突缓存、`A#` 假证据、`2×2` 丢房与拆词缓存**（第十轮已完成，待独立复审）
+  - **修复与验收**：1-hop `direct_hits` 仅在无活跃 2 跳提案时批处理；`DERIVED_GROUND_BASE` 迁至 `60_000`；`ExplorationState` 增 `conflicted_*` / `failed_hop1/2_pairs`、`unprune_edge`、`SplitCache` 与子目标探测去重/上限，`MAX_CANDIDATES_PER_ROUND` 调至 `16`；物理证据校验与 `pack_atoms` 排除 `chunks::is_abstract_slot`（保留 `A#` 于 `(q_vec, s_vecs)`），`verify_concrete_branch_recovery` 补查 `grounded`；`blocks.rs` 多对手冲突交集回退。固化 `m4::b55_b56_b58_static_guards`，双模式 `42/42` 与 `29/29` 通过，`seed 31` 首次产出启蒙跨篇沉淀 `6` 个与一年级同课 `独立复现 1 / 下潜验证 1`（见[核心规格 §5 第十轮](HERMITCRAB_CLOSED_LOOP_SPEC.md)）。
+- [ ] **B59 / R6：暂停态拦截闭合 `assembly` 及批答有界续算口径**（待修；需保持 B41/B46 隔离契约）
+- [ ] **B61 / R6、R7：`ConsolidatedBank` 召回笛卡尔积膨胀**（待修；`seed 31` 单题最高 `880` 命中、`1,067` 节点，需改为按目标词位对惰性物化并保留 `turn12/13/14` 语义）
 
 ### 6.2 后续可选整理（不阻塞结构基线冻结）
 
@@ -72,7 +104,7 @@
 ### 6.3 后续版本推进路线
 
 1. **已完成（`f7611c9`）**：递归知识生命周期重构里程碑提交（仍停训、未冻结）。
-2. **下一版**：完成 6.1 的 P0 决策一致性与 P1 入口边界修复，仅跑无学习隔离探针与离线审计核验。
+2. **已完成待提交与独立复审（`04239c6` 后工作区）**：完成第七轮 P0/P1（B36 与裸撤销入口）、第八轮 B41–B45 及第九轮 B46–B50 全部修复，仅跑无学习隔离探针（23/23 并发与单线程通过，269 过滤）、`cargo check --release`、`py_compile` 与 `git diff --check`；仍继续停训、未冻结。
 3. **结构基线冻结版**：独立复审统一复核 R1–R7 全部闭环并获项目负责人明确确认后冻结。
-4. **最小受控学习实验**：获准后按 §5 第 3 条做单因素对照（换词/换角色/关闭递归回送/关闭高层捷径）。
+4. **最小研究性学习实验**：按隔离边界及 §5 第 3 条做单因素对照（换词/换角色/关闭递归回送/关闭高层捷径）。
 5. **正式训练与多种子评测**：另行确认后执行五种子（`31 57 101 2048 20261213`），再推进历史实现债 B13/B14 与 B7 的评估。

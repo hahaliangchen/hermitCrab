@@ -24,8 +24,8 @@ pub(in super::super) use super::workbench::{
 use super::*;
 use crate::math3d::{align_so3_single, mat3x3_mul_mat3x3, norm3, unit3};
 use reread::{
-    ConflictScope, DirectedCandidate, Evidence, EvidenceSource, Verdict, VerifiedSignature,
-    VisitRecord,
+    ConflictScope, DirectedCandidate, Evidence, EvidenceSource, SplitCache, Verdict,
+    VerifiedSignature, VisitRecord,
 };
 use serde::Serialize;
 
@@ -691,22 +691,6 @@ fn build_isolated_branch_passage(
     (q_iso, ss_iso)
 }
 
-/// Count exact M1 + M2 active channel-atom pair checks executed by `dual.forward_passage`.
-fn count_forward_checks(q: &ActiveDVec, ss: &[ActiveDVec]) -> usize {
-    let q_atoms: usize = q.channels.values().map(Vec::len).sum();
-    let s_counts: Vec<usize> = ss
-        .iter()
-        .map(|s| s.channels.values().map(Vec::len).sum())
-        .collect();
-    let total_s: usize = s_counts.iter().sum();
-    let m1 = q_atoms * total_s;
-    let m2: usize = s_counts
-        .iter()
-        .map(|&c| c * total_s.saturating_sub(c))
-        .sum();
-    m1 + m2
-}
-
 /// Concrete local token/room re-verification (never returns `true` blindly!),
 /// also returning exact physical QK room reads performed.
 fn verify_concrete_branch_recovery(
@@ -723,8 +707,33 @@ fn verify_concrete_branch_recovery(
     };
     match p.via_target_evidence {
         EvidenceSource::DirectedQkRoom => {
-            for slot in [p.target.slot, p.via.slot] {
-                if let Some(&(_, room)) = qk_index.get(&slot) {
+            let mut slots = vec![p.target.slot, p.via.slot];
+            if let Some(first) = graph.rows.first() {
+                if let Some(q_end) = first.iter().position(|t| t.text == "？") {
+                    if let Some(vt) = graph.rows.get(via_row).and_then(|r| r.get(q_end + 1 + p.via.at)) {
+                        for &(s, _) in &vt.grounded {
+                            if !slots.contains(&s) {
+                                slots.push(s);
+                            }
+                        }
+                    }
+                    if let Some(tt) = graph.rows.get(target_row).and_then(|r| r.get(q_end + 1 + p.target.at)) {
+                        for &(s, _) in &tt.grounded {
+                            if !slots.contains(&s) {
+                                slots.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            for slot in slots {
+                if chunks::is_abstract_slot(slot) {
+                    continue;
+                }
+                if let Some(&(meta, room)) = qk_index.get(&slot) {
+                    if !meta.label.starts_with("P#") && !meta.label.starts_with("PV#") {
+                        continue;
+                    }
                     qk_reads += 1;
                     if let (Some(qp), Some(kp)) =
                         (room.query_pos(&p.via_word), room.key_pos(&p.target_word))
@@ -760,9 +769,11 @@ fn verify_concrete_branch_recovery(
                     .any(|&(fb, vb)| fb == fa && dot3(unit3(va), unit3(vb)) >= 0.55)
             });
             let room_match = vt.grounded.iter().any(|&(sa, va)| {
-                tt.grounded
-                    .iter()
-                    .any(|&(sb, vb)| sb == sa && dot3(unit3(va), unit3(vb)) >= 0.55)
+                !chunks::is_abstract_slot(sa)
+                    && tt
+                        .grounded
+                        .iter()
+                        .any(|&(sb, vb)| sb == sa && dot3(unit3(va), unit3(vb)) >= 0.55)
             });
             (prior_match || room_match, qk_reads)
         }
@@ -804,6 +815,7 @@ pub(in super::super) fn verify_convergent_higher(
         None,
         None,
     )
+    .map(|(hr, checks, qk, _)| (hr, checks, qk))
 }
 
 /// P1 + P2 Non-tautological verification supporting BOTH depth-1 and arbitrary recursive
@@ -831,7 +843,7 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
     qk_index: &BTreeMap<usize, (&blocks::RoomInfo, &chunks::QkRoom3x6)>,
     workbench: Option<&RelationWorkbench>,
     split_evidence: Option<&Evidence>,
-) -> Option<(HigherRelation, usize, usize)> {
+) -> Option<(HigherRelation, usize, usize, usize)> {
     if old_p.is_direct_hop || new_p.is_direct_hop {
         return None;
     }
@@ -851,10 +863,7 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
     if old_p.relation_ids.iter().any(|rid| new_set.contains(rid)) {
         return None;
     }
-    if old_p.via.row == new_p.via.row && old_p.via.at == new_p.via.at {
-        return None;
-    }
-    if old_p.via.row == new_p.via.row && old_p.via.slot == new_p.via.slot {
+    if !super::consolidate::branches_have_independent_vias(&old_p.via, &new_p.via, false, false) {
         return None;
     }
     // C2: Strictly geometric root & target entity alignment (NO literal string equality shortcut!).
@@ -914,6 +923,7 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
     // via topological DAG replay (ZERO weight mutation, ZERO flattening back to original leaf
     // vectors, ZERO `premises[0]` collapse, completely immune to third-path C at ANY depth!).
     let mut verification_checks = 0usize;
+    let mut verification_forward_upper = 0usize;
     let mut verification_qk_reads = 0usize;
 
     let is_depth1_a = match (workbench, old_p.workbench_node_id) {
@@ -929,8 +939,9 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
     // least one branch is depth-1 (and set deep branches' `marginal` strictly to 0.0 instead of
     // masquerading isolated multi-hop DAG activation as a 2-layer full-passage difference!).
     let (z2_full, z2_no_a, z2_no_b, background_z2) = {
-        verification_checks += count_forward_checks(q_vec, s_vecs);
-        let (_, _, zf, _) = dual.forward_passage(base_scores, q_vec, s_vecs);
+        let (_, _, zf, _, cf) = dual.forward_passage_counted(base_scores, q_vec, s_vecs);
+        verification_checks += cf.actual();
+        verification_forward_upper += cf.theoretical_upper_bound;
         let a_unique_atoms: Vec<Atom> = workbench
             .zip(old_p.workbench_node_id)
             .map(|(wb, na)| wb.unique_intermediate_atoms(na))
@@ -945,16 +956,19 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
         ab_unique_atoms.extend_from_slice(&b_unique_atoms);
 
         let (qa, ssa) = strip_atoms_counterfactual(q_vec, s_vecs, &a_unique_atoms);
-        verification_checks += count_forward_checks(&qa, &ssa);
-        let (_, _, zna, _) = dual.forward_passage(base_scores, &qa, &ssa);
+        let (_, _, zna, _, ca) = dual.forward_passage_counted(base_scores, &qa, &ssa);
+        verification_checks += ca.actual();
+        verification_forward_upper += ca.theoretical_upper_bound;
 
         let (qb, ssb) = strip_atoms_counterfactual(q_vec, s_vecs, &b_unique_atoms);
-        verification_checks += count_forward_checks(&qb, &ssb);
-        let (_, _, znb, _) = dual.forward_passage(base_scores, &qb, &ssb);
+        let (_, _, znb, _, cb) = dual.forward_passage_counted(base_scores, &qb, &ssb);
+        verification_checks += cb.actual();
+        verification_forward_upper += cb.theoretical_upper_bound;
 
         let (q_bg, ss_bg) = strip_atoms_counterfactual(q_vec, s_vecs, &ab_unique_atoms);
-        verification_checks += count_forward_checks(&q_bg, &ss_bg);
-        let (_, _, zbg, _) = dual.forward_passage(base_scores, &q_bg, &ss_bg);
+        let (_, _, zbg, _, cbg) = dual.forward_passage_counted(base_scores, &q_bg, &ss_bg);
+        verification_checks += cbg.actual();
+        verification_forward_upper += cbg.theoretical_upper_bound;
         (zf, zna, znb, zbg[target_row])
     };
     let marginal_a = z2_full[target_row] - z2_no_a[target_row];
@@ -981,9 +995,10 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
                 old_p.via,
                 old_p.target,
             );
-            verification_checks += count_forward_checks(&q_only_a, &ss_only_a);
-            let (_, _, z2_only_a, y2_only_a) =
-                dual.forward_passage(base_scores, &q_only_a, &ss_only_a);
+            let (_, _, z2_only_a, y2_only_a, c_only_a) =
+                dual.forward_passage_counted(base_scores, &q_only_a, &ss_only_a);
+            verification_checks += c_only_a.actual();
+            verification_forward_upper += c_only_a.theoretical_upper_bound;
             let (q_only_a_nr, ss_only_a_nr) = build_isolated_branch_passage(
                 s_vecs.len(),
                 &q_vec.lex_seq,
@@ -991,9 +1006,10 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
                 old_p.via,
                 old_p.target,
             );
-            verification_checks += count_forward_checks(&q_only_a_nr, &ss_only_a_nr);
-            let (_, _, z2_only_a_nr, _) =
-                dual.forward_passage(base_scores, &q_only_a_nr, &ss_only_a_nr);
+            let (_, _, z2_only_a_nr, _, c_only_a_nr) =
+                dual.forward_passage_counted(base_scores, &q_only_a_nr, &ss_only_a_nr);
+            verification_checks += c_only_a_nr.actual();
+            verification_forward_upper += c_only_a_nr.theoretical_upper_bound;
             let surv_a =
                 z2_only_a[target_row] > 1e-9 && (z2_no_b[target_row] - background_z2) > 1e-9;
             (
@@ -1059,9 +1075,10 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
                 new_p.via,
                 new_p.target,
             );
-            verification_checks += count_forward_checks(&q_only_b, &ss_only_b);
-            let (_, _, z2_only_b, y2_only_b) =
-                dual.forward_passage(base_scores, &q_only_b, &ss_only_b);
+            let (_, _, z2_only_b, y2_only_b, c_only_b) =
+                dual.forward_passage_counted(base_scores, &q_only_b, &ss_only_b);
+            verification_checks += c_only_b.actual();
+            verification_forward_upper += c_only_b.theoretical_upper_bound;
             let (q_only_b_nr, ss_only_b_nr) = build_isolated_branch_passage(
                 s_vecs.len(),
                 &q_vec.lex_seq,
@@ -1069,9 +1086,10 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
                 new_p.via,
                 new_p.target,
             );
-            verification_checks += count_forward_checks(&q_only_b_nr, &ss_only_b_nr);
-            let (_, _, z2_only_b_nr, _) =
-                dual.forward_passage(base_scores, &q_only_b_nr, &ss_only_b_nr);
+            let (_, _, z2_only_b_nr, _, c_only_b_nr) =
+                dual.forward_passage_counted(base_scores, &q_only_b_nr, &ss_only_b_nr);
+            verification_checks += c_only_b_nr.actual();
+            verification_forward_upper += c_only_b_nr.theoretical_upper_bound;
             let surv_b =
                 z2_only_b[target_row] > 1e-9 && (z2_no_a[target_row] - background_z2) > 1e-9;
             (
@@ -1293,6 +1311,7 @@ pub(in super::super) fn verify_convergent_higher_with_wb(
         },
         verification_checks,
         verification_qk_reads,
+        verification_forward_upper,
     ))
 }
 
@@ -1340,9 +1359,13 @@ pub(in super::super::super) struct ExplorationReport {
     pub(in super::super) incomplete_recall_entry_ids: Vec<usize>,
     /// Exact count of `dual.interaction` calls executed inside `ConsolidatedBank::recall_on_passage`.
     pub(in super::super) consolidation_recall_checks: usize,
-    /// Exact count of counterfactual ablation forward-pass checks & role-swap checks inside
-    /// `verify_convergent_higher` (zero hidden verification overhead).
+    /// Exact count of actually executed counterfactual forward-pass `gated_cell` atom-pair
+    /// evaluations (via `forward_passage_counted`, respecting `alpha1[sp] <= 0.0` row skips and
+    /// absent sparse `(r, c)` blocks), DAG replay checks, role-swap checks, and conflict checks.
     pub(in super::super) verification_checks: usize,
+    /// Dense cross-row theoretical pairing upper bound for `forward_passage_counted` calls inside
+    /// verification & conflict checks (reported separately; NOT added to `total_actual_checks`).
+    pub(in super::super) verification_forward_checks_upper_bound: usize,
     /// Matrix re-checks performed while building final-report `recursive_descents` traces.
     pub(in super::super) report_descent_checks: usize,
     /// Theoretical estimate of lower-level pairings bypassed by consolidated hits (reported
@@ -1689,9 +1712,11 @@ fn verify_direct_hit(
             .any(|&(fb, vb)| fb == fa && dot3(unit3(va), unit3(vb)) >= 0.55)
     });
     let shared_room = rt.grounded.iter().any(|&(sa, va)| {
-        tt.grounded
-            .iter()
-            .any(|&(sb, vb)| sb == sa && dot3(unit3(va), unit3(vb)) >= 0.55)
+        !chunks::is_abstract_slot(sa)
+            && tt
+                .grounded
+                .iter()
+                .any(|&(sb, vb)| sb == sa && dot3(unit3(va), unit3(vb)) >= 0.55)
     });
     if shared_prior || shared_room {
         return (Some(EvidenceSource::SharedPriorBinding), qk_reads);
@@ -1699,8 +1724,42 @@ fn verify_direct_hit(
     (None, qk_reads)
 }
 
-const DEFAULT_MAX_EXPLORE_ROUNDS: usize = 8;
-const MAX_CANDIDATES_PER_ROUND: usize = 8;
+pub(in super::super) const DEFAULT_MAX_EXPLORE_ROUNDS: usize = 8;
+const MAX_CANDIDATES_PER_ROUND: usize = 16;
+
+/// Explicit outcome of `run_exploration_outcome_with_budget` separating natural termination from
+/// a compute-budget pause (`TerminationReason::BudgetReached`, B41 / R6) with preserved state.
+pub(in super::super) enum ExplorationOutcome {
+    Completed {
+        accepted_bits: Vec<bool>,
+        report: ExplorationReport,
+        verified_report: Report,
+    },
+    Paused {
+        partial_bits: Vec<bool>,
+        report: ExplorationReport,
+        verified_report: Report,
+        state: Box<ExplorationState>,
+    },
+}
+
+impl ExplorationOutcome {
+    pub(in super::super) fn into_parts(self) -> (Vec<bool>, ExplorationReport, Report) {
+        match self {
+            Self::Completed {
+                accepted_bits,
+                report,
+                verified_report,
+            } => (accepted_bits, report, verified_report),
+            Self::Paused {
+                partial_bits,
+                report,
+                verified_report,
+                ..
+            } => (partial_bits, report, verified_report),
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn run_exploration(
@@ -1802,6 +1861,25 @@ pub(in super::super) struct ExplorationState {
     /// Edge-level failed 1-hop direct checks `(root_id, relation_id, None, relation_id)`: a failed
     /// strong root NEVER suppresses a weaker valid root on the same `relation_id`!
     pub(in super::super) tried_direct_edges: BTreeSet<EdgeKey>,
+    /// Token pairs `(root_at, via_row, via_at)` that already suffered a `PV#`/`P#` `RootVia`
+    /// conflict; independent of the chosen `target` and preserved across pause/resume (B57).
+    conflicted_hop1_pairs: BTreeSet<(usize, usize, usize)>,
+    /// `(root_at, target_row, target_at, target_slot)` with a `PV#` `RootTarget` conflict (B57).
+    conflicted_root_target_pairs: BTreeSet<(usize, usize, usize, usize)>,
+    /// `(via_row, via_at, target_row, target_at, target_slot) -> via_verified` for `ViaTarget`
+    /// conflicts; independent of `root` once `via_verified` holds (B57).
+    conflicted_via_target_pairs: BTreeMap<(usize, usize, usize, usize, usize), bool>,
+    /// Token pairs `(root_at, via_row, via_at)` whose unverified hop-1 failed without
+    /// `weak_direction_alignment`; cleared whenever `all_split_evidence` grows or work reopens (B57).
+    failed_hop1_pairs: BTreeSet<(usize, usize, usize)>,
+    /// Token pairs `(via_row, via_at, target_row, target_at)` whose hop-2 failed without
+    /// `weak_direction_alignment`; cleared whenever `all_split_evidence` grows or work reopens (B57).
+    failed_hop2_pairs: BTreeSet<(usize, usize, usize, usize)>,
+    /// Persistent sentence-local split-graph cache across rounds (B60, bit-exact across pause/resume).
+    split_cache: SplitCache,
+    /// Subgoal gap keys `(needed_row, needed_at, anchor_row, anchor_at, hop1_verified)` already
+    /// probed so co-located atoms do not trigger duplicate subgoal probe storms (B60).
+    probed_subgoal_keys: BTreeSet<(usize, usize, Option<usize>, usize, bool)>,
     pub(in super::super) conflict_rows: BTreeSet<usize>,
     /// Binding-scoped conflict records `(via_id, via_row, target_row, target_at, target_slot, scope, via_verified)`
     /// so `finalize_exploration` never collapses a secondary-token conflict into whole-row refutation.
@@ -1823,6 +1901,12 @@ pub(in super::super) struct ExplorationState {
     pub(in super::super) r1_visited_rows: BTreeSet<usize>,
     pub(in super::super) r1_conflict_rows: BTreeSet<usize>,
     pub(in super::super) consolidated_hits: Vec<ConsolidatedHit>,
+    /// Bound directed edges keyed by active `Consolidated` workbench node ID so `finalize_exploration`
+    /// emits equivalent feedback messages only while the node remains active (B51).
+    consolidated_node_edges: BTreeMap<usize, Vec<super::consolidate::BoundDerivedEdge>>,
+    /// Whether active `Consolidated` nodes created during `start_exploration` were checked against
+    /// `opening`'s `PV#`/`P#` QK rooms (B52).
+    checked_hits_against_opening: bool,
     pub(in super::super) recall_cursor: RecallCursor,
     recall_bank: ConsolidatedBank,
     initial_atoms: Vec<Atom>,
@@ -1840,12 +1924,29 @@ pub(in super::super) struct ExplorationState {
     pub(in super::super) total_first_checks: usize,
     pub(in super::super) total_relay_checks: usize,
     pub(in super::super) total_verification_checks: usize,
+    pub(in super::super) total_verification_forward_checks_upper_bound: usize,
     pub(in super::super) higher_reused_total: usize,
     pub(in super::super) material_only_count: usize,
     pub(in super::super) termination: TerminationReason,
 }
 
 impl ExplorationState {
+    fn unprune_edge(&mut self, (r_id, v_id, _, t_id): EdgeKey) {
+        if let Some(vn) = self.wb.nodes.get(v_id) {
+            if let Some(vr) = vn.atom.row {
+                if let Some(rn) = self.wb.nodes.get(r_id) {
+                    self.failed_hop1_pairs.remove(&(rn.atom.at, vr, vn.atom.at));
+                }
+                if let Some(tn) = self.wb.nodes.get(t_id) {
+                    if let Some(tr) = tn.atom.row {
+                        self.failed_hop2_pairs
+                            .remove(&(vr, vn.atom.at, tr, tn.atom.at));
+                    }
+                }
+            }
+        }
+    }
+
     fn all_excluded_edges(&self) -> BTreeSet<EdgeKey> {
         let mut excluded = BTreeSet::new();
         excluded.extend(self.falsified_edges.iter().copied());
@@ -1892,6 +1993,77 @@ impl ExplorationState {
             .filter(|vp| self.is_verified_path_active(vp))
             .cloned()
             .collect()
+    }
+
+    /// Combine active newly-derived `VerifiedPath`s with equivalent bound branch paths materialized
+    /// from currently active `Consolidated` workbench nodes (B51). Revoked consolidated nodes and
+    /// falsified edges are excluded immediately; deduplication happens in `verified_report`.
+    fn active_report_paths(
+        &self,
+        active_paths: &[VerifiedPath],
+        dual: &DualDynamicAttn,
+        q_vec: &ActiveDVec,
+        graph: &Graph,
+    ) -> Vec<VerifiedPath> {
+        let mut out = active_paths.to_vec();
+        let intent = dual.intent(q_vec);
+        for (&node_id, edges) in &self.consolidated_node_edges {
+            let is_active = self.wb.nodes.get(node_id).is_some_and(|n| {
+                n.source == RelationSource::Consolidated
+                    && n.status == RelationLifecycle::Consolidated
+                    && self.wb.is_node_currently_active(node_id)
+            });
+            if !is_active {
+                continue;
+            }
+            for e in edges {
+                if self
+                    .falsified_edges
+                    .contains(&(e.root_id, e.via_id, None, e.target_id))
+                {
+                    continue;
+                }
+                let (Some(&root), Some(&via_base), Some(&target)) = (
+                    self.initial_atoms.get(e.root_id),
+                    self.initial_atoms.get(e.via_id),
+                    self.initial_atoms.get(e.target_id),
+                ) else {
+                    continue;
+                };
+                let (Some(via_row), Some(target_row)) = (via_base.row, target.row) else {
+                    continue;
+                };
+                let mut via = via_base;
+                via.channel = e.via_channel;
+                via.vector = e.via_vec;
+                let gate = intent[usize::from(!e.forward)];
+                let weight = (e.first * gate * e.relay).max(1e-9);
+                out.push(VerifiedPath {
+                    round: 0,
+                    root_id: e.root_id,
+                    via_id: e.via_id,
+                    target_id: e.target_id,
+                    root,
+                    via,
+                    target,
+                    root_word: token_word(graph, None, root.at),
+                    via_word: token_word(graph, Some(via_row), via.at),
+                    target_word: token_word(graph, Some(target_row), target.at),
+                    direction: e.direction,
+                    gate,
+                    weight,
+                    relation_ids: vec![e.via_id, e.target_id],
+                    root_via_evidence: EvidenceSource::VerifiedPremiseChain,
+                    via_target_evidence: EvidenceSource::SharedPriorBinding,
+                    dir_align: dot3(unit3(e.direction), unit3(target.vector)),
+                    atoms_added_on_binding: 0,
+                    is_direct_hop: false,
+                    workbench_node_id: Some(node_id),
+                    via_port_child_id: None,
+                });
+            }
+        }
+        out
     }
 
     pub(in super::super) fn is_higher_relation_active(&self, hr: &HigherRelation) -> bool {
@@ -1985,20 +2157,30 @@ impl ExplorationState {
             || self.verified_sigs.len() != prev_sigs
             || released_any_dup
             || revoked_any_hr;
-        if reopened_work && self.termination != TerminationReason::BudgetReached {
-            self.termination = TerminationReason::BudgetReached;
+        if reopened_work {
+            self.failed_hop1_pairs.clear();
+            self.failed_hop2_pairs.clear();
+            self.probed_subgoal_keys.clear();
+            if self.termination != TerminationReason::BudgetReached {
+                self.termination = TerminationReason::BudgetReached;
+            }
         }
     }
 
-    /// Revoke a single active `Consolidated` workbench node, cascade dependent invalidation, and —
-    /// when an identical-geometry sibling leaf exists in `initial_atoms` — mark ONLY that exact
+    /// Authoritative revocation entry point for callers holding an `ExplorationState`.
+    ///
+    /// Revokes a single active `Consolidated` workbench node, cascades dependent invalidation, and —
+    /// when an identical-geometry sibling leaf exists in `initial_atoms` — marks ONLY that exact
     /// `(entry_id, rid_a, rid_b, target_row, target_at_a, target_at_b, geom_sig)` binding for
     /// zero-recheck warm-cache recovery while excluding its revoked cover-set.
+    ///
+    /// Note: calling `RelationWorkbench::revoke_consolidated_node` directly is workbench-only and
+    /// does **not** reopen `recall_cursor` for identical-geometry sibling leaves.
     pub(in super::super) fn revoke_consolidated(&mut self, node_id: usize) -> Vec<usize> {
         let terminal_at = |mut node: &BoundProofNode, fallback: usize| -> usize {
             loop {
                 match node {
-                    BoundProofNode::Leaf { atom_id } => {
+                    BoundProofNode::Leaf { atom_id, .. } => {
                         return self.initial_atoms.get(*atom_id).map_or(fallback, |a| a.at);
                     }
                     BoundProofNode::Derived { target, .. } => node = target,
@@ -2012,7 +2194,7 @@ impl ExplorationState {
                     let entry_id = n.atom.slot.saturating_sub(HIGHER_GROUND_BASE);
                     let covered: BTreeSet<usize> = n.premises.iter().copied().collect();
                     let t_row = n.atom.row.unwrap_or(0);
-                    let (rid_a, rid_b, at_a, at_b, geom_sig) =
+                    let (root_tuple, at_a, at_b, geom_sig) =
                         if let Some(p) = &n.consolidated_proof {
                             let (ta, tb) = match &p.tree {
                                 BoundProofNode::Convergent {
@@ -2026,21 +2208,25 @@ impl ExplorationState {
                                     (t, t)
                                 }
                             };
+                            let rt = if !p.root_tuple.is_empty() {
+                                p.root_tuple.clone()
+                            } else {
+                                vec![p.root_id_a, p.root_id_b]
+                            };
                             (
-                                p.root_id_a,
-                                p.root_id_b,
+                                rt,
                                 ta,
                                 tb,
                                 Some(bound_proof_geom_sig(&p.tree, &self.initial_atoms)),
                             )
                         } else {
                             let r = n.premise_root_id.unwrap_or(0);
-                            (r, r, n.atom.at, n.atom.at, None)
+                            (vec![r, r], n.atom.at, n.atom.at, None)
                         };
-                    (entry_id, rid_a, rid_b, t_row, at_a, at_b, covered, geom_sig)
+                    (entry_id, root_tuple, t_row, at_a, at_b, covered, geom_sig)
                 })
         });
-        let Some((entry_id, rid_a, rid_b, t_row, at_a, at_b, covered, geom_sig)) = info else {
+        let Some((entry_id, root_tuple, t_row, at_a, at_b, covered, geom_sig)) = info else {
             return Vec::new();
         };
         let norm_bits = |x: f64| if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
@@ -2073,8 +2259,7 @@ impl ExplorationState {
         if has_same_geom_sibling && self.recall_bank.entries.iter().any(|e| e.id == entry_id) {
             self.recall_cursor.revoke_witness(
                 entry_id,
-                rid_a,
-                rid_b,
+                &root_tuple,
                 t_row,
                 at_a,
                 at_b,
@@ -2087,11 +2272,65 @@ impl ExplorationState {
             }
         }
         self.sync_revoked_state();
-        if self.has_pending_work() {
+        if !restored.is_empty() || self.has_pending_work() {
             self.termination = TerminationReason::BudgetReached;
         }
         restored
     }
+}
+
+fn verify_edges_current_evidence(
+    edges: &[super::consolidate::BoundDerivedEdge],
+    graph: &Graph,
+    qk_index: &BTreeMap<usize, (&blocks::RoomInfo, &chunks::QkRoom3x6)>,
+    atoms: &[Atom],
+    falsified_edges: Option<&BTreeSet<EdgeKey>>,
+) -> (bool, usize) {
+    if edges.is_empty() {
+        return (false, 0);
+    }
+    let mut total_reads = 0usize;
+    for e in edges {
+        if falsified_edges.is_some_and(|fe| fe.contains(&(e.root_id, e.via_id, None, e.target_id)))
+        {
+            return (false, total_reads);
+        }
+        let (Some(root), Some(via), Some(target)) = (
+            atoms.get(e.root_id),
+            atoms.get(e.via_id),
+            atoms.get(e.target_id),
+        ) else {
+            return (false, total_reads);
+        };
+        let (Some(via_row), Some(target_row)) = (via.row, target.row) else {
+            return (false, total_reads);
+        };
+        let via_slot = if e.via_is_compound {
+            super::workbench::DERIVED_GROUND_BASE + e.via_id
+        } else {
+            via.slot
+        };
+        let (ok, reads) = reread::verify_bound_edge_no_split(
+            graph,
+            qk_index,
+            root.at,
+            root.slot,
+            via_row,
+            via.at,
+            via_slot,
+            e.via_is_compound,
+            target_row,
+            target.at,
+            target.slot,
+            e.direction,
+            target.vector,
+        );
+        total_reads += reads;
+        if !ok {
+            return (false, total_reads);
+        }
+    }
+    (true, total_reads)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2099,13 +2338,19 @@ fn apply_consolidated_hits(
     wb: &mut RelationWorkbench,
     verified_ids: &mut BTreeSet<usize>,
     consolidated_hits: &mut Vec<ConsolidatedHit>,
+    consolidated_node_edges: &mut BTreeMap<usize, Vec<super::consolidate::BoundDerivedEdge>>,
     consolidation_recall_checks: &mut usize,
+    physical_qk_reads_total: &mut usize,
     estimated_lower_pairings_bypassed: &mut usize,
     raw_hits: Vec<ConsolidatedHit>,
     consolidated: &ConsolidatedBank,
     dual: &DualDynamicAttn,
+    graph: &Graph,
+    qk_index: &BTreeMap<usize, (&blocks::RoomInfo, &chunks::QkRoom3x6)>,
+    base_scores: &[f64],
     q_vec: &ActiveDVec,
     atoms: &[Atom],
+    falsified_edges: Option<&BTreeSet<EdgeKey>>,
 ) -> Vec<usize> {
     if raw_hits.is_empty() {
         return Vec::new();
@@ -2124,17 +2369,56 @@ fn apply_consolidated_hits(
         let (Some(&root_a), Some(&root_b)) = (atoms.get(root_id_a), atoms.get(root_id_b)) else {
             continue;
         };
+        let root_tuple = if !hit.bound_root_tuple.is_empty() {
+            hit.bound_root_tuple.clone()
+        } else {
+            vec![root_id_a, root_id_b]
+        };
+        let mut root_map = BTreeMap::new();
+        root_map.insert(root_id_a, root_a);
+        root_map.insert(root_id_b, root_b);
+        let mut all_roots_present = true;
+        for &rid in &root_tuple {
+            if let Some(&r) = atoms.get(rid) {
+                root_map.entry(rid).or_insert(r);
+            } else {
+                all_roots_present = false;
+                break;
+            }
+        }
+        if !all_roots_present {
+            continue;
+        }
         let proof = ConsolidatedNodeProof {
             root_id_a,
             root_a,
             root_id_b,
             root_b,
+            bound_roots: root_map.into_iter().collect(),
+            root_tuple,
             tree: bound_tree,
         };
-        let (premise_weight, computed_axis, w_checks) =
-            wb.compute_consolidated_weight(&proof, dual, &q_vec.lex_seq);
+        // B47: Evaluate with current-passage `base_scores` and require BOTH positive nomination
+        // weight AND positive all-branch causal activation before superseding lower nodes!
+        let (premise_weight, causal_activation, computed_axis, w_checks) =
+            wb.compute_consolidated_weight(&proof, dual, base_scores, &q_vec.lex_seq);
         *consolidation_recall_checks += w_checks;
-        if premise_weight <= 0.0 {
+        if premise_weight <= 0.0 || causal_activation <= 0.0 {
+            continue;
+        }
+        // B52 / B51: Verify every required bound directed edge against current-passage QK rooms
+        // (`PV#` conflicts / `P#` support) and shared bindings BEFORE taking over and retiring
+        // competing lower nodes; also fail closed when `derived_edges` is empty so we never mask
+        // original paths without equivalent feedback evidence.
+        let (ev_ok, qk_reads) = verify_edges_current_evidence(
+            &hit.derived_edges,
+            graph,
+            qk_index,
+            atoms,
+            falsified_edges,
+        );
+        *physical_qk_reads_total += qk_reads;
+        if !ev_ok {
             continue;
         }
         for &rid in &hit.covered_relation_ids {
@@ -2146,12 +2430,21 @@ fn apply_consolidated_hits(
             .iter()
             .zip(entry.branches.iter())
             .enumerate()
-            .map(|(i, (bt, branch))| DescentLink {
-                child_node_id: bt.target_id,
-                local_slot: bt.slot,
-                local_channel: bt.channel,
-                rotation_to_parent: branch.rotation_to_common,
-                local_axis: hit.branch_axes[i],
+            .map(|(i, (bt, branch))| {
+                let (br_id, br_atom) = if i == 0 {
+                    (root_id_a, root_a)
+                } else {
+                    (root_id_b, root_b)
+                };
+                DescentLink {
+                    child_node_id: bt.target_id,
+                    local_slot: bt.slot,
+                    local_channel: bt.channel,
+                    rotation_to_parent: branch.rotation_to_common,
+                    local_axis: hit.branch_axes[i],
+                    branch_root_id: Some(br_id),
+                    branch_root: Some(br_atom),
+                }
             })
             .collect();
         let new_id = wb.record_consolidated_hit(
@@ -2168,6 +2461,7 @@ fn apply_consolidated_hits(
             Some(proof),
         );
         created_ids.push(new_id);
+        consolidated_node_edges.insert(new_id, hit.derived_edges.clone());
         consolidated_hits.push(hit);
     }
     let after_n = wb.competing_node_ids().len();
@@ -2177,10 +2471,12 @@ fn apply_consolidated_hits(
     created_ids
 }
 
-/// Initialize a fresh resumable `ExplorationState` from initial atoms and read-only consolidated bank.
+/// Initialize a fresh resumable `ExplorationState` from initial atoms, current-passage
+/// `base_scores` (required for B47 causal takeover gating), and read-only consolidated bank.
 pub(in super::super) fn start_exploration(
     dual: &DualDynamicAttn,
     graph: &Graph,
+    base_scores: &[f64],
     q_vec: &ActiveDVec,
     s_vecs: &[ActiveDVec],
     atoms: &[Atom],
@@ -2189,6 +2485,7 @@ pub(in super::super) fn start_exploration(
     start_exploration_with_recall_budget(
         dual,
         graph,
+        base_scores,
         q_vec,
         s_vecs,
         atoms,
@@ -2200,9 +2497,36 @@ pub(in super::super) fn start_exploration(
 /// Initialize a fresh resumable `ExplorationState` with an explicit per-round consolidated recall
 /// check budget; any unfinished recall cursor is persisted and resumed automatically inside
 /// `resume_exploration`.
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn start_exploration_with_recall_budget(
     dual: &DualDynamicAttn,
     graph: &Graph,
+    base_scores: &[f64],
+    q_vec: &ActiveDVec,
+    s_vecs: &[ActiveDVec],
+    atoms: &[Atom],
+    consolidated: &ConsolidatedBank,
+    recall_chunk_budget: usize,
+) -> ExplorationState {
+    start_exploration_internal(
+        dual,
+        graph,
+        None,
+        base_scores,
+        q_vec,
+        s_vecs,
+        atoms,
+        consolidated,
+        recall_chunk_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_exploration_internal(
+    dual: &DualDynamicAttn,
+    graph: &Graph,
+    opening: Option<&blocks::Opening>,
+    base_scores: &[f64],
     q_vec: &ActiveDVec,
     s_vecs: &[ActiveDVec],
     atoms: &[Atom],
@@ -2227,20 +2551,29 @@ pub(in super::super) fn start_exploration_with_recall_budget(
         chunk_budget,
         &mut recall_cursor,
     );
+    let qk_index = reread::Detail::index_qk_rooms(opening);
     let mut consolidation_recall_checks = recall_status.checks;
+    let mut physical_qk_reads_total = 0usize;
     let mut consolidated_hits = Vec::new();
+    let mut consolidated_node_edges = BTreeMap::new();
     let mut estimated_lower_pairings_bypassed = 0usize;
     let _ = apply_consolidated_hits(
         &mut wb,
         &mut verified_ids,
         &mut consolidated_hits,
+        &mut consolidated_node_edges,
         &mut consolidation_recall_checks,
+        &mut physical_qk_reads_total,
         &mut estimated_lower_pairings_bypassed,
         raw_hits,
         consolidated,
         dual,
+        graph,
+        &qk_index,
+        base_scores,
         q_vec,
         atoms,
+        None,
     );
 
     ExplorationState {
@@ -2254,6 +2587,13 @@ pub(in super::super) fn start_exploration_with_recall_budget(
         duplicate_edge_origins: BTreeMap::new(),
         evaluated_edges: BTreeSet::new(),
         tried_direct_edges: BTreeSet::new(),
+        conflicted_hop1_pairs: BTreeSet::new(),
+        conflicted_root_target_pairs: BTreeSet::new(),
+        conflicted_via_target_pairs: BTreeMap::new(),
+        failed_hop1_pairs: BTreeSet::new(),
+        failed_hop2_pairs: BTreeSet::new(),
+        split_cache: SplitCache::default(),
+        probed_subgoal_keys: BTreeSet::new(),
         conflict_rows: BTreeSet::new(),
         conflicted_bindings: BTreeSet::new(),
         verified_paths: Vec::new(),
@@ -2268,6 +2608,8 @@ pub(in super::super) fn start_exploration_with_recall_budget(
         r1_visited_rows: BTreeSet::new(),
         r1_conflict_rows: BTreeSet::new(),
         consolidated_hits,
+        consolidated_node_edges,
+        checked_hits_against_opening: opening.is_some(),
         recall_cursor,
         recall_bank: consolidated.clone(),
         initial_atoms: atoms.to_vec(),
@@ -2280,11 +2622,12 @@ pub(in super::super) fn start_exploration_with_recall_budget(
         completed_rounds: 0,
         first_visited_room: None,
         first_visited_position: None,
-        physical_qk_reads_total: 0,
+        physical_qk_reads_total,
         physical_visits_total: 0,
         total_first_checks: 0,
         total_relay_checks: 0,
         total_verification_checks: 0,
+        total_verification_forward_checks_upper_bound: 0,
         higher_reused_total: 0,
         material_only_count: 0,
         termination: TerminationReason::BudgetReached,
@@ -2316,7 +2659,7 @@ fn run_active_subgoal_probes(
     let Some(q_end) = first_row.iter().position(|t| t.text == "？") else {
         return Ok((vec![], 0, 0));
     };
-    let pending_indices: Vec<usize> = state
+    let mut pending_indices: Vec<usize> = state
         .wb
         .subgoals
         .iter()
@@ -2327,6 +2670,8 @@ fn run_active_subgoal_probes(
     if pending_indices.is_empty() {
         return Ok((vec![], 0, 0));
     }
+    // B60: Prefer `hop1_verified` subgoals (only missing hop-2) before unverified hop-1 gaps.
+    pending_indices.sort_by_key(|&i| (!state.wb.subgoals[i].hop1_verified, i));
 
     let mut probe_cands: Vec<DirectedCandidate> = Vec::new();
     let mut seen_probe = BTreeSet::<(usize, String, usize, usize)>::new();
@@ -2337,6 +2682,19 @@ fn run_active_subgoal_probes(
             sg_mut.active_probe_attempts += 1;
             sg_mut.clone()
         };
+        let gap_key = (
+            sg.needed_row,
+            sg.needed_at,
+            sg.anchor_row,
+            sg.anchor_at,
+            sg.hop1_verified,
+        );
+        if !state.probed_subgoal_keys.insert(gap_key) {
+            continue;
+        }
+        if probe_cands.len() >= MAX_CANDIDATES_PER_ROUND {
+            continue;
+        }
         state.wb.active_subgoal_probes += 1;
 
         let (w_root, w_via, _w_port, w_tgt) = sg.waiting_edge;
@@ -2404,7 +2762,7 @@ fn run_active_subgoal_probes(
                                 via_is_verified_premise: sg.hop1_verified,
                             });
                             added_for_sg += 1;
-                            if added_for_sg >= 4 {
+                            if added_for_sg >= 2 || probe_cands.len() >= MAX_CANDIDATES_PER_ROUND {
                                 break;
                             }
                         }
@@ -2413,9 +2771,10 @@ fn run_active_subgoal_probes(
             }
         }
 
-        // Source 2: Other workbench nodes sharing a grounded room with the anchor OR having a
-        // sparse frozen M2/M2_bwd block into `missing_node.atom.channel`.
-        if added_for_sg < 4 {
+        // Source 2: Other workbench nodes sharing a concrete grounded room with the anchor OR
+        // (only if no concrete shared-room probe exists) having a sparse frozen M2/M2_bwd block.
+        if added_for_sg < 2 && probe_cands.len() < MAX_CANDIDATES_PER_ROUND {
+            let mut m2_only_fallback: Vec<DirectedCandidate> = Vec::new();
             for u in &state.wb.nodes {
                 let Some(ur) = u.atom.row else { continue };
                 if ur == sg.needed_row || u.id == anchor_id || u.id == missing_id {
@@ -2432,9 +2791,10 @@ fn run_active_subgoal_probes(
                         .and_then(|r| r.get(q_end + 1 + u.atom.at))
                         .is_some_and(|ut| {
                             at.grounded.iter().any(|&(sa, va)| {
-                                ut.grounded.iter().any(|&(sb, vb)| {
-                                    sa == sb && dot3(unit3(va), unit3(vb)) >= 0.45
-                                })
+                                !chunks::is_abstract_slot(sa)
+                                    && ut.grounded.iter().any(|&(sb, vb)| {
+                                        sa == sb && dot3(unit3(va), unit3(vb)) >= 0.45
+                                    })
                             })
                         })
                 });
@@ -2448,7 +2808,7 @@ fn run_active_subgoal_probes(
                 if !seen_probe.insert(key) {
                     continue;
                 }
-                probe_cands.push(DirectedCandidate {
+                let cand = DirectedCandidate {
                     root_at: root_node.atom.at,
                     root_slot: root_node.atom.slot,
                     root_ordinal: root_node.ordinal,
@@ -2469,11 +2829,23 @@ fn run_active_subgoal_probes(
                     weight: 0.5,
                     relation_ids: Vec::new(),
                     via_is_verified_premise: sg.hop1_verified,
-                });
-                added_for_sg += 1;
-                if added_for_sg >= 4 {
+                };
+                if shares_room {
+                    probe_cands.push(cand);
+                    added_for_sg += 1;
+                    if added_for_sg >= 2 || probe_cands.len() >= MAX_CANDIDATES_PER_ROUND {
+                        break;
+                    }
+                } else if m2_only_fallback.len() < 2 {
+                    m2_only_fallback.push(cand);
+                }
+            }
+            for cand in m2_only_fallback {
+                if added_for_sg >= 2 || probe_cands.len() >= MAX_CANDIDATES_PER_ROUND {
                     break;
                 }
+                probe_cands.push(cand);
+                added_for_sg += 1;
             }
         }
     }
@@ -2482,27 +2854,34 @@ fn run_active_subgoal_probes(
         return Ok((vec![], 0, 0));
     }
 
-    let prior_ev_ref = (!state.all_split_evidence.is_empty()).then_some(&state.all_split_evidence);
     let (probe_active_sigs, _) = state.active_verified_sigs();
-    let probe_outcome = reread::Detail::discover_directed_with_prior(
-        reader,
-        text,
-        q,
-        graph,
-        opening,
-        qk_index,
-        &loop_ctx.abstract_bank,
-        &probe_cands,
-        &probe_active_sigs,
-        prior_ev_ref,
-        stats,
-        None,
-    )?;
+    let probe_outcome = {
+        let prior_ev_ref =
+            (!state.all_split_evidence.is_empty()).then_some(&state.all_split_evidence);
+        reread::Detail::discover_directed_with_cache(
+            reader,
+            text,
+            q,
+            graph,
+            opening,
+            qk_index,
+            &loop_ctx.abstract_bank,
+            &probe_cands,
+            &probe_active_sigs,
+            prior_ev_ref,
+            &mut state.split_cache,
+            stats,
+            None,
+        )?
+    };
     state.physical_qk_reads_total += probe_outcome.physical_qk_reads;
     state.physical_visits_total += probe_outcome.physical_visits_total;
 
     let mut new_nodes = Vec::new();
     for (row, start, end, slot, ordinal, ch, vec) in probe_outcome.evidence.newly_uncovered_atoms() {
+        if chunks::is_abstract_slot(slot) {
+            continue;
+        }
         let at = token_offset_for_byte_start(graph, row, start);
         if let Some(nid) = state
             .wb
@@ -2519,9 +2898,14 @@ fn run_active_subgoal_probes(
             }
         }
     }
+    let probe_split_before = state.all_split_evidence.len();
     state
         .all_split_evidence
         .merge_from(probe_outcome.evidence.clone());
+    if state.all_split_evidence.len() > probe_split_before {
+        state.failed_hop1_pairs.clear();
+        state.failed_hop2_pairs.clear();
+    }
     state.combined_evidence.merge_from(probe_outcome.evidence);
 
     let mut woken_count = 0usize;
@@ -2532,6 +2916,10 @@ fn run_active_subgoal_probes(
                 woken_count += 1;
             }
         }
+    }
+    if woken_count > 0 {
+        state.failed_hop1_pairs.clear();
+        state.failed_hop2_pairs.clear();
     }
     Ok((new_nodes, woken_count, probe_outcome.physical_qk_reads))
 }
@@ -2562,6 +2950,42 @@ pub(in super::super) fn resume_exploration(
     let dual = loop_ctx.dual.as_ref().ok_or("need dynamic attention")?;
     let qk_index = reread::Detail::index_qk_rooms(opening);
 
+    // B52: If `start_exploration` was called without `opening`, re-verify any active recalled
+    // `Consolidated` shortcuts against `opening`'s `PV#`/`P#` rooms before nomination so conflicts
+    // release lower nodes to run normal directed reread instead of taking over blindly.
+    if !state.checked_hits_against_opening && opening.is_some() {
+        let active_cons_ids: Vec<usize> = state
+            .wb
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                (n.source == RelationSource::Consolidated
+                    && n.status == RelationLifecycle::Consolidated
+                    && state.wb.is_node_currently_active(n.id))
+                .then_some(n.id)
+            })
+            .collect();
+        for cid in active_cons_ids {
+            let edges = state
+                .consolidated_node_edges
+                .get(&cid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let (ok, reads) = verify_edges_current_evidence(
+                edges,
+                graph,
+                &qk_index,
+                &state.initial_atoms,
+                Some(&state.falsified_edges),
+            );
+            state.physical_qk_reads_total += reads;
+            if !ok {
+                let _ = state.revoke_consolidated(cid);
+            }
+        }
+        state.checked_hits_against_opening = true;
+    }
+
     let start_round = state.completed_rounds + 1;
     let end_round = state.completed_rounds + extra_rounds;
 
@@ -2591,13 +3015,19 @@ pub(in super::super) fn resume_exploration(
                     &mut state.wb,
                     &mut state.verified_ids,
                     &mut state.consolidated_hits,
+                    &mut state.consolidated_node_edges,
                     &mut state.consolidation_recall_checks,
+                    &mut state.physical_qk_reads_total,
                     &mut state.estimated_lower_pairings_bypassed,
                     more_hits,
                     bank_ref,
                     dual,
+                    graph,
+                    &qk_index,
+                    base_scores,
                     q_ref,
                     atoms_ref,
+                    Some(&state.falsified_edges),
                 );
                 for cid in created {
                     if let Some(n) = state.wb.nodes.get_mut(cid) {
@@ -2638,6 +3068,114 @@ pub(in super::super) fn resume_exploration(
         state.total_relay_checks += rp.relay_checks;
         state.higher_reused_total += rp.higher_reused;
 
+        let q_end_opt = graph.rows.first().and_then(|r| r.iter().position(|t| t.text == "？"));
+        let token_at = |row: Option<usize>, at: usize| -> Option<&Token> {
+            let q_end = q_end_opt?;
+            match row {
+                None => graph.rows.first().and_then(|r| r.get(..q_end)?.get(at)),
+                Some(ri) => graph.rows.get(ri).and_then(|r| r.get(q_end + 1 + at)),
+            }
+        };
+        let extra_could_aid_hop = |a_row: Option<usize>,
+                                   a_at: usize,
+                                   a_slot: usize,
+                                   b_row: Option<usize>,
+                                   b_at: usize,
+                                   b_slot: usize,
+                                   ex_row: Option<usize>,
+                                   ex_at: usize,
+                                   ex_slot: usize|
+         -> bool {
+            let (Some(ta), Some(tb), Some(te)) = (
+                token_at(a_row, a_at),
+                token_at(b_row, b_at),
+                token_at(ex_row, ex_at),
+            ) else {
+                return false;
+            };
+            if te.text != ta.text
+                && te.text != tb.text
+                && (ta.text.chars().count() >= 2 || tb.text.chars().count() >= 2)
+                && te
+                    .text
+                    .chars()
+                    .any(|c| ta.text.contains(c) || tb.text.contains(c))
+            {
+                return true;
+            }
+            let in_ab = |s: usize| {
+                ta.grounded.iter().any(|&(g, _)| g == s)
+                    || tb.grounded.iter().any(|&(g, _)| g == s)
+            };
+            let room_links_ab = |s: usize| {
+                !in_ab(s)
+                    && qk_index.get(&s).is_some_and(|&(_, room)| {
+                        room.query_pos(&ta.text).is_some() && room.key_pos(&tb.text).is_some()
+                    })
+            };
+            room_links_ab(a_slot)
+                || room_links_ab(b_slot)
+                || room_links_ab(ex_slot)
+                || te.grounded.iter().any(|&(s, _)| room_links_ab(s))
+        };
+        let is_pruned = |p: &IndexedProposal, st: &ExplorationState| -> bool {
+            let (Some(via_row), Some(target_row)) = (p.via.row, p.target.row) else {
+                return false;
+            };
+            if st
+                .conflicted_root_target_pairs
+                .contains(&(p.root.at, target_row, p.target.at, p.target.slot))
+            {
+                return true;
+            }
+            let via_verified = p.via_is_verified_premise || st.wb.is_verified_premise(p.via_id);
+            if let Some(&recorded_verified) = st.conflicted_via_target_pairs.get(&(
+                via_row,
+                p.via.at,
+                target_row,
+                p.target.at,
+                p.target.slot,
+            )) {
+                if !via_verified || recorded_verified {
+                    return true;
+                }
+            }
+            if !via_verified {
+                let h1 = (p.root.at, via_row, p.via.at);
+                if st.conflicted_hop1_pairs.contains(&h1) {
+                    return true;
+                }
+                if st.failed_hop1_pairs.contains(&h1)
+                    && !extra_could_aid_hop(
+                        None,
+                        p.root.at,
+                        p.root.slot,
+                        Some(via_row),
+                        p.via.at,
+                        p.via.slot,
+                        Some(target_row),
+                        p.target.at,
+                        p.target.slot,
+                    )
+                {
+                    return true;
+                }
+            }
+            let h2 = (via_row, p.via.at, target_row, p.target.at);
+            st.failed_hop2_pairs.contains(&h2)
+                && !extra_could_aid_hop(
+                    Some(via_row),
+                    p.via.at,
+                    p.via.slot,
+                    Some(target_row),
+                    p.target.at,
+                    p.target.slot,
+                    None,
+                    p.root.at,
+                    p.root.slot,
+                )
+        };
+
         let active_proposals: Vec<&IndexedProposal> = rp
             .proposals
             .iter()
@@ -2645,69 +3183,84 @@ pub(in super::super) fn resume_exploration(
                 !state
                     .evaluated_edges
                     .contains(&(p.root_id, p.via_id, p.via_port_child_id, p.target_id))
+                    && !is_pruned(p, state)
             })
             .collect();
-        let active_via_ids: BTreeSet<usize> = active_proposals.iter().map(|p| p.via_id).collect();
-        let best_2hop_weight = active_proposals
-            .first()
-            .map_or(0.0, |p| p.weight());
-        let mut verified_direct = false;
+        let mut direct_verified_this_round = 0usize;
         let mut direct_failed_this_round = 0usize;
         let mut round_direct_qk_reads = 0usize;
-        for hit in &rp.direct_hits {
-            let direct_key: EdgeKey = (hit.root_id, hit.relation_id, None, hit.relation_id);
-            if state.verified_ids.contains(&hit.relation_id)
-                || state.tried_direct_edges.contains(&direct_key)
-                || active_via_ids.contains(&hit.relation_id)
-                || (!active_proposals.is_empty() && hit.first <= best_2hop_weight)
-            {
-                continue;
+        // B55: Never compare 1-hop `hit.first` directly against 2-hop `first * gate * relay` or
+        // abort a whole round after verifying a single 1-hop hit. Evaluate 1-hop `direct_hits`
+        // (batched up to `MAX_CANDIDATES_PER_ROUND`) only when no active 2-hop proposals remain.
+        if active_proposals.is_empty() {
+            for hit in &rp.direct_hits {
+                let direct_key: EdgeKey = (hit.root_id, hit.relation_id, None, hit.relation_id);
+                let hop1_conflicted = hit
+                    .target
+                    .row
+                    .is_some_and(|r| state.conflicted_hop1_pairs.contains(&(hit.root.at, r, hit.target.at)));
+                if state.verified_ids.contains(&hit.relation_id)
+                    || state.tried_direct_edges.contains(&direct_key)
+                    || hop1_conflicted
+                {
+                    continue;
+                }
+                let (ev_opt, qk_reads) = verify_direct_hit(hit, graph, &qk_index);
+                round_direct_qk_reads += qk_reads;
+                state.physical_qk_reads_total += qk_reads;
+                if let Some(ev_src) = ev_opt {
+                    let t_row = hit.target.row.unwrap();
+                    state.wb.mark_verified_direct(
+                        hit.relation_id,
+                        hit.root_id,
+                        hit.root,
+                        hit.first,
+                        hit.direction,
+                    );
+                    let vp = VerifiedPath {
+                        round,
+                        root_id: hit.root_id,
+                        via_id: hit.relation_id,
+                        target_id: hit.relation_id,
+                        root: hit.root,
+                        via: hit.target,
+                        target: hit.target,
+                        root_word: token_word(graph, None, hit.root.at),
+                        via_word: token_word(graph, Some(t_row), hit.target.at),
+                        target_word: token_word(graph, Some(t_row), hit.target.at),
+                        direction: hit.direction,
+                        gate: 1.0,
+                        weight: hit.first,
+                        relation_ids: vec![hit.relation_id],
+                        root_via_evidence: ev_src,
+                        via_target_evidence: ev_src,
+                        dir_align: dot3(unit3(hit.direction), unit3(hit.target.vector)),
+                        atoms_added_on_binding: 0,
+                        is_direct_hop: true,
+                        workbench_node_id: Some(hit.relation_id),
+                        via_port_child_id: None,
+                    };
+                    state.verified_ids.insert(hit.relation_id);
+                    state.verified_paths.push(vp);
+                    for woken in state.wb.wake_subgoals_on_new_nodes(round, &[hit.relation_id]) {
+                        state.suspended_edges.remove(&woken);
+                        state.evaluated_edges.remove(&woken);
+                        state.unprune_edge(woken);
+                    }
+                    if round == 1 {
+                        state.r1_verified_count = state.verified_paths.len();
+                        state.r1_visited_rows.insert(t_row);
+                    }
+                    direct_verified_this_round += 1;
+                    if direct_verified_this_round >= MAX_CANDIDATES_PER_ROUND {
+                        break;
+                    }
+                } else {
+                    state.tried_direct_edges.insert(direct_key);
+                    direct_failed_this_round += 1;
+                }
             }
-            let (ev_opt, qk_reads) = verify_direct_hit(hit, graph, &qk_index);
-            round_direct_qk_reads += qk_reads;
-            state.physical_qk_reads_total += qk_reads;
-            if let Some(ev_src) = ev_opt {
-                let t_row = hit.target.row.unwrap();
-                state.wb.mark_verified_direct(
-                    hit.relation_id,
-                    hit.root_id,
-                    hit.root,
-                    hit.first,
-                    hit.direction,
-                );
-                let vp = VerifiedPath {
-                    round,
-                    root_id: hit.root_id,
-                    via_id: hit.relation_id,
-                    target_id: hit.relation_id,
-                    root: hit.root,
-                    via: hit.target,
-                    target: hit.target,
-                    root_word: token_word(graph, None, hit.root.at),
-                    via_word: token_word(graph, Some(t_row), hit.target.at),
-                    target_word: token_word(graph, Some(t_row), hit.target.at),
-                    direction: hit.direction,
-                    gate: 1.0,
-                    weight: hit.first,
-                    relation_ids: vec![hit.relation_id],
-                    root_via_evidence: ev_src,
-                    via_target_evidence: ev_src,
-                    dir_align: dot3(unit3(hit.direction), unit3(hit.target.vector)),
-                    atoms_added_on_binding: 0,
-                    is_direct_hop: true,
-                    workbench_node_id: Some(hit.relation_id),
-                    via_port_child_id: None,
-                };
-                state.verified_ids.insert(hit.relation_id);
-                state.verified_paths.push(vp);
-                for woken in state.wb.wake_subgoals_on_new_nodes(round, &[hit.relation_id]) {
-                    state.suspended_edges.remove(&woken);
-                    state.evaluated_edges.remove(&woken);
-                }
-                if round == 1 {
-                    state.r1_verified_count = state.verified_paths.len();
-                    state.r1_visited_rows.insert(t_row);
-                }
+            if direct_verified_this_round > 0 {
                 state.rounds.push(RoundLog {
                     round,
                     entered_relation_ids: rp.entered_relation_ids.clone(),
@@ -2716,9 +3269,9 @@ pub(in super::super) fn resume_exploration(
                     excluded_suspended_edges,
                     first_checks: rp.first_checks,
                     relay_checks: rp.relay_checks,
-                    proposed: rp.proposals.len() + 1,
-                    evaluated: 1,
-                    verified_added: 1,
+                    proposed: rp.proposals.len() + direct_verified_this_round,
+                    evaluated: direct_verified_this_round,
+                    verified_added: direct_verified_this_round,
                     material_only: 0,
                     conflicts: 0,
                     duplicates: 0,
@@ -2727,14 +3280,8 @@ pub(in super::super) fn resume_exploration(
                     physical_qk_reads: round_direct_qk_reads + probe_qk_reads,
                     visits: vec![],
                 });
-                verified_direct = true;
-                break;
+                continue;
             }
-            state.tried_direct_edges.insert(direct_key);
-            direct_failed_this_round += 1;
-        }
-        if verified_direct {
-            continue;
         }
 
         if rp.proposals.is_empty() {
@@ -2790,7 +3337,7 @@ pub(in super::super) fn resume_exploration(
 
         // Prioritize candidates targeting active unsatisfied PremiseSubGoal rows.
         let subgoal_rows = state.wb.active_subgoal_rows();
-        let mut prioritized: Vec<&IndexedProposal> = rp.proposals.iter().collect();
+        let mut prioritized: Vec<&IndexedProposal> = active_proposals;
         if !subgoal_rows.is_empty() {
             prioritized.sort_by(|a, b| {
                 let a_sub = a.target.row.is_some_and(|r| subgoal_rows.contains(&r));
@@ -2801,15 +3348,15 @@ pub(in super::super) fn resume_exploration(
             });
         }
 
+        // B57: Two-pass selection gives each distinct unverified `(root.at, via.row, via.at)` at
+        // most one slot first so one failing hop-1 cannot monopolize the round across N targets,
+        // while still filling remaining slots (and allowing full fan-out for verified premises).
         let mut selected_props = Vec::new();
+        let mut deferred_props = Vec::new();
         let mut seen_msg = BTreeSet::new();
+        let mut seen_unverified_hop1 = BTreeSet::new();
+        let mut seen_token_triple = BTreeSet::new();
         for p in prioritized {
-            if state
-                .evaluated_edges
-                .contains(&(p.root_id, p.via_id, p.via_port_child_id, p.target_id))
-            {
-                continue;
-            }
             let root_ord = state.wb.nodes.get(p.root_id).map_or(0, |n| n.ordinal);
             let via_ord = state.wb.nodes.get(p.via_id).map_or(0, |n| n.ordinal);
             let target_ord = state.wb.nodes.get(p.target_id).map_or(0, |n| n.ordinal);
@@ -2827,11 +3374,32 @@ pub(in super::super) fn resume_exploration(
                 p.target.channel,
                 p.target_id,
             )) {
-                selected_props.push(p.clone());
-                if selected_props.len() >= MAX_CANDIDATES_PER_ROUND {
-                    break;
+                let via_verified =
+                    p.via_is_verified_premise || state.wb.is_verified_premise(p.via_id);
+                let unique_h1 = via_verified
+                    || p.via
+                        .row
+                        .is_none_or(|vr| seen_unverified_hop1.insert((p.root.at, vr, p.via.at)));
+                let unique_triple = seen_token_triple.insert((
+                    p.root.at,
+                    p.via.row,
+                    p.via.at,
+                    p.target.row,
+                    p.target.at,
+                ));
+                if unique_h1 && unique_triple {
+                    selected_props.push(p.clone());
+                    if selected_props.len() >= MAX_CANDIDATES_PER_ROUND {
+                        break;
+                    }
+                } else if deferred_props.len() < MAX_CANDIDATES_PER_ROUND {
+                    deferred_props.push(p.clone());
                 }
             }
+        }
+        if selected_props.len() < MAX_CANDIDATES_PER_ROUND {
+            let need = MAX_CANDIDATES_PER_ROUND - selected_props.len();
+            selected_props.extend(deferred_props.into_iter().take(need));
         }
 
         if selected_props.is_empty() {
@@ -2854,6 +3422,29 @@ pub(in super::super) fn resume_exploration(
                 physical_qk_reads: round_direct_qk_reads + probe_qk_reads,
                 visits: vec![],
             });
+            if direct_failed_this_round > 0 {
+                let next_excl = state.all_excluded_edges();
+                let peek = propose_from_workbench(dual, &state.q_work, &state.wb, &next_excl);
+                state.total_first_checks += peek.first_checks;
+                state.total_relay_checks += peek.relay_checks;
+                let has_unseen_direct = peek.direct_hits.iter().any(|h| {
+                    !state.verified_ids.contains(&h.relation_id)
+                        && !state.tried_direct_edges.contains(&(
+                            h.root_id,
+                            h.relation_id,
+                            None,
+                            h.relation_id,
+                        ))
+                        && h.target.row.is_none_or(|r| {
+                            !state
+                                .conflicted_hop1_pairs
+                                .contains(&(h.root.at, r, h.target.at))
+                        })
+                });
+                if has_unseen_direct {
+                    continue;
+                }
+            }
             if state.recall_budget_exhausted {
                 continue;
             }
@@ -2917,22 +3508,26 @@ pub(in super::super) fn resume_exploration(
             })
             .collect();
 
-        let prior_ev_ref = (!state.all_split_evidence.is_empty()).then_some(&state.all_split_evidence);
         let (active_sigs, active_sig_path_indices) = state.active_verified_sigs();
-        let outcome = reread::Detail::discover_directed_with_prior(
-            reader,
-            text,
-            q,
-            graph,
-            opening,
-            &qk_index,
-            &loop_ctx.abstract_bank,
-            &candidates,
-            &active_sigs,
-            prior_ev_ref,
-            stats,
-            None,
-        )?;
+        let outcome = {
+            let prior_ev_ref =
+                (!state.all_split_evidence.is_empty()).then_some(&state.all_split_evidence);
+            reread::Detail::discover_directed_with_cache(
+                reader,
+                text,
+                q,
+                graph,
+                opening,
+                &qk_index,
+                &loop_ctx.abstract_bank,
+                &candidates,
+                &active_sigs,
+                prior_ev_ref,
+                &mut state.split_cache,
+                stats,
+                None,
+            )?
+        };
 
         if state.first_visited_room.is_none() {
             state.first_visited_room = outcome.first_visited_room;
@@ -2951,6 +3546,9 @@ pub(in super::super) fn resume_exploration(
         let mut round_new_nodes: Vec<usize> = probe_new_nodes;
         let mut outcome_split_node_ids: Vec<usize> = Vec::new();
         for (row, start, end, slot, ordinal, ch, vec) in outcome.evidence.newly_uncovered_atoms() {
+            if chunks::is_abstract_slot(slot) {
+                continue;
+            }
             let at = token_offset_for_byte_start(graph, row, start);
             if let Some(nid) = state
                 .wb
@@ -2970,7 +3568,9 @@ pub(in super::super) fn resume_exploration(
         }
 
         let atoms_before_merge = state.combined_evidence.len();
+        let all_split_before = state.all_split_evidence.len();
         state.all_split_evidence.merge_from(outcome.evidence.clone());
+        let split_evidence_grew = state.all_split_evidence.len() > all_split_before;
         if round == 1 {
             state.r1_evidence.merge_from(outcome.evidence);
         } else {
@@ -3049,6 +3649,25 @@ pub(in super::super) fn resume_exploration(
                         edge_key,
                         (needed_row, format!("material_only:{missing_link}")),
                     );
+                    if !split_evidence_grew {
+                        if missing_link == "missing_root_via_binding"
+                            || missing_link == "split_unlinked_to_binding"
+                        {
+                            state
+                                .failed_hop1_pairs
+                                .insert((cand.root_at, cand.via_row, cand.via_at));
+                        }
+                        if missing_link == "missing_via_target_binding"
+                            || missing_link == "split_unlinked_to_binding"
+                        {
+                            state.failed_hop2_pairs.insert((
+                                cand.via_row,
+                                cand.via_at,
+                                cand.target_row,
+                                cand.target_at,
+                            ));
+                        }
+                    }
                 }
                 Verdict::Conflict {
                     scope,
@@ -3078,10 +3697,36 @@ pub(in super::super) fn resume_exploration(
                     }
                     state.falsified_edges.insert(edge_key);
                     match scope {
-                        ConflictScope::RootVia => state.wb.mark_edge_falsified(prop.via_id),
-                        ConflictScope::RootTarget
-                        | ConflictScope::ViaTarget
-                        | ConflictScope::EdgeDirection => {
+                        ConflictScope::RootVia => {
+                            state.wb.mark_edge_falsified(prop.via_id);
+                            state
+                                .conflicted_hop1_pairs
+                                .insert((cand.root_at, cand.via_row, cand.via_at));
+                        }
+                        ConflictScope::RootTarget => {
+                            state.wb.mark_edge_falsified(prop.target_id);
+                            state.conflicted_root_target_pairs.insert((
+                                cand.root_at,
+                                cand.target_row,
+                                cand.target_at,
+                                cand.target_slot,
+                            ));
+                        }
+                        ConflictScope::ViaTarget => {
+                            state.wb.mark_edge_falsified(prop.target_id);
+                            let entry = state
+                                .conflicted_via_target_pairs
+                                .entry((
+                                    cand.via_row,
+                                    cand.via_at,
+                                    cand.target_row,
+                                    cand.target_at,
+                                    cand.target_slot,
+                                ))
+                                .or_insert(false);
+                            *entry |= *via_verified;
+                        }
+                        ConflictScope::EdgeDirection => {
                             state.wb.mark_edge_falsified(prop.target_id)
                         }
                     }
@@ -3154,10 +3799,33 @@ pub(in super::super) fn resume_exploration(
                     state
                         .suspended_edges
                         .insert(edge_key, (needed_row, missing_premise.clone()));
+                    if !split_evidence_grew {
+                        if missing_premise.starts_with("missing_root_via:")
+                            || missing_premise.starts_with("missing_both_hops:")
+                        {
+                            state
+                                .failed_hop1_pairs
+                                .insert((cand.root_at, cand.via_row, cand.via_at));
+                        }
+                        if missing_premise.starts_with("missing_via_target:")
+                            || missing_premise.starts_with("missing_both_hops:")
+                        {
+                            state.failed_hop2_pairs.insert((
+                                cand.via_row,
+                                cand.via_at,
+                                cand.target_row,
+                                cand.target_at,
+                            ));
+                        }
+                    }
                 }
             }
         }
 
+        if split_evidence_grew {
+            state.failed_hop1_pairs.clear();
+            state.failed_hop2_pairs.clear();
+        }
         // Pass 2: write back `Verdict::Verified` ONLY when `prop.via_id` is still currently active
         // (and `edge_key` was not falsified) after all conflicts/revocations in Pass 1!
         for (visit, (prop, cand)) in outcome
@@ -3273,6 +3941,7 @@ pub(in super::super) fn resume_exploration(
             for woken in state.wb.wake_subgoals_on_new_nodes(round, &round_new_nodes) {
                 if state.suspended_edges.remove(&woken).is_some() {
                     state.evaluated_edges.remove(&woken);
+                    state.unprune_edge(woken);
                     round_wakeups += 1;
                 }
             }
@@ -3303,7 +3972,8 @@ pub(in super::super) fn resume_exploration(
                 if already_grouped {
                     continue;
                 }
-                if let Some((mut hr, v_checks, v_qk_reads)) = verify_convergent_higher_with_wb(
+                if let Some((mut hr, v_checks, v_qk_reads, v_fwd_upper)) =
+                    verify_convergent_higher_with_wb(
                     state.higher_relations.len(),
                     round,
                     old_idx,
@@ -3320,6 +3990,7 @@ pub(in super::super) fn resume_exploration(
                     (!state.all_split_evidence.is_empty()).then_some(&state.all_split_evidence),
                 ) {
                     state.total_verification_checks += v_checks;
+                    state.total_verification_forward_checks_upper_bound += v_fwd_upper;
                     round_verif_qk_reads += v_qk_reads;
                     state.physical_qk_reads_total += v_qk_reads;
                     state.higher_candidates_count += 1;
@@ -3333,6 +4004,8 @@ pub(in super::super) fn resume_exploration(
                                 hr.id,
                                 old_p.root_id,
                                 old_p.root,
+                                new_p.root_id,
+                                new_p.root,
                                 node_a,
                                 node_b,
                                 hr.shared_target_row,
@@ -3409,7 +4082,7 @@ pub(in super::super) fn resume_exploration(
                         p.via_id,
                         p.via_port_child_id,
                         p.target_id,
-                    ))
+                    )) && !is_pruned(p, state)
                 });
                 let has_unseen_direct = peek.direct_hits.iter().any(|h| {
                     !state.verified_ids.contains(&h.relation_id)
@@ -3419,6 +4092,11 @@ pub(in super::super) fn resume_exploration(
                             None,
                             h.relation_id,
                         ))
+                        && h.target.row.is_none_or(|r| {
+                            !state
+                                .conflicted_hop1_pairs
+                                .contains(&(h.root.at, r, h.target.at))
+                        })
                 });
                 if has_unseen_prop || has_unseen_direct {
                     continue;
@@ -3593,10 +4271,12 @@ pub(in super::super) fn finalize_exploration(
         })
         .collect();
     let mut conflict_check_extra = 0usize;
+    let mut conflict_check_upper_extra = 0usize;
     let mut effective_conflict_rows = BTreeSet::<usize>::new();
     if !state.conflicted_bindings.is_empty() {
-        let (_, _, _, init_y2) = dual.forward_passage(base_scores, q_vec, s_vecs);
-        conflict_check_extra += count_forward_checks(q_vec, s_vecs);
+        let (_, _, _, init_y2, c_init) = dual.forward_passage_counted(base_scores, q_vec, s_vecs);
+        conflict_check_extra += c_init.actual();
+        conflict_check_upper_extra += c_init.theoretical_upper_bound;
         for s in 0..before_bits.len() {
             let auth_bindings: BTreeSet<(usize, usize)> = state
                 .conflicted_bindings
@@ -3668,13 +4348,11 @@ pub(in super::super) fn finalize_exploration(
                         }
                         let mut ss_cf = s_vecs.to_vec();
                         ss_cf[s] = sv_cf;
-                        let cf_s = dual
-                            .forward_passage(base_scores, q_vec, &ss_cf)
-                            .3
-                            .get(s)
-                            .copied()
-                            .unwrap_or(base_s);
-                        conflict_check_extra += count_forward_checks(q_vec, &ss_cf);
+                        let (_, _, _, cf_y2, c_cf) =
+                            dual.forward_passage_counted(base_scores, q_vec, &ss_cf);
+                        let cf_s = cf_y2.get(s).copied().unwrap_or(base_s);
+                        conflict_check_extra += c_cf.actual();
+                        conflict_check_upper_extra += c_cf.theoretical_upper_bound;
                         cf_s <= 0.5
                     } else {
                         false
@@ -3692,21 +4370,26 @@ pub(in super::super) fn finalize_exploration(
             }
         }
     }
-    let mut v_report = verified_report(&active_paths, before_scores);
-    // B36: Later-round currently-active verified derivations, verified higher relations, later
-    // split evidence, and unrebutted binding-verified conflicts on initially selected rows MUST
-    // participate in the final decision even when the initial/Round-1 answer is non-empty!
-    let has_later_evidence = active_paths.iter().any(|p| p.round >= 2)
-        || active_higher_relations
-            .iter()
-            .any(|h| h.status == HigherStatus::Verified)
-        || !state.combined_evidence.is_empty()
-        || before_bits.iter().enumerate().any(|(s, &b)| {
-            b && effective_conflict_rows.contains(&s)
-                && !active_paths.iter().any(|p| p.target.row == Some(s))
-        });
+    let report_paths = state.active_report_paths(&active_paths, dual, q_vec, graph);
+    let mut v_report = verified_report(&report_paths, before_scores);
+    // B36 / R1 / R4: Unified round-invariant review gate.
+    // Every currently-active verified derivation (`v_report.proposals`), split evidence atom
+    // (`full_ev`, whether uncovered in round 1 or later rounds), and unrebutted binding-verified
+    // conflict on an initially selected row enters `eval_view` + `selective_accept_scoped` under
+    // the exact same criterion regardless of its discovery round. Round-1 evidence is NEVER gated
+    // behind another unrelated path reaching `round >= 2` or forming a `HigherRelation`.
+    // `disputed` continues to control only missing-row legacy reread above (plus mistake-only
+    // rescoring when `detail.relations.mistakes` is non-empty).
+    let has_unrebutted_conflict = before_bits.iter().enumerate().any(|(s, &b)| {
+        b && effective_conflict_rows.contains(&s)
+            && !report_paths.iter().any(|p| p.target.row == Some(s))
+    });
+    let has_review_input = has_dispute
+        || !v_report.proposals.is_empty()
+        || !full_ev.is_empty()
+        || has_unrebutted_conflict;
     let (final_half, final_after, accepted_bits, accepted_flips, vetoed_flips) =
-        if !has_dispute && !has_later_evidence {
+        if !has_review_input {
             (
                 before_scores.to_vec(),
                 before_scores.to_vec(),
@@ -3721,7 +4404,7 @@ pub(in super::super) fn finalize_exploration(
                 before_scores,
                 &half,
                 &after,
-                &active_paths,
+                &report_paths,
                 &effective_conflict_rows,
                 &state.falsified_edges,
                 &full_ev,
@@ -3735,7 +4418,7 @@ pub(in super::super) fn finalize_exploration(
     v_report.first_checks = state.total_first_checks;
     v_report.relay_checks = state.total_relay_checks;
     v_report.operands = atoms.len();
-    v_report.joint_review = (has_dispute || has_later_evidence) && !full_ev.is_empty();
+    v_report.joint_review = has_review_input && !full_ev.is_empty();
 
     let descent_verified_total = active_higher_relations
         .iter()
@@ -3784,6 +4467,8 @@ pub(in super::super) fn finalize_exploration(
         .map(|t| t.reverification_checks)
         .sum();
     let verification_checks = state.total_verification_checks + conflict_check_extra;
+    let verification_forward_checks_upper_bound =
+        state.total_verification_forward_checks_upper_bound + conflict_check_upper_extra;
     let total_actual_checks = state.consolidation_recall_checks
         + state.total_first_checks
         + state.total_relay_checks
@@ -3808,6 +4493,7 @@ pub(in super::super) fn finalize_exploration(
         incomplete_recall_entry_ids: state.incomplete_recall_entry_ids.clone(),
         consolidation_recall_checks: state.consolidation_recall_checks,
         verification_checks,
+        verification_forward_checks_upper_bound,
         report_descent_checks,
         estimated_lower_pairings_bypassed: state.estimated_lower_pairings_bypassed,
         total_actual_checks,
@@ -3837,6 +4523,88 @@ pub(in super::super) fn finalize_exploration(
     Ok((accepted_bits, report, v_report))
 }
 
+/// Run directed exploration for up to `max_rounds` and preserve `ExplorationState` when pausing
+/// at `TerminationReason::BudgetReached` (B41 / R6).
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn run_exploration_outcome_with_budget(
+    loop_ctx: &Loop,
+    reader: &Reader,
+    text: &[String],
+    q: &str,
+    graph: &Graph,
+    opening: Option<&blocks::Opening>,
+    base_scores: &[f64],
+    q_vec: &ActiveDVec,
+    s_vecs: &[ActiveDVec],
+    before_scores: &[f64],
+    atoms: &[Atom],
+    disputed: &[bool],
+    model: &Model,
+    consolidated: &ConsolidatedBank,
+    max_rounds: usize,
+    audit: bool,
+    stats: &mut reread::Stats,
+) -> Result<ExplorationOutcome> {
+    let dual = loop_ctx.dual.as_ref().ok_or("need dynamic attention")?;
+    let mut state = start_exploration_internal(
+        dual,
+        graph,
+        opening,
+        base_scores,
+        q_vec,
+        s_vecs,
+        atoms,
+        consolidated,
+        DEFAULT_RECALL_CHECK_BUDGET,
+    );
+    resume_exploration(
+        &mut state,
+        loop_ctx,
+        reader,
+        text,
+        q,
+        graph,
+        opening,
+        base_scores,
+        max_rounds.max(1),
+        stats,
+    )?;
+    let (bits, report, verified_report) = finalize_exploration(
+        &state,
+        loop_ctx,
+        reader,
+        text,
+        q,
+        graph,
+        base_scores,
+        q_vec,
+        s_vecs,
+        before_scores,
+        atoms,
+        disputed,
+        model,
+        audit,
+        stats,
+    )?;
+    if state.termination == TerminationReason::BudgetReached {
+        Ok(ExplorationOutcome::Paused {
+            partial_bits: bits,
+            report,
+            verified_report,
+            state: Box::new(state),
+        })
+    } else {
+        Ok(ExplorationOutcome::Completed {
+            accepted_bits: bits,
+            report,
+            verified_report,
+        })
+    }
+}
+
+/// Legacy 3-tuple convenience wrapper around `run_exploration_outcome_with_budget`.
+/// Note: discards the paused `ExplorationState` when `termination == BudgetReached`; callers that
+/// need to resume paused runs must use `run_exploration_outcome_with_budget` directly.
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn run_exploration_with_budget(
     loop_ctx: &Loop,
@@ -3857,10 +4625,7 @@ pub(in super::super) fn run_exploration_with_budget(
     audit: bool,
     stats: &mut reread::Stats,
 ) -> Result<(Vec<bool>, ExplorationReport, Report)> {
-    let dual = loop_ctx.dual.as_ref().ok_or("need dynamic attention")?;
-    let mut state = start_exploration(dual, graph, q_vec, s_vecs, atoms, consolidated);
-    resume_exploration(
-        &mut state,
+    Ok(run_exploration_outcome_with_budget(
         loop_ctx,
         reader,
         text,
@@ -3868,24 +4633,16 @@ pub(in super::super) fn run_exploration_with_budget(
         graph,
         opening,
         base_scores,
-        max_rounds.max(1),
-        stats,
-    )?;
-    finalize_exploration(
-        &state,
-        loop_ctx,
-        reader,
-        text,
-        q,
-        graph,
-        base_scores,
         q_vec,
         s_vecs,
         before_scores,
         atoms,
         disputed,
         model,
+        consolidated,
+        max_rounds,
         audit,
         stats,
-    )
+    )?
+    .into_parts())
 }

@@ -249,6 +249,13 @@ impl Loop {
         let mut atoms = vec![];
         let (q, ss) =
             self.pack_with_origins(reader, graph, enriched, |row, at, slot, channel, vector| {
+                // B58: Keep `A#` (`30_000..40_000`) in `(q, ss)` for soft `DualDynamicAttn`
+                // scoring, but exclude abstract role-class tags from the concrete verification
+                // workbench `atoms` so they neither bloat O(N^2) proposals nor forge duplicate
+                // convergent branches across `A#0..A#3`.
+                if chunks::is_abstract_slot(slot) {
+                    return;
+                }
                 atoms.push(Atom {
                     row,
                     at,

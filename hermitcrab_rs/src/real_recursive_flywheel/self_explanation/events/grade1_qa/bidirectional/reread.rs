@@ -398,8 +398,8 @@ impl Detail {
 }
 mod relations;
 pub(super) use relations::{
-    ConflictScope, DirectedCandidate, Evidence, EvidenceSource, Verdict, VerifiedSignature,
-    VisitRecord,
+    verify_bound_edge_no_split, ConflictScope, DirectedCandidate, Evidence, EvidenceSource,
+    SplitCache, Verdict, VerifiedSignature, VisitRecord,
 };
 
 #[cfg(test)]
