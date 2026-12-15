@@ -94,6 +94,7 @@
   - **修复与验收**：1-hop `direct_hits` 仅在无活跃 2 跳提案时批处理；`DERIVED_GROUND_BASE` 迁至 `60_000`；`ExplorationState` 增 `conflicted_*` / `failed_hop1/2_pairs`、`unprune_edge`、`SplitCache` 与子目标探测去重/上限，`MAX_CANDIDATES_PER_ROUND` 调至 `16`；物理证据校验与 `pack_atoms` 排除 `chunks::is_abstract_slot`（保留 `A#` 于 `(q_vec, s_vecs)`），`verify_concrete_branch_recovery` 补查 `grounded`；`blocks.rs` 多对手冲突交集回退。固化 `m4::b55_b56_b58_static_guards`，双模式 `42/42` 与 `29/29` 通过，`seed 31` 首次产出启蒙跨篇沉淀 `6` 个与一年级同课 `独立复现 1 / 下潜验证 1`（见[核心规格 §5 第十轮](HERMITCRAB_CLOSED_LOOP_SPEC.md)）。
 - [ ] **B59 / R6：暂停态拦截闭合 `assembly` 及批答有界续算口径**（待修；需保持 B41/B46 隔离契约）
 - [ ] **B61 / R6、R7：`ConsolidatedBank` 召回笛卡尔积膨胀**（待修；`seed 31` 单题最高 `880` 命中、`1,067` 节点，需改为按目标词位对惰性物化并保留 `turn12/13/14` 语义）
+- [ ] **B62 / R5、R6：子目标虚假循环唤醒与跨轮重复探索**（待修；v4 `11,516` 次访问中完全同槽重跑 `1,906`、换槽三元组重跑 `3,602`、`A→B/B→A` 乒乓 `1,955`、唤醒 `3,744` 次满足 `0` 次，需收紧 `workbench.rs:1347–1353` 并补跨轮防重与反向降权）
 
 ### 6.2 后续可选整理（不阻塞结构基线冻结）
 
