@@ -1640,6 +1640,65 @@ impl ConsolidatedBank {
         Self { entries }
     }
 
+    /// B67: Append-only merge of frozen prior-stage consolidated entries with newly consolidated
+    /// current-stage entries. Prior-stage entries stay verbatim at `0..inherited_count`; new
+    /// entries matching a prior entry's exact `(signature, proof_tree.structural_signature())`,
+    /// unit axes (`dot3 >= 0.99`), and `SO(3)` branch rotations (`mat_diff_max < 1e-2`) are
+    /// deduplicated, and surviving entries are assigned contiguous IDs starting at `inherited_count`.
+    pub(in super::super) fn merge_inherited(inherited: &Self, fresh: &Self) -> (Self, usize, usize) {
+        let mut entries: Vec<ConsolidatedRelation> = inherited
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let mut c = e.clone();
+                c.id = i;
+                c
+            })
+            .collect();
+        let inh_count = entries.len();
+        let inh_sigs: Vec<Option<ProofSig>> = entries[..inh_count]
+            .iter()
+            .map(|e| {
+                e.proof_tree
+                    .as_ref()
+                    .map(ConsolidatedProofNode::structural_signature)
+            })
+            .collect();
+        let mut added = 0usize;
+        for e in &fresh.entries {
+            let e_psig = e
+                .proof_tree
+                .as_ref()
+                .map(ConsolidatedProofNode::structural_signature);
+            let dup = entries[..inh_count]
+                .iter()
+                .zip(inh_sigs.iter())
+                .any(|(old, o_psig)| {
+                    old.signature == e.signature
+                        && *o_psig == e_psig
+                        && dot3(unit3(old.common_axis), unit3(e.common_axis)) >= 0.99
+                        && old
+                            .branches
+                            .iter()
+                            .zip(e.branches.iter())
+                            .all(|(ob, eb)| {
+                                dot3(unit3(ob.relay_axis), unit3(eb.relay_axis)) >= 0.99
+                                    && dot3(unit3(ob.target_axis), unit3(eb.target_axis)) >= 0.99
+                                    && mat_diff_max(&ob.rotation_to_common, &eb.rotation_to_common)
+                                        < 1e-2
+                            })
+                });
+            if !dup {
+                let mut c = e.clone();
+                c.id = entries.len();
+                entries.push(c);
+                added += 1;
+            }
+        }
+        (Self { entries }, inh_count, added)
+    }
+
     /// Read-only fast-path recall during inference on a new passage.
     /// Uses the compressed dual-branch interface (`branches[0..2]`) without redundantly
     /// re-deriving every intermediate tier, while verifying concrete graph entity equivalence,

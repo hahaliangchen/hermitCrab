@@ -1458,3 +1458,70 @@ fn b63_insufficient_peek_and_zero_progress_early_stop() -> Result<()> {
     assert!(stz.has_authoritative_conflict_on_bits(&[false, false, true]));
     Ok(())
 }
+
+#[test]
+fn b67_merge_inherited_preserves_frozen_entries_and_dedups() -> Result<()> {
+    let mut base_entry = two_passages(8.0, false)?.entries.pop().unwrap();
+    base_entry.id = 7;
+    base_entry.independent_passages = vec!["启蒙甲".into()];
+    let inherited = Bank {
+        entries: vec![base_entry.clone()],
+    };
+
+    let mut dup = base_entry.clone();
+    dup.id = 0;
+    dup.independent_passages = vec!["一年级重复".into()];
+
+    let mut diff_axis = base_entry.clone();
+    diff_axis.id = 1;
+    diff_axis.common_axis = [
+        -base_entry.common_axis[1],
+        base_entry.common_axis[0],
+        base_entry.common_axis[2],
+    ];
+    if crate::math3d::dot3(diff_axis.common_axis, base_entry.common_axis) > 0.99 {
+        diff_axis.common_axis = [base_entry.common_axis[0], base_entry.common_axis[2], -base_entry.common_axis[1]];
+    }
+    diff_axis.independent_passages = vec!["一年级不同轴".into()];
+
+    let mut diff_rot = base_entry.clone();
+    diff_rot.id = 2;
+    let rot_z90 = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    diff_rot.branches[0].rotation_to_common =
+        crate::math3d::mat3x3_mul_mat3x3(&rot_z90, &diff_rot.branches[0].rotation_to_common);
+    diff_rot.independent_passages = vec!["一年级不同旋转".into()];
+
+    let mut diff_sig = base_entry.clone();
+    diff_sig.id = 3;
+    diff_sig.signature.0 .2 += 1;
+    diff_sig.independent_passages = vec!["一年级新签名".into()];
+
+    let mut diff_tree = base_entry.clone();
+    diff_tree.id = 4;
+    if let Some(tree) = diff_tree.proof_tree.as_mut() {
+        tree.children[0].child.forward = tree.children[0].child.forward.map(|f| !f);
+    }
+    diff_tree.independent_passages = vec!["一年级新证明树".into()];
+
+    let fresh = Bank {
+        entries: vec![dup, diff_axis, diff_rot, diff_sig, diff_tree],
+    };
+    let (merged, inh_n, added) = Bank::merge_inherited(&inherited, &fresh);
+    assert_eq!((inh_n, added, merged.len()), (1, 4, 5));
+    assert_eq!(inherited.entries[0].id, 7, "frozen prior-stage bank must not be mutated");
+    let ids: Vec<usize> = merged.entries.iter().map(|e| e.id).collect();
+    assert_eq!(ids, vec![0, 1, 2, 3, 4], "merged IDs must be contiguous");
+    let titles: Vec<&str> = merged
+        .entries
+        .iter()
+        .map(|e| e.independent_passages[0].as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["启蒙甲", "一年级不同轴", "一年级不同旋转", "一年级新签名", "一年级新证明树"]
+    );
+
+    let (empty_m, e_inh, e_add) = Bank::merge_inherited(&Bank::default(), &fresh);
+    assert_eq!((e_inh, e_add, empty_m.len()), (0, 5, 5));
+    Ok(())
+}

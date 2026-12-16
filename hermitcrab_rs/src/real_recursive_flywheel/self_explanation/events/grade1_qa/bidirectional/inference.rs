@@ -583,12 +583,36 @@ impl Model {
                 }
             }
         }
-        let consolidated = consolidate::ConsolidatedBank::consolidate(&witnesses);
-        println!(
-            "高层关系沉淀 课堂复核样本 {} 跨篇沉淀 {} 个",
-            witnesses.len(),
-            consolidated.len()
-        );
+        let fresh = consolidate::ConsolidatedBank::consolidate(&witnesses);
+        // B67: Keep current-stage witness harvesting isolated (`&empty_bank` above) to avoid
+        // circularity, then carry forward frozen prior-stage consolidated entries read-only
+        // (matching `DualDynamicAttn`, `Book`, `Field`, and `SlimHippocampus` inheritance).
+        let inherited = reader
+            .primer
+            .as_ref()
+            .and_then(|p| p.inference.as_ref())
+            .map(|m| &m.consolidated);
+        let (consolidated, inh_n, new_n) = if let Some(inh) = inherited {
+            consolidate::ConsolidatedBank::merge_inherited(inh, &fresh)
+        } else {
+            let n = fresh.len();
+            (fresh, 0, n)
+        };
+        if inh_n > 0 {
+            println!(
+                "高层关系沉淀 课堂复核样本 {} 跨篇沉淀 {} 个 (继承 {} 新增 {})",
+                witnesses.len(),
+                consolidated.len(),
+                inh_n,
+                new_n
+            );
+        } else {
+            println!(
+                "高层关系沉淀 课堂复核样本 {} 跨篇沉淀 {} 个",
+                witnesses.len(),
+                consolidated.len()
+            );
+        }
         model.consolidated = consolidated;
         Ok(model)
     }
