@@ -685,3 +685,154 @@ fn b62_wakeup_and_dedup_guards() -> Result<()> {
     );
     Ok(())
 }
+
+/// B61 ("关系共享，证明独立") regression guard (strictly zero `Book::open`):
+/// 1. Identical `Consolidated` descended ports keep all distinct proof nodes active while sharing
+///    one `dual.interaction` / `higher_reused` evaluation per `(PortClass, target)`, preserving
+///    exact weight/order tie-breaks, exclusion fallback, revocation fallback, and distinct directions.
+/// 2. `active_report_paths` emits one `VerifiedPath` for identical sibling edges and drops it only
+///    after all sibling `Consolidated` nodes are revoked.
+/// 3. `verify_edges_current_evidence` reuses its per-batch cache (0 extra QK reads) while still
+///    checking `falsified_edges` before hitting the cache.
+#[test]
+fn b61_shared_port_class_and_revocation_guard() -> Result<()> {
+    let add_mat = |a: Matrix, b: Matrix| -> Matrix {
+        std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] + b[i][j]))
+    };
+    let mut d = empty_dual();
+    d.m2.insert((3, 5), add_mat(block(X, X, 5.0), block(Y, X, 2.0)));
+    let atoms = [
+        Atom { row: None, at: 0, slot: 10_800, channel: 1, vector: X },    // root 0
+        Atom { row: None, at: 0, slot: 10_801, channel: 1, vector: X },    // root 1
+        Atom { row: None, at: 0, slot: 10_802, channel: 1, vector: X },    // root 2
+        Atom { row: None, at: 0, slot: 10_803, channel: 1, vector: X },    // root 3
+        Atom { row: Some(0), at: 0, slot: 10_810, channel: 2, vector: X }, // via 4 (covered)
+        Atom { row: Some(1), at: 0, slot: 10_811, channel: 3, vector: X }, // child 5 (covered)
+        Atom { row: Some(2), at: 0, slot: 10_812, channel: 5, vector: X }, // target 6 (competing)
+    ];
+    let p_slot = blocks::FRONTIER_GROUND_BASE + 820;
+    let mut opening = blocks::Opening::empty_static();
+    opening.qk_rooms.push((p_slot, static_qk_room("P#0", &[("根", X), ("甲", X), ("乙", X)])));
+    opening.meta.insert(
+        p_slot,
+        blocks::RoomInfo {
+            slot: p_slot,
+            label: "P#0".into(),
+            dim: "3x6".into(),
+            members: vec!["根".into(), "甲".into(), "乙".into()],
+        },
+    );
+    let (_tx, _rd, _cy, mut g, qe, _mm, qv, sv) =
+        static_fixture(&["甲。", "乙。", "丙。"], "根？", &[], &d, Some(&opening), &atoms, true)?;
+    g.rows[0][0].grounded.push((p_slot, X));
+    g.rows[0][qe + 1].grounded.push((p_slot, X));
+    g.rows[1][qe + 1].grounded.push((p_slot, X));
+
+    let mut st =
+        explore::start_exploration(&d, &g, &[0.2; 3], &qv, &sv, &atoms, &Bank::default());
+    let add_cons = |st: &mut explore::ExplorationState, rid: usize, dir: Vector, w: f64| -> usize {
+        let proof = explore::ConsolidatedNodeProof {
+            root_id_a: rid,
+            root_a: atoms[rid],
+            root_id_b: rid,
+            root_b: atoms[rid],
+            bound_roots: vec![(rid, atoms[rid])],
+            root_tuple: vec![rid, rid],
+            tree: explore::BoundProofNode::Leaf { atom_id: 4, root_id: Some(rid) },
+        };
+        let link = explore::DescentLink {
+            child_node_id: 5,
+            local_slot: atoms[5].slot,
+            local_channel: 3,
+            rotation_to_parent: ID3,
+            local_axis: dir,
+            branch_root_id: Some(rid),
+            branch_root: Some(atoms[rid]),
+        };
+        st.wb.record_consolidated_hit(0, 2, rid, atoms[rid], 1, 0, dir, w, &[4, 5], vec![link], Some(proof))
+    };
+    let n1 = add_cons(&mut st, 0, X, 10.0);
+    let n2 = add_cons(&mut st, 1, X, 8.0);
+    let n3 = add_cons(&mut st, 2, X, 6.0);
+    let n4 = add_cons(&mut st, 3, X, 4.0);
+    let ny = add_cons(&mut st, 0, Y, 9.0);
+    assert_eq!(st.wb.active_premise_ports().len(), 5, "all 5 proof nodes must remain active");
+
+    let empty = BTreeSet::new();
+    let rp = explore::propose_from_workbench(&d, &qv, &st.wb, &empty);
+    assert_eq!(rp.relay_checks, 2, "4 identical X ports + 1 Y port must share into 2 M2 checks");
+    assert_eq!(rp.higher_reused, 2, "higher_reused must count once per shared (PortClass, target)");
+    assert_eq!(rp.proposals.len(), 1);
+    assert_eq!((rp.proposals[0].via_id, rp.proposals[0].root_id, rp.proposals[0].target_id), (n1, 0, 6));
+
+    // Excluding strongest `n1` falls back to `n2` without extra relay checks.
+    let mut excl = BTreeSet::new();
+    excl.insert((0, n1, Some(5), 6));
+    let rp_ex = explore::propose_from_workbench(&d, &qv, &st.wb, &excl);
+    assert_eq!((rp_ex.relay_checks, rp_ex.higher_reused), (2, 2));
+    assert_eq!((rp_ex.proposals[0].via_id, rp_ex.proposals[0].root_id), (n2, 1));
+
+    // Revoking `n1` and `n2` falls back to `n3`; exact tie-break preserves smaller `node_id`.
+    let n3_tie = add_cons(&mut st, 3, X, 6.0);
+    assert!(st.wb.revoke_consolidated_node(n1).is_empty());
+    assert!(st.wb.revoke_consolidated_node(n2).is_empty());
+    let rp_rev = explore::propose_from_workbench(&d, &qv, &st.wb, &empty);
+    assert_eq!((rp_rev.relay_checks, rp_rev.higher_reused), (2, 2));
+    assert_eq!(rp_rev.proposals[0].via_id, n3, "tie must pick smaller node_id");
+    excl.clear();
+    excl.insert((2, n3, Some(5), 6));
+    let rp_tie = explore::propose_from_workbench(&d, &qv, &st.wb, &excl);
+    assert_eq!(rp_tie.proposals[0].via_id, n3_tie);
+
+    // Boosting M2 along `Y` lets `ny` win, proving distinct descended directions never merge.
+    let mut d_y = d.clone();
+    d_y.m2.insert((3, 5), add_mat(block(X, X, 5.0), block(Y, X, 8.0)));
+    let rp_y = explore::propose_from_workbench(&d_y, &qv, &st.wb, &empty);
+    assert_eq!((rp_y.relay_checks, rp_y.higher_reused), (2, 2));
+    assert_eq!(rp_y.proposals[0].via_id, ny);
+
+    // 2. `active_report_paths` dedup + sibling-safe revocation.
+    let shared_edge = consolidate::BoundDerivedEdge {
+        root_id: 2,
+        via_id: 4,
+        target_id: 5,
+        via_channel: 2,
+        target_channel: 3,
+        via_vec: X,
+        direction: X,
+        forward: true,
+        first: 3.0,
+        relay: 2.0,
+        via_is_compound: false,
+    };
+    st.consolidated_node_edges.insert(n3, vec![shared_edge.clone()]);
+    st.consolidated_node_edges.insert(n4, vec![shared_edge.clone()]);
+    assert_eq!(st.active_report_paths(&[], &d, &qv, &g).len(), 1);
+    assert!(st.wb.revoke_consolidated_node(n3).is_empty());
+    assert_eq!(st.active_report_paths(&[], &d, &qv, &g).len(), 1, "active sibling must still emit");
+    assert!(st.wb.revoke_consolidated_node(n4).is_empty());
+    assert_eq!(st.active_report_paths(&[], &d, &qv, &g).len(), 0, "revoking all siblings must drop");
+
+    // 3. `verify_edges_current_evidence` batch cache + falsified-before-cache guard.
+    let qk_index: BTreeMap<usize, (&blocks::RoomInfo, &chunks::QkRoom3x6)> = opening
+        .qk_rooms
+        .iter()
+        .filter_map(|(s, r)| opening.meta.get(s).map(|m| (*s, (m, r))))
+        .collect();
+    let mut cache = BTreeMap::new();
+    let (ok1, r1) = explore::verify_edges_current_evidence(
+        std::slice::from_ref(&shared_edge), &g, &qk_index, &atoms, None, Some(&mut cache),
+    );
+    let (ok2, r2) = explore::verify_edges_current_evidence(
+        std::slice::from_ref(&shared_edge), &g, &qk_index, &atoms, None, Some(&mut cache),
+    );
+    assert!(ok1 && r1 > 0, "first verification must read QK room: ok={ok1}, reads={r1}");
+    assert!(ok2 && r2 == 0, "cached verification must do 0 QK reads: ok={ok2}, reads={r2}");
+    let mut falsified = BTreeSet::new();
+    falsified.insert((2, 4, None, 5));
+    let (ok3, r3) = explore::verify_edges_current_evidence(
+        std::slice::from_ref(&shared_edge), &g, &qk_index, &atoms, Some(&falsified), Some(&mut cache),
+    );
+    assert!(!ok3 && r3 == 0, "falsified_edges must bypass warm cache: ok={ok3}, reads={r3}");
+    Ok(())
+}

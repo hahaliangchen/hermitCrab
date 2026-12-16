@@ -29,6 +29,18 @@ use reread::{
 };
 use serde::Serialize;
 
+fn norm_f64_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
+fn norm_vec_bits(v: Vector) -> [u64; 3] {
+    [norm_f64_bits(v[0]), norm_f64_bits(v[1]), norm_f64_bits(v[2])]
+}
+
 #[derive(Clone, Debug)]
 pub(in super::super) struct HigherAtom {
     pub(in super::super) higher_id: usize,
@@ -266,10 +278,11 @@ pub(in super::super) fn propose_from_workbench(
     let mut direct_hits = Vec::new();
     // Include `(via_ordinal, via_port_child_id)` so distinct occurrences or distinct ports
     // sharing the same channel NEVER collide!
-    let mut best_per_pair: BTreeMap<
-        (usize, usize, usize, usize, Option<usize>, usize),
-        IndexedProposal,
-    > = BTreeMap::new();
+    type PairKey = (usize, usize, usize, usize, Option<usize>, usize);
+    let mut best_per_pair: BTreeMap<PairKey, IndexedProposal> = BTreeMap::new();
+    // Phase B tie-break mirror: keeps `(node_id, port_index)` for Phase B winners so exact
+    // weight ties across shared `Consolidated` port classes preserve `wb.nodes` order.
+    let mut best_phase_b_origin: BTreeMap<PairKey, (usize, Option<usize>)> = BTreeMap::new();
     let mut higher_reused = 0usize;
 
     // Phase A: Competing nodes (original + reread-split) compete in M1 & M2.
@@ -367,15 +380,56 @@ pub(in super::super) fn propose_from_workbench(
     // Phase B: Already-verified premises (`C, E, G1, K, Consolidated`) drive sparse M2 relays
     // into still-competing unknown targets (`D, F, L`) — ZERO M1 re-checking, ZERO wasted M2
     // checks when no learned block connects `(premise.channel, target.channel)`, strict DAG!
+    // B61 ("关系共享，证明独立"): keep all active `Consolidated` proof nodes intact in `wb.nodes`
+    // for independent coverage/revocation, while grouping identical descended ports by exact
+    // `(row, slot, channel, ordinal, port_child_id, descended_vec_bits)` so downstream M2 relay
+    // is evaluated once per `(PortClass, target)` using the highest-weight eligible proof node.
+    let mut insert_phase_b =
+        |key: PairKey, candidate: IndexedProposal, origin: (usize, Option<usize>)| {
+            let replace = match best_per_pair.get(&key) {
+                None => true,
+                Some(prev) => {
+                    let cw = candidate.weight();
+                    let pw = prev.weight();
+                    cw > pw
+                        || (cw == pw
+                            && best_phase_b_origin
+                                .get(&key)
+                                .is_some_and(|&prev_origin| origin < prev_origin))
+                }
+            };
+            if replace {
+                best_per_pair.insert(key, candidate);
+                best_phase_b_origin.insert(key, origin);
+            }
+        };
     let premise_ports = wb.active_premise_ports();
+    type PortClassKey = (usize, usize, usize, usize, Option<usize>, [u64; 3]);
+    let mut cons_classes: BTreeMap<PortClassKey, Vec<(&workbench::PremisePort, &RelationNode)>> =
+        BTreeMap::new();
     for port in &premise_ports {
         let Some(port_node) = wb.nodes.get(port.node_id) else {
             continue;
         };
-        let via_is_higher = matches!(
-            port_node.source,
-            RelationSource::ConvergentHigher | RelationSource::Consolidated
-        );
+        if port_node.source == RelationSource::Consolidated {
+            let Some(class_row) = port.atom.row else {
+                continue;
+            };
+            let class_key = (
+                class_row,
+                port.atom.slot,
+                port.atom.channel,
+                port_node.ordinal,
+                port.port_child_id,
+                norm_vec_bits(port.atom.vector),
+            );
+            cons_classes
+                .entry(class_key)
+                .or_default()
+                .push((port, port_node));
+            continue;
+        }
+        let via_is_higher = matches!(port_node.source, RelationSource::ConvergentHigher);
         for &target_node in &competing {
             let target_id = target_node.id;
             let target = target_node.atom;
@@ -434,12 +488,104 @@ pub(in super::super) fn propose_from_workbench(
                 uses_higher: via_is_higher,
                 via_is_verified_premise: true,
             };
-            if best_per_pair
-                .get(&key)
-                .is_none_or(|prev| candidate.weight() > prev.weight())
-            {
-                best_per_pair.insert(key, candidate);
+            insert_phase_b(key, candidate, (port.node_id, port.port_index));
+        }
+    }
+    for ((class_row, class_slot, class_ch, class_ord, class_child_id, _), mut members) in
+        cons_classes
+    {
+        members.sort_by(|(a, _), (b, _)| {
+            b.premise_weight
+                .is_finite()
+                .cmp(&a.premise_weight.is_finite())
+                .then_with(|| b.premise_weight.total_cmp(&a.premise_weight))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+                .then_with(|| a.port_index.cmp(&b.port_index))
+        });
+        let Some(&(rep_port, _)) = members.first() else {
+            continue;
+        };
+        let rep_input = rep_port.atom.input();
+        for &target_node in &competing {
+            let target_id = target_node.id;
+            let target = target_node.atom;
+            if target.row == Some(class_row) {
+                continue;
             }
+            let forward = Some(class_row) < target.row;
+            let m2_map = if forward { &dual.m2 } else { &dual.m2_bwd };
+            if !m2_map.contains_key(&(class_ch, target.channel)) {
+                continue;
+            }
+            let is_eligible = |port: &workbench::PremisePort, port_node: &RelationNode| {
+                target_id != port.node_id
+                    && !port_node.ancestor_ids.contains(&target_id)
+                    && !target_node.ancestor_ids.contains(&port.node_id)
+                    && !port_node.constituent_slots.contains(&target.slot)
+                    && !excluded_edges.contains(&(
+                        port.root_id,
+                        port.node_id,
+                        port.port_child_id,
+                        target_id,
+                    ))
+            };
+            let Some((first_idx, &(first_port, _))) = members
+                .iter()
+                .enumerate()
+                .find(|(_, &(p, pn))| is_eligible(p, pn))
+            else {
+                continue;
+            };
+            let gate = intent[usize::from(!forward)];
+            relay_checks += 1;
+            let Some((relay, d)) =
+                dual.interaction(Hop::relay(forward), rep_input, target.input())
+            else {
+                continue;
+            };
+            let first_weight = first_port.premise_weight * gate * relay;
+            let chosen = if first_weight.is_finite() && first_weight > 0. {
+                Some(first_port)
+            } else if !first_weight.is_finite() {
+                members[first_idx + 1..].iter().find_map(|&(p, pn)| {
+                    if !is_eligible(p, pn) {
+                        return None;
+                    }
+                    let w = p.premise_weight * gate * relay;
+                    (w.is_finite() && w > 0.).then_some(p)
+                })
+            } else {
+                None
+            };
+            let Some(port) = chosen else {
+                continue;
+            };
+            higher_reused += 1;
+            let key = (
+                class_row,
+                class_slot,
+                class_ch,
+                class_ord,
+                class_child_id,
+                target_id,
+            );
+            let candidate = IndexedProposal {
+                root_id: port.root_id,
+                via_id: port.node_id,
+                via_port_index: port.port_index,
+                via_port_child_id: port.port_child_id,
+                target_id,
+                root: port.root,
+                via: port.atom,
+                target,
+                first: port.premise_weight,
+                relay,
+                gate,
+                direction: unit3(d),
+                uses_higher: true,
+                via_is_verified_premise: true,
+            };
+            insert_phase_b(key, candidate, (port.node_id, port.port_index));
         }
     }
 
@@ -1914,7 +2060,8 @@ pub(in super::super) struct ExplorationState {
     pub(in super::super) consolidated_hits: Vec<ConsolidatedHit>,
     /// Bound directed edges keyed by active `Consolidated` workbench node ID so `finalize_exploration`
     /// emits equivalent feedback messages only while the node remains active (B51).
-    consolidated_node_edges: BTreeMap<usize, Vec<super::consolidate::BoundDerivedEdge>>,
+    pub(in super::super) consolidated_node_edges:
+        BTreeMap<usize, Vec<super::consolidate::BoundDerivedEdge>>,
     /// Whether active `Consolidated` nodes created during `start_exploration` were checked against
     /// `opening`'s `PV#`/`P#` QK rooms (B52).
     checked_hits_against_opening: bool,
@@ -2049,8 +2196,10 @@ impl ExplorationState {
 
     /// Combine active newly-derived `VerifiedPath`s with equivalent bound branch paths materialized
     /// from currently active `Consolidated` workbench nodes (B51). Revoked consolidated nodes and
-    /// falsified edges are excluded immediately; deduplication happens in `verified_report`.
-    fn active_report_paths(
+    /// falsified edges are excluded immediately; identical bound edges emitted by sibling active
+    /// `Consolidated` nodes are materialized once (B61), so revoking one leaves siblings emitting
+    /// and revoking all drops it.
+    pub(in super::super) fn active_report_paths(
         &self,
         active_paths: &[VerifiedPath],
         dual: &DualDynamicAttn,
@@ -2059,6 +2208,7 @@ impl ExplorationState {
     ) -> Vec<VerifiedPath> {
         let mut out = active_paths.to_vec();
         let intent = dual.intent(q_vec);
+        let mut seen_edge = BTreeSet::new();
         for (&node_id, edges) in &self.consolidated_node_edges {
             let is_active = self.wb.nodes.get(node_id).is_some_and(|n| {
                 n.source == RelationSource::Consolidated
@@ -2075,6 +2225,20 @@ impl ExplorationState {
                 {
                     continue;
                 }
+                let gate = intent[usize::from(!e.forward)];
+                let weight = (e.first * gate * e.relay).max(1e-9);
+                if !seen_edge.insert((
+                    e.root_id,
+                    e.via_id,
+                    e.via_channel,
+                    norm_vec_bits(e.via_vec),
+                    e.target_id,
+                    e.forward,
+                    norm_vec_bits(e.direction),
+                    norm_f64_bits(weight),
+                )) {
+                    continue;
+                }
                 let (Some(&root), Some(&via_base), Some(&target)) = (
                     self.initial_atoms.get(e.root_id),
                     self.initial_atoms.get(e.via_id),
@@ -2088,8 +2252,6 @@ impl ExplorationState {
                 let mut via = via_base;
                 via.channel = e.via_channel;
                 via.vector = e.via_vec;
-                let gate = intent[usize::from(!e.forward)];
-                let weight = (e.first * gate * e.relay).max(1e-9);
                 out.push(VerifiedPath {
                     round: 0,
                     root_id: e.root_id,
@@ -2282,27 +2444,18 @@ impl ExplorationState {
         let Some((entry_id, root_tuple, t_row, at_a, at_b, covered, geom_sig)) = info else {
             return Vec::new();
         };
-        let norm_bits = |x: f64| if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
         let has_same_geom_sibling = covered.iter().any(|&cid| {
             let Some(a) = self.initial_atoms.get(cid) else {
                 return false;
             };
-            let av = [
-                norm_bits(a.vector[0]),
-                norm_bits(a.vector[1]),
-                norm_bits(a.vector[2]),
-            ];
+            let av = norm_vec_bits(a.vector);
             self.initial_atoms.iter().enumerate().any(|(j, b)| {
                 j != cid
                     && !covered.contains(&j)
                     && b.row == a.row
                     && b.at == a.at
                     && b.channel == a.channel
-                    && [
-                        norm_bits(b.vector[0]),
-                        norm_bits(b.vector[1]),
-                        norm_bits(b.vector[2]),
-                    ] == av
+                    && norm_vec_bits(b.vector) == av
             })
         });
         let restored = self.wb.revoke_consolidated_node(node_id);
@@ -2332,21 +2485,38 @@ impl ExplorationState {
     }
 }
 
-fn verify_edges_current_evidence(
+type EdgeEvidenceKey = (usize, usize, bool, usize, [u64; 3]);
+
+pub(in super::super) fn verify_edges_current_evidence(
     edges: &[super::consolidate::BoundDerivedEdge],
     graph: &Graph,
     qk_index: &BTreeMap<usize, (&blocks::RoomInfo, &chunks::QkRoom3x6)>,
     atoms: &[Atom],
     falsified_edges: Option<&BTreeSet<EdgeKey>>,
+    cache: Option<&mut BTreeMap<EdgeEvidenceKey, bool>>,
 ) -> (bool, usize) {
     if edges.is_empty() {
         return (false, 0);
     }
+    let mut cache = cache;
     let mut total_reads = 0usize;
     for e in edges {
         if falsified_edges.is_some_and(|fe| fe.contains(&(e.root_id, e.via_id, None, e.target_id)))
         {
             return (false, total_reads);
+        }
+        let cache_key = (
+            e.root_id,
+            e.via_id,
+            e.via_is_compound,
+            e.target_id,
+            norm_vec_bits(e.direction),
+        );
+        if let Some(&cached_ok) = cache.as_ref().and_then(|c| c.get(&cache_key)) {
+            if !cached_ok {
+                return (false, total_reads);
+            }
+            continue;
         }
         let (Some(root), Some(via), Some(target)) = (
             atoms.get(e.root_id),
@@ -2379,6 +2549,9 @@ fn verify_edges_current_evidence(
             target.vector,
         );
         total_reads += reads;
+        if let Some(c) = cache.as_deref_mut() {
+            c.insert(cache_key, ok);
+        }
         if !ok {
             return (false, total_reads);
         }
@@ -2411,6 +2584,7 @@ fn apply_consolidated_hits(
     let roots_count = wb.root_nodes().len();
     let before_n = wb.competing_node_ids().len();
     let mut created_ids = Vec::new();
+    let mut edge_cache: BTreeMap<EdgeEvidenceKey, bool> = BTreeMap::new();
     for hit in raw_hits {
         let Some(entry) = consolidated.entries.get(hit.consolidated_id) else {
             continue;
@@ -2469,6 +2643,7 @@ fn apply_consolidated_hits(
             qk_index,
             atoms,
             falsified_edges,
+            Some(&mut edge_cache),
         );
         *physical_qk_reads_total += qk_reads;
         if !ev_ok {
@@ -3018,6 +3193,7 @@ pub(in super::super) fn resume_exploration(
                 .then_some(n.id)
             })
             .collect();
+        let mut recheck_cache: BTreeMap<EdgeEvidenceKey, bool> = BTreeMap::new();
         for cid in active_cons_ids {
             let edges = state
                 .consolidated_node_edges
@@ -3030,6 +3206,7 @@ pub(in super::super) fn resume_exploration(
                 &qk_index,
                 &state.initial_atoms,
                 Some(&state.falsified_edges),
+                Some(&mut recheck_cache),
             );
             state.physical_qk_reads_total += reads;
             if !ok {
