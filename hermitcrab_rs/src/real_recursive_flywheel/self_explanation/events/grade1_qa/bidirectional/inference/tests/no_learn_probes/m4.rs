@@ -1325,3 +1325,136 @@ fn b61_adversarial_roots_witnesses_revocation_and_resume() -> Result<()> {
     assert!(c_ok1 && c_r1 > 0 && !c_dir_ok && c_comp_ok && c_comp_r > 0);
     Ok(())
 }
+
+/// B63 + zero-progress §0.2 early-stop + B59 conflict-helper regression guard (strictly zero `Book::open`):
+/// 1. When all 16 candidates evaluated in round 1 return `insufficient` (`weak_direction_alignment`,
+///    so zero unprobed `Pending` subgoals are created), the post-round `peek` MUST still fire on
+///    `insufficient > 0` so the 17th weaker valid candidate is NOT dropped behind premature
+///    `InsufficientEvidence`.
+/// 2. Unshadowing on the same `(via, target)` pair: strong root (`dir = Y`, `insufficient`) is
+///    suspended and round 2 verifies the weaker root (`dir = X`).
+/// 3. Zero-progress round (`verified_added == 0`) with an unprobed `Pending` distractor subgoal
+///    in `answer()` mode falls through to `VerifiedAnswerReady` once `initial_selected_rows` is
+///    already supported and unconflicted.
+/// 4. `has_authoritative_conflict_on_bits` ignores `RootVia`/`EdgeDirection` and drops revoked
+///    `ViaTarget` while flagging active `RootTarget` / verified `ViaTarget`.
+#[test]
+fn b63_insufficient_peek_and_zero_progress_early_stop() -> Result<()> {
+    // 1. 16 strong weak-direction-alignment `insufficient` targets + 1 weaker valid 17th target.
+    let mut d = empty_dual();
+    d.m1.insert((1, 2), block(X, X, 8.0));
+    let mut lines: Vec<String> = vec!["起。".to_string()];
+    let mut atoms = vec![
+        Atom { row: None, at: 0, slot: 10_900, channel: 1, vector: X },    // 0: 根
+        Atom { row: Some(0), at: 0, slot: 10_901, channel: 2, vector: X }, // 1: 起
+    ];
+    let chars = ["甲","乙","丙","丁","戊","己","庚","辛","壬","癸","子","丑","寅","卯","辰","巳","午"];
+    let weak_dir = unit3([0.2, 0.98, 0.0]);
+    for (i, ch) in chars.iter().enumerate() {
+        lines.push(format!("{ch}。"));
+        let chan = 10 + i;
+        atoms.push(Atom { row: Some(1 + i), at: 0, slot: 10_910 + i, channel: chan, vector: X });
+        if i < 16 {
+            // Positive dot with X (`0.2 * w`), yet `dir_align = 0.2 < 0.35` -> `weak_direction_alignment` -> insufficient, NO subgoal.
+            d.m2.insert((2, chan), block(X, weak_dir, 20.0 - 0.5 * i as f64));
+        } else {
+            // 17th target: weaker weight, aligned X -> X, grounded!
+            d.m2.insert((2, chan), block(X, X, 1.5));
+        }
+    }
+    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (tx, rd, cy, mut g, qe, _mm, qv, sv) =
+        static_fixture(&line_refs, "根？", &[], &d, None, &atoms, true)?;
+    g.rows[0][0].grounded.push((10_950, X));
+    g.rows[0][qe + 1].grounded.extend([(10_950, X), (10_951, X)]);
+    g.rows[17][qe + 1].grounded.push((10_951, X));
+    let base = vec![0.2; 18];
+    let mut st = explore::start_exploration(&d, &g, &base, &qv, &sv, &atoms, &Bank::default());
+    let mut rs = reread::Stats::default();
+    explore::resume_exploration(&mut st, &cy, &rd, &tx, "根？", &g, None, &base, 4, &mut rs)?;
+    assert!(
+        !st.wb.has_unprobed_pending_subgoal(),
+        "weak_direction_alignment must not rely on subgoals to continue"
+    );
+    assert!(
+        st.rounds[0].verified_added == 0 && st.rounds[0].insufficient == 16,
+        "round 1 must hit 16 insufficient: {:?}",
+        (st.rounds[0].verified_added, st.rounds[0].insufficient)
+    );
+    assert!(
+        st.verified_paths.iter().any(|p| p.target_id == 18 && !p.is_direct_hop),
+        "B63: 17th valid target must be verified in round 2 instead of stopping at InsufficientEvidence ({:?})",
+        st.termination
+    );
+
+    // 2. Unshadowing a weaker root on the same `(via, target)` after `insufficient`.
+    let mut du = empty_dual();
+    du.m1.insert((1, 3), block(X, X, 15.0)); // strong root 0 -> via
+    du.m1.insert((2, 3), block(X, X, 2.0));  // weak root 1 -> via
+    du.m2.insert((3, 4), block(X, weak_dir, 10.0));
+    let atu = [
+        Atom { row: None, at: 0, slot: 10_960, channel: 1, vector: X },    // 0: strong root
+        Atom { row: None, at: 1, slot: 10_961, channel: 2, vector: X },    // 1: weak root
+        Atom { row: Some(0), at: 0, slot: 10_962, channel: 3, vector: X }, // 2: via
+        Atom { row: Some(1), at: 0, slot: 10_963, channel: 4, vector: X }, // 3: target (X)
+    ];
+    // For weak root 1 to give a verified direct hit when root 0's 2-hop is insufficient, add grounding for root 1 -> via.
+    let (txu, rdu, cyu, mut gu, qeu, _mmu, qvu, svu) =
+        static_fixture(&["起。", "终。"], "甲乙？", &[], &du, None, &atu, true)?;
+    gu.rows[0][1].grounded.push((10_965, X));
+    gu.rows[0][qeu + 1].grounded.push((10_965, X));
+    let mut stu = explore::start_exploration(&du, &gu, &[0.2; 2], &qvu, &svu, &atu, &Bank::default());
+    explore::resume_exploration(&mut stu, &cyu, &rdu, &txu, "甲乙？", &gu, None, &[0.2; 2], 4, &mut rs)?;
+    assert_eq!(stu.rounds[0].insufficient, 1);
+    assert!(
+        stu.completed_rounds >= 2,
+        "B63: round 1 insufficient with unshadowed weaker root must continue to round 2 ({:?})",
+        stu.termination
+    );
+
+    // 3. Zero-progress round (`verified_added == 0`) with unprobed `Pending` distractor subgoal
+    //    in `answer()` mode still triggers `VerifiedAnswerReady` when initial row 0 is covered.
+    let mut dz = empty_dual();
+    dz.m1.insert((1, 2), block(X, X, 6.0));
+    dz.m2.insert((2, 3), block(X, X, 6.0));
+    let atz = [
+        Atom { row: None, at: 0, slot: 10_970, channel: 1, vector: X },    // 0: 根
+        Atom { row: Some(0), at: 0, slot: 10_971, channel: 2, vector: X }, // 1: 甲 (covered by cons)
+        Atom { row: Some(1), at: 0, slot: 10_972, channel: 2, vector: X }, // 2: 乙 (ungrounded via)
+        Atom { row: Some(2), at: 0, slot: 10_973, channel: 3, vector: X }, // 3: 丙 (ungrounded target)
+    ];
+    let (txz, rdz, cyz, gz, _qez, _mmz, qvz, svz) =
+        static_fixture(&["甲。", "乙。", "丙。"], "根？", &[], &dz, None, &atz, true)?;
+    let mut stz = explore::start_exploration(&dz, &gz, &[0.2; 3], &qvz, &svz, &atz, &Bank::default());
+    let proof = explore::ConsolidatedNodeProof {
+        root_id_a: 0, root_a: atz[0], root_id_b: 0, root_b: atz[0],
+        bound_roots: vec![(0, atz[0])], root_tuple: vec![0, 0],
+        tree: explore::BoundProofNode::Leaf { atom_id: 1, root_id: Some(0) },
+    };
+    let link = explore::DescentLink {
+        child_node_id: 1, local_slot: atz[1].slot, local_channel: 2,
+        rotation_to_parent: ID3, local_axis: X, branch_root_id: Some(0), branch_root: Some(atz[0]),
+    };
+    let cid = stz.wb.record_consolidated_hit(0, 2, 0, atz[0], 0, 0, X, 5.0, &[1], vec![link], Some(proof));
+    stz.configure_policy(explore::ExplorationPolicy::answer(), &dz, &[0.2; 3], &qvz, &svz, &[0.9, 0.2, 0.2]);
+    explore::resume_exploration(&mut stz, &cyz, &rdz, &txz, "根？", &gz, None, &[0.2; 3], 4, &mut rs)?;
+    assert_eq!(stz.rounds[0].verified_added, 0);
+    assert!(stz.wb.has_unprobed_pending_subgoal(), "distractor subgoal must exist");
+    assert_eq!(
+        (stz.completed_rounds, stz.termination),
+        (1, explore::TerminationReason::VerifiedAnswerReady),
+        "zero-progress round with distractor subgoal must fall through to VerifiedAnswerReady"
+    );
+
+    // 4. `has_authoritative_conflict_on_bits` (B59 guard): non-authoritative & revoked ignored.
+    stz.conflicted_bindings.insert((2, 1, 0, 0, atz[1].slot, reread::ConflictScope::EdgeDirection, true));
+    stz.conflicted_bindings.insert((2, 1, 0, 0, atz[1].slot, reread::ConflictScope::RootVia, true));
+    assert!(!stz.has_authoritative_conflict_on_bits(&[true, false, false]));
+    stz.conflicted_bindings.insert((cid, 0, 1, 0, atz[2].slot, reread::ConflictScope::ViaTarget, true));
+    assert!(stz.has_authoritative_conflict_on_bits(&[false, true, false]));
+    let _ = stz.revoke_consolidated(cid);
+    assert!(!stz.has_authoritative_conflict_on_bits(&[false, true, false]), "revoked via must clear ViaTarget");
+    stz.conflicted_bindings.insert((0, 0, 2, 0, atz[3].slot, reread::ConflictScope::RootTarget, true));
+    assert!(stz.has_authoritative_conflict_on_bits(&[false, false, true]));
+    Ok(())
+}

@@ -2305,6 +2305,13 @@ impl ExplorationState {
             })
     }
 
+    pub(in super::super) fn has_authoritative_conflict_on_bits(&self, bits: &[bool]) -> bool {
+        let active = self.active_verified_paths();
+        bits.iter()
+            .enumerate()
+            .any(|(r, &on)| on && self.has_authoritative_conflict_on_row(r, &active))
+    }
+
     fn all_excluded_edges(&self) -> BTreeSet<EdgeKey> {
         let mut excluded = BTreeSet::new();
         excluded.extend(self.falsified_edges.iter().copied());
@@ -4810,10 +4817,20 @@ pub(in super::super) fn resume_exploration(
             && higher_verified_this_round == 0
             && round_wakeups == 0
         {
-            if state.wb.has_unprobed_pending_subgoal() || state.recall_budget_exhausted {
-                continue;
-            }
-            if conflicts > 0 || duplicates > 0 || direct_failed_this_round > 0 {
+            // B63: Include `insufficient` and `material_only` in the post-round peek so
+            // exhausting a round of 16 weak/unverified candidates without creating a new pending
+            // subgoal never drops remaining unselected proposals or unshadowed weaker roots.
+            // Also fall through to the §0.2 early-stop check below instead of blindly skipping it
+            // via `continue` on zero-progress rounds (in `exhaustive` mode it still continues).
+            let mut keep_exploring =
+                state.wb.has_unprobed_pending_subgoal() || state.recall_budget_exhausted;
+            if !keep_exploring
+                && (conflicts > 0
+                    || duplicates > 0
+                    || direct_failed_this_round > 0
+                    || insufficient > 0
+                    || material_only > 0)
+            {
                 let next_excl = state.all_excluded_edges();
                 let peek = propose_from_workbench(dual, &state.q_work, &state.wb, &next_excl);
                 state.total_first_checks += peek.first_checks;
@@ -4842,39 +4859,41 @@ pub(in super::super) fn resume_exploration(
                         })
                 });
                 if has_unseen_prop || has_unseen_direct {
-                    continue;
+                    keep_exploring = true;
                 }
             }
-            state.termination = if conflicts > 0
-                && duplicates == 0
-                && insufficient == 0
-                && material_only == 0
-            {
-                TerminationReason::AllFalsified
-            } else if duplicates > 0
-                && conflicts == 0
-                && insufficient == 0
-                && material_only == 0
-            {
-                TerminationReason::RedundantOnly
-            } else if material_only > 0 && conflicts == 0 && insufficient == 0 {
-                TerminationReason::MaterialUnverifiedOnly
-            } else if insufficient > 0 || !state.suspended_edges.is_empty() {
-                if insufficient == 0
-                    && !state.suspended_edges.is_empty()
-                    && state
-                        .suspended_edges
-                        .values()
-                        .all(|(_, reason)| reason.starts_with("material_only:"))
+            if !keep_exploring {
+                state.termination = if conflicts > 0
+                    && duplicates == 0
+                    && insufficient == 0
+                    && material_only == 0
                 {
+                    TerminationReason::AllFalsified
+                } else if duplicates > 0
+                    && conflicts == 0
+                    && insufficient == 0
+                    && material_only == 0
+                {
+                    TerminationReason::RedundantOnly
+                } else if material_only > 0 && conflicts == 0 && insufficient == 0 {
                     TerminationReason::MaterialUnverifiedOnly
+                } else if insufficient > 0 || !state.suspended_edges.is_empty() {
+                    if insufficient == 0
+                        && !state.suspended_edges.is_empty()
+                        && state
+                            .suspended_edges
+                            .values()
+                            .all(|(_, reason)| reason.starts_with("material_only:"))
+                    {
+                        TerminationReason::MaterialUnverifiedOnly
+                    } else {
+                        TerminationReason::InsufficientEvidence
+                    }
                 } else {
-                    TerminationReason::InsufficientEvidence
-                }
-            } else {
-                TerminationReason::FixedPointNoProgress
-            };
-            break;
+                    TerminationReason::FixedPointNoProgress
+                };
+                break;
+            }
         }
 
         // Track newly covered verified/consolidated target rows so advancing multi-hop chains

@@ -110,7 +110,8 @@ pub(super) fn memory<'a>(
     SlimHippocampus::from_blocks(lines, seed, old, Some(&blocks))
 }
 
-#[derive(Clone)]
+type QkCacheKey = (u8, u64, String, Vec<Vec<String>>, Option<String>);
+
 pub(super) struct Book {
     pub lex: SelfMinedLexicon,
     rooms: Vec<Room>,
@@ -119,6 +120,25 @@ pub(super) struct Book {
     pub meta: BTreeMap<usize, RoomInfo>,
     pub slot_rooms: Vec<SlotRoomMeta>,
     pub chunks: chunks::RelationChunkBank,
+    /// Per-`Book` pure memo of fitted & axis-aligned `QkRoom3x6` rooms keyed by exact inputs
+    /// `(kind, room_seed, label, clauses, anchor)`. Eliminates redundant `fit_composite` work
+    /// across repeated `Book::open` calls with 0-bit semantic difference; cloned `Book` starts fresh.
+    qk_cache: std::sync::Arc<std::sync::Mutex<BTreeMap<QkCacheKey, chunks::QkRoom3x6>>>,
+}
+
+impl Clone for Book {
+    fn clone(&self) -> Self {
+        Self {
+            lex: self.lex.clone(),
+            rooms: self.rooms.clone(),
+            local_rooms: self.local_rooms,
+            known: self.known.clone(),
+            meta: self.meta.clone(),
+            slot_rooms: self.slot_rooms.clone(),
+            chunks: self.chunks.clone(),
+            qk_cache: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        }
+    }
 }
 
 pub(super) struct Opening {
@@ -408,6 +428,7 @@ impl Book {
             meta,
             slot_rooms,
             chunks,
+            qk_cache: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -448,6 +469,9 @@ impl Book {
                 members: sr.members.clone(),
                 vectors: sr.vectors.clone(),
             });
+        }
+        if let Ok(mut guard) = self.qk_cache.lock() {
+            guard.clear();
         }
     }
 
@@ -788,19 +812,34 @@ impl Book {
             }
             let slot = base_slot + b_idx;
             let label = format!("P#{b_idx}");
-            let mut room = chunks::QkRoom3x6::new(
-                label.clone(),
-                seed ^ 0x51a7_u64.wrapping_add((b_idx as u64 + 1).wrapping_mul(0x9e37_79b9)),
-            );
-            room.observe_composite_branch(&clauses);
-            room.fit_composite(360);
-            // Rigid SO(3) unified compass calibration (v17b): align each composite branch's
-            // primary pole onto canonical +e_x = [1, 0, 0] (0-bit distortion of intra-room
-            // dot/distance!) so cross-room D×D blocks (P# x PV#, P# x PS#, P# x A#) maintain
-            // exact 0° / 180° cross-room geometry across every lesson and seed!
-            if let Some(anchor) = members.first() {
-                room.align_anchor_to_axis(anchor, [1.0, 0.0, 0.0]);
-            }
+            let room_seed =
+                seed ^ 0x51a7_u64.wrapping_add((b_idx as u64 + 1).wrapping_mul(0x9e37_79b9));
+            let anchor_opt = members.first().cloned();
+            let cache_key: QkCacheKey =
+                (0, room_seed, label.clone(), clauses.clone(), anchor_opt.clone());
+            let cached = self
+                .qk_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&cache_key).cloned());
+            let room = if let Some(r) = cached {
+                r
+            } else {
+                let mut r = chunks::QkRoom3x6::new(label.clone(), room_seed);
+                r.observe_composite_branch(&clauses);
+                r.fit_composite(360);
+                // Rigid SO(3) unified compass calibration (v17b): align each composite branch's
+                // primary pole onto canonical +e_x = [1, 0, 0] (0-bit distortion of intra-room
+                // dot/distance!) so cross-room D×D blocks (P# x PV#, P# x PS#, P# x A#) maintain
+                // exact 0° / 180° cross-room geometry across every lesson and seed!
+                if let Some(anchor) = &anchor_opt {
+                    r.align_anchor_to_axis(anchor, [1.0, 0.0, 0.0]);
+                }
+                if let Ok(mut g) = self.qk_cache.lock() {
+                    g.insert(cache_key, r.clone());
+                }
+                r
+            };
             for w in &members {
                 if let Some(kv) = room.key_pos(w) {
                     if crate::math3d::norm3(kv) > 1e-6 {
@@ -843,16 +882,36 @@ impl Book {
             let slot = next_contrast_slot;
             next_contrast_slot += 1;
             let label = format!("PV#{pv_idx}");
-            let mut pv_room = chunks::QkRoom3x6::new(
+            let pv_seed =
+                seed ^ 0x91a7_u64.wrapping_add((pv_idx as u64 + 1).wrapping_mul(0x517c_c1b7));
+            let pv_anchor = only_a.first().cloned();
+            let pv_key: QkCacheKey = (
+                1,
+                pv_seed,
                 label.clone(),
-                seed ^ 0x91a7_u64.wrapping_add((pv_idx as u64 + 1).wrapping_mul(0x517c_c1b7)),
+                vec![only_a.clone(), only_b.clone()],
+                pv_anchor.clone(),
             );
-            pv_room.observe_conflict_branches(&only_a, &only_b);
-            pv_room.fit_composite(360);
-            // Rigid SO(3) unified compass calibration for PV#k: Branch A -> +e_x, Branch B -> -e_x.
-            if let Some(anchor_a) = only_a.first() {
-                pv_room.align_anchor_to_axis(anchor_a, [1.0, 0.0, 0.0]);
-            }
+            let pv_cached = self
+                .qk_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&pv_key).cloned());
+            let pv_room = if let Some(r) = pv_cached {
+                r
+            } else {
+                let mut r = chunks::QkRoom3x6::new(label.clone(), pv_seed);
+                r.observe_conflict_branches(&only_a, &only_b);
+                r.fit_composite(360);
+                // Rigid SO(3) unified compass calibration for PV#k: Branch A -> +e_x, Branch B -> -e_x.
+                if let Some(anchor_a) = &pv_anchor {
+                    r.align_anchor_to_axis(anchor_a, [1.0, 0.0, 0.0]);
+                }
+                if let Ok(mut g) = self.qk_cache.lock() {
+                    g.insert(pv_key, r.clone());
+                }
+                r
+            };
             let mut members = Vec::with_capacity(only_a.len() + only_b.len());
             for w in only_a.iter().chain(only_b.iter()) {
                 if let Some(kv) = pv_room.key_pos(w) {

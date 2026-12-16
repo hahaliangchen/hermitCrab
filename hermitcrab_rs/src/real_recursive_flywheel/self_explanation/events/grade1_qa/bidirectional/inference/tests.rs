@@ -3822,6 +3822,45 @@ mod no_learn_probes {
         assert_eq!(cost_c.close.changed, 0);
         assert!(cost_c.paused.is_none());
         assert_eq!(ans_c, "甲在红台前。红台上的灯亮了。");
+
+        // B59: When `assembly` closes on rows {0, 3} and `directed_reread` pauses at `BudgetReached`
+        // (1-round budget on the 2-round `如 -> 乙 -> 钟 -> 山` chain):
+        // (D) Zero revision & zero authoritative conflict -> release closed `assembly` as Completed,
+        //     keeping `cost.paused.is_none()` and `exploration.termination == BudgetReached`.
+        let mut d_pause = empty_dual();
+        d_pause.m1.insert((ch_r, ch_yi), [scale3(X, 1.0), [0.; 3], [0.; 3]]);
+        d_pause.m2.insert((ch_yi, ch_zhong), [scale3(X, 1.0), [0.; 3], [0.; 3]]);
+        d_pause.m2.insert((ch_zhong, ch_shan), [scale3(X, 1.0), [0.; 3], [0.; 3]]);
+        let (r_p0, c_p0) = make_reader_and_cycle(d_pause.clone(), None);
+        let mut cost_p0 = Cost::default();
+        match c_p0.answer_resumable(&r_p0, &text, prompt, Some(1), &mut cost_p0)? {
+            AnswerOutcome::Completed(ans) => assert_eq!(ans, "甲在红台前。红台上的灯亮了。"),
+            AnswerOutcome::Paused { .. } => panic!("B59: closed assembly with zero revision must release on pause"),
+        }
+        assert!(cost_p0.paused.is_none());
+        let route_p0 = cost_p0.route.as_ref().unwrap();
+        assert!(route_p0.accepted());
+        assert_eq!(
+            route_p0.exploration.as_ref().unwrap().termination,
+            explore::TerminationReason::BudgetReached
+        );
+
+        // (E) Verified revision already flipped row 2 ON before pausing -> MUST stay Paused (B36 guard).
+        let (r_p1, c_p1) = make_reader_and_cycle(d_pause, Some((2 * ch_r, 2 * ch_zhong + 1)));
+        let mut cost_p1 = Cost::default();
+        let cp_p1 = match c_p1.answer_resumable(&r_p1, &text, prompt, Some(1), &mut cost_p1)? {
+            AnswerOutcome::Paused { partial, checkpoint } => {
+                assert!(partial.contains("钟"), "partial must reflect round-1 verified revision: {partial}");
+                checkpoint
+            }
+            AnswerOutcome::Completed(ans) => panic!("B59: paused revision must NOT be overwritten by assembly: {ans}"),
+        };
+        assert!(cost_p1.route.as_ref().unwrap().accepted());
+        // Resuming 2 rounds completes and keeps the revised answer (not assembly).
+        match c_p1.resume_answer(&r_p1, *cp_p1, 2, &mut cost_p1)? {
+            AnswerOutcome::Completed(ans) => assert!(ans.contains("钟"), "resumed answer must keep revision: {ans}"),
+            AnswerOutcome::Paused { .. } => panic!("resuming 2 rounds must finish"),
+        }
         Ok(())
     }
 

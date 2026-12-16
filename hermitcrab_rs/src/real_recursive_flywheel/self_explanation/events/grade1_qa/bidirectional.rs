@@ -1416,7 +1416,29 @@ impl Loop {
                 .filter_map(|(s, &yes)| yes.then_some(s.as_str()))
                 .collect()
         };
+        let first_bits: Vec<bool> = checkpoint.y2.iter().map(|&v| v > 0.5).collect();
+        let directed_revised = accepted_bits != first_bits;
         if is_paused {
+            // B59: Release an already-closed structural `assembly` answer when directed exploration
+            // pauses at `BudgetReached` with zero revision and zero authoritative conflict on the
+            // assembled rows (preserving `trace.exploration.termination == BudgetReached` honestly,
+            // plus B36 revision precedence and B41/B46 non-closed pause isolation).
+            let assembly_clean = trace.accepted()
+                && !directed_revised
+                && trace
+                    .bits(checkpoint.text.len())
+                    .is_some_and(|b| !checkpoint.state.has_authoritative_conflict_on_bits(&b));
+            if assembly_clean {
+                if let Some(answer) = cost.route_answer(
+                    trace,
+                    &checkpoint.text,
+                    &checkpoint.question,
+                    reader.verbose,
+                )? {
+                    return Ok(AnswerOutcome::Completed(answer));
+                }
+                unreachable!("accepted assembly trace must produce bits");
+            }
             let partial = render(&accepted_bits);
             if reader.verbose {
                 println!(
@@ -1431,8 +1453,6 @@ impl Loop {
                 checkpoint: Box::new(checkpoint),
             });
         }
-        let first_bits: Vec<bool> = checkpoint.y2.iter().map(|&v| v > 0.5).collect();
-        let directed_revised = accepted_bits != first_bits;
         cost.close.changed += usize::from(directed_revised);
         if directed_revised {
             cost.route = Some(trace);
@@ -1647,8 +1667,25 @@ impl Loop {
         if reader.inference.is_some() {
             let mut trace = assembly::resolve_with_inference(&graph, opening.as_ref(), inferred);
             trace.exploration = explored;
+            let directed_revised = reader.directed_reread
+                && first_bits.as_ref().is_some_and(|fb| *fb != chosen);
             if let Some((base_scores, q_vec, s_vecs, y2, atoms, disputed, state)) = paused_directed
             {
+                // B59: Release a cleanly closed `assembly` answer when directed exploration pauses
+                // without revision or authoritative conflict on `assembly`'s rows (keeps `BudgetReached`
+                // on `cost.route.exploration` for honest reporting and preserves B36/B41/B46).
+                let assembly_clean = trace.accepted()
+                    && !directed_revised
+                    && trace
+                        .bits(text.len())
+                        .is_some_and(|b| !state.has_authoritative_conflict_on_bits(&b));
+                if assembly_clean {
+                    drop(demands);
+                    if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
+                        return Ok(AnswerOutcome::Completed(answer));
+                    }
+                    unreachable!("accepted assembly trace must produce bits");
+                }
                 if reader.verbose {
                     println!("关系装配轨迹(暂停) {q} {}", serde_json::to_string(&trace)?);
                 }
@@ -1676,8 +1713,6 @@ impl Loop {
                     }),
                 });
             }
-            let directed_revised = reader.directed_reread
-                && first_bits.as_ref().is_some_and(|fb| *fb != chosen);
             if directed_revised {
                 cost.route = Some(trace);
             } else if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
