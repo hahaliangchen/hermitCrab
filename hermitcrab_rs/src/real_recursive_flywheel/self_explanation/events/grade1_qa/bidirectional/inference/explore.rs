@@ -613,8 +613,62 @@ pub(in super::super::super) enum TerminationReason {
     InsufficientEvidence,
     MaterialUnverifiedOnly,
     FixedPointNoProgress,
+    /// Answer mode: every initially selected row (`before_scores > 0.5`) is backed by an active
+    /// verified 2-hop path or active consolidated hit with zero authoritative conflicts, and the
+    /// current round uncovered no new verified target row (no further mining needed to answer).
+    VerifiedAnswerReady,
+    /// Residual-driven stop: all remaining candidates fell below the depth-aware salience floor,
+    /// or masking already-verified/covered atoms left negligible counterfactual relay drive
+    /// `max_s |z2_cf[s]|` (including signed centered-ReLU² responses) after stalling.
+    LowResidualStopped,
     BudgetReached,
 }
+
+/// Depth-aware salience & counterfactual-masking early-stop policy (spec §0.2, 2026-12-16).
+/// `Exhaustive` keeps the legacy full-budget loop for backward-compatible unit probes and A/B.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in super::super) struct ExplorationPolicy {
+    pub(in super::super) answer_early_stop: bool,
+    pub(in super::super) salience_gate: bool,
+    /// Minimum consecutive rounds without a newly verified target row before checking whether
+    /// counterfactual-masked residual `max_s |z2_cf[s]|` has dropped to the low-residual floor.
+    pub(in super::super) residual_stop_stale_rounds: Option<usize>,
+}
+
+impl ExplorationPolicy {
+    #[allow(dead_code)]
+    pub(in super::super) const fn exhaustive() -> Self {
+        Self {
+            answer_early_stop: false,
+            salience_gate: false,
+            residual_stop_stale_rounds: None,
+        }
+    }
+
+    pub(in super::super) const fn answer() -> Self {
+        Self {
+            answer_early_stop: true,
+            salience_gate: true,
+            residual_stop_stale_rounds: Some(1),
+        }
+    }
+
+    pub(in super::super) const fn learning() -> Self {
+        Self {
+            answer_early_stop: false,
+            salience_gate: true,
+            residual_stop_stale_rounds: Some(2),
+        }
+    }
+}
+
+/// Grounded in `seed 31` read-only residual audit: all 9/9 primer consolidated entries (74/88
+/// witnesses) and 5/5 grade-1 witnesses have `min_w / r1_max_w >= 0.01`, while `40k`/`60k`
+/// multi-hop products drop ~1e-3 per hop and therefore use single-hop `relay * gate` salience.
+const SALIENCE_WEIGHT_RATIO: f64 = 0.01;
+const SALIENCE_RELAY_RATIO: f64 = 0.01;
+const LOW_RESIDUAL_Z2_RATIO: f64 = 0.10;
+const LOW_RESIDUAL_Z2_ABS: f64 = 1e-3;
 
 #[derive(Clone, Debug, Serialize)]
 pub(in super::super) struct VerifiedPath {
@@ -1945,7 +1999,7 @@ pub(in super::super) fn run_exploration(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(in super::super) fn run_exploration_with_bank(
     loop_ctx: &Loop,
     reader: &Reader,
@@ -1964,7 +2018,7 @@ pub(in super::super) fn run_exploration_with_bank(
     audit: bool,
     stats: &mut reread::Stats,
 ) -> Result<(Vec<bool>, ExplorationReport, Report)> {
-    run_exploration_with_budget(
+    run_exploration_with_policy(
         loop_ctx,
         reader,
         text,
@@ -1980,9 +2034,54 @@ pub(in super::super) fn run_exploration_with_bank(
         model,
         consolidated,
         DEFAULT_MAX_EXPLORE_ROUNDS,
+        ExplorationPolicy::exhaustive(),
         audit,
         stats,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn run_exploration_with_policy(
+    loop_ctx: &Loop,
+    reader: &Reader,
+    text: &[String],
+    q: &str,
+    graph: &Graph,
+    opening: Option<&blocks::Opening>,
+    base_scores: &[f64],
+    q_vec: &ActiveDVec,
+    s_vecs: &[ActiveDVec],
+    before_scores: &[f64],
+    atoms: &[Atom],
+    disputed: &[bool],
+    model: &Model,
+    consolidated: &ConsolidatedBank,
+    max_rounds: usize,
+    policy: ExplorationPolicy,
+    audit: bool,
+    stats: &mut reread::Stats,
+) -> Result<(Vec<bool>, ExplorationReport, Report)> {
+    Ok(run_exploration_outcome_with_policy(
+        loop_ctx,
+        reader,
+        text,
+        q,
+        graph,
+        opening,
+        base_scores,
+        q_vec,
+        s_vecs,
+        before_scores,
+        atoms,
+        disputed,
+        model,
+        consolidated,
+        max_rounds,
+        policy,
+        audit,
+        stats,
+    )?
+    .into_parts())
 }
 
 /// Full resumable exploration state unifying the recursive workbench, edge-level exclusions,
@@ -2086,6 +2185,13 @@ pub(in super::super) struct ExplorationState {
     pub(in super::super) higher_reused_total: usize,
     pub(in super::super) material_only_count: usize,
     pub(in super::super) termination: TerminationReason,
+    policy: ExplorationPolicy,
+    initial_selected_rows: BTreeSet<usize>,
+    seen_verified_target_rows: BTreeSet<usize>,
+    stale_new_row_rounds: usize,
+    r1_max_phase_a_weight: f64,
+    r1_max_relay_gate: f64,
+    r1_cf_z2: f64,
 }
 
 impl ExplorationState {
@@ -2144,6 +2250,59 @@ impl ExplorationState {
             && self.failed_token_triples == other.failed_token_triples
             && self.probed_subgoal_keys == other.probed_subgoal_keys
             && self.visited_hop2_pairs == other.visited_hop2_pairs
+            && self.policy == other.policy
+            && self.initial_selected_rows == other.initial_selected_rows
+            && self.seen_verified_target_rows == other.seen_verified_target_rows
+            && self.stale_new_row_rounds == other.stale_new_row_rounds
+            && norm_f64_bits(self.r1_max_phase_a_weight)
+                == norm_f64_bits(other.r1_max_phase_a_weight)
+            && norm_f64_bits(self.r1_max_relay_gate) == norm_f64_bits(other.r1_max_relay_gate)
+            && norm_f64_bits(self.r1_cf_z2) == norm_f64_bits(other.r1_cf_z2)
+    }
+
+    fn active_supported_target_rows(&self) -> BTreeSet<usize> {
+        let mut rows = BTreeSet::new();
+        for vp in &self.verified_paths {
+            if !vp.is_direct_hop && self.is_verified_path_active(vp) {
+                if let Some(tr) = vp.target.row {
+                    rows.insert(tr);
+                }
+            }
+        }
+        for n in &self.wb.nodes {
+            if n.source == RelationSource::Consolidated
+                && n.status == RelationLifecycle::Consolidated
+                && self.wb.is_node_currently_active(n.id)
+            {
+                if let Some(tr) = n.atom.row {
+                    rows.insert(tr);
+                }
+            }
+        }
+        rows
+    }
+
+    fn has_authoritative_conflict_on_row(&self, row: usize, active_paths: &[VerifiedPath]) -> bool {
+        self.conflicted_bindings
+            .iter()
+            .any(|&(via_id, _, t_row, _, _, scope, via_verified)| {
+                if t_row != row {
+                    return false;
+                }
+                match scope {
+                    ConflictScope::RootTarget => true,
+                    ConflictScope::ViaTarget => {
+                        self.wb.is_node_currently_active(via_id)
+                            && (via_verified
+                                || active_paths.iter().any(|p| {
+                                    !p.is_direct_hop
+                                        && p.via_id == via_id
+                                        && p.target_id != via_id
+                                }))
+                    }
+                    ConflictScope::RootVia | ConflictScope::EdgeDirection => false,
+                }
+            })
     }
 
     fn all_excluded_edges(&self) -> BTreeSet<EdgeKey> {
@@ -2314,6 +2473,58 @@ impl ExplorationState {
         (sigs, path_indices)
     }
 
+    /// Configure the exploration policy and capture initial unmasked residual scale (`r1_cf_z2`)
+    /// plus `before_scores > 0.5` row indices prior to the first `resume_exploration` call.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn configure_policy(
+        &mut self,
+        policy: ExplorationPolicy,
+        dual: &DualDynamicAttn,
+        base_scores: &[f64],
+        q_vec: &ActiveDVec,
+        s_vecs: &[ActiveDVec],
+        before_scores: &[f64],
+    ) {
+        self.policy = policy;
+        self.initial_selected_rows = before_scores
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (v > 0.5).then_some(i))
+            .collect();
+        self.seen_verified_target_rows = self.active_supported_target_rows();
+        self.stale_new_row_rounds = 0;
+        if policy.residual_stop_stale_rounds.is_some() {
+            let (_, _, z2, _, c) = dual.forward_passage_counted(base_scores, q_vec, s_vecs);
+            self.r1_cf_z2 = z2.iter().map(|x| x.abs()).fold(0.0, f64::max);
+            self.total_verification_checks += c.actual();
+            self.total_verification_forward_checks_upper_bound += c.theoretical_upper_bound;
+        }
+    }
+
+    /// Mask all verified / consolidated-covered atoms (retaining `can_compete` atoms and `lex_seq`)
+    /// and measure remaining relay drive `max_s |z2_cf[s]|` through the exact learned `DualDynamicAttn`
+    /// (preserving both positive and negative centered-ReLU² responses without cross-room inner products).
+    fn counterfactual_residual_z2(&mut self, dual: &DualDynamicAttn, base_scores: &[f64]) -> f64 {
+        let mut s_cf = vec![ActiveDVec::default(); self.ss_work.len()];
+        for (i, sv) in self.ss_work.iter().enumerate() {
+            s_cf[i].lex_seq = sv.lex_seq.clone();
+            s_cf[i].max_channel = sv.max_channel;
+        }
+        for n in &self.wb.nodes {
+            if n.can_compete {
+                if let Some(ri) = n.atom.row {
+                    if let Some(dst) = s_cf.get_mut(ri) {
+                        dst.push(n.atom.channel, n.atom.vector);
+                    }
+                }
+            }
+        }
+        let (_, _, z2_cf, _, c_cf) = dual.forward_passage_counted(base_scores, &self.q_work, &s_cf);
+        self.total_verification_checks += c_cf.actual();
+        self.total_verification_forward_checks_upper_bound += c_cf.theoretical_upper_bound;
+        z2_cf.iter().map(|x| x.abs()).fold(0.0, f64::max)
+    }
+
     /// True when recall or an active premise sub-goal still has unfinished scheduled work.
     pub(in super::super) fn has_pending_work(&self) -> bool {
         self.recall_budget_exhausted || self.wb.has_unprobed_pending_subgoal()
@@ -2321,6 +2532,7 @@ impl ExplorationState {
 
     /// Re-open scheduling after external new evidence is injected into an idle exploration state.
     pub(in super::super) fn reactivate_for_new_evidence(&mut self) {
+        self.stale_new_row_rounds = 0;
         self.termination = TerminationReason::BudgetReached;
     }
 
@@ -2376,6 +2588,8 @@ impl ExplorationState {
             self.failed_hop2_pairs.clear();
             self.failed_token_triples.clear();
             self.probed_subgoal_keys.clear();
+            self.seen_verified_target_rows = self.active_supported_target_rows();
+            self.stale_new_row_rounds = 0;
             if self.termination != TerminationReason::BudgetReached {
                 self.termination = TerminationReason::BudgetReached;
             }
@@ -2861,6 +3075,13 @@ fn start_exploration_internal(
         higher_reused_total: 0,
         material_only_count: 0,
         termination: TerminationReason::BudgetReached,
+        policy: ExplorationPolicy::exhaustive(),
+        initial_selected_rows: BTreeSet::new(),
+        seen_verified_target_rows: BTreeSet::new(),
+        stale_new_row_rounds: 0,
+        r1_max_phase_a_weight: 0.0,
+        r1_max_relay_gate: 0.0,
+        r1_cf_z2: 0.0,
     }
 }
 
@@ -3171,7 +3392,13 @@ pub(in super::super) fn resume_exploration(
         return Ok(());
     }
     state.sync_revoked_state();
-    if state.termination != TerminationReason::BudgetReached && !state.has_pending_work() {
+    let early_stopped = matches!(
+        state.termination,
+        TerminationReason::VerifiedAnswerReady | TerminationReason::LowResidualStopped
+    );
+    if (early_stopped && !state.recall_budget_exhausted)
+        || (state.termination != TerminationReason::BudgetReached && !state.has_pending_work())
+    {
         return Ok(());
     }
     state.termination = TerminationReason::BudgetReached;
@@ -3277,6 +3504,7 @@ pub(in super::super) fn resume_exploration(
         } else {
             (Vec::new(), 0, 0)
         };
+        let probe_added_any = !probe_new_nodes.is_empty();
 
         let competing_now = state.wb.competing_node_ids();
         if competing_now.is_empty() {
@@ -3293,10 +3521,36 @@ pub(in super::super) fn resume_exploration(
         let excluded_suspended_edges = state.suspended_edges.len();
         let excluded_edges = state.all_excluded_edges();
 
+        let prev_conflict_rows = state.conflict_rows.clone();
         let rp = propose_from_workbench(dual, &state.q_work, &state.wb, &excluded_edges);
         state.total_first_checks += rp.first_checks;
         state.total_relay_checks += rp.relay_checks;
         state.higher_reused_total += rp.higher_reused;
+        if state.policy.salience_gate && !rp.proposals.is_empty() {
+            if state.r1_max_phase_a_weight == 0.0 {
+                let max_a = rp
+                    .proposals
+                    .iter()
+                    .filter(|p| !p.via_is_verified_premise)
+                    .map(IndexedProposal::weight)
+                    .fold(0.0, f64::max);
+                state.r1_max_phase_a_weight = if max_a > 0.0 {
+                    max_a
+                } else {
+                    rp.proposals
+                        .iter()
+                        .map(IndexedProposal::weight)
+                        .fold(0.0, f64::max)
+                };
+            }
+            if state.r1_max_relay_gate == 0.0 {
+                state.r1_max_relay_gate = rp
+                    .proposals
+                    .iter()
+                    .map(|p| p.relay * p.gate)
+                    .fold(0.0, f64::max);
+            }
+        }
 
         let q_end_opt = graph.rows.first().and_then(|r| r.iter().position(|t| t.text == "？"));
         let token_at = |row: Option<usize>, at: usize| -> Option<&Token> {
@@ -3575,13 +3829,41 @@ pub(in super::super) fn resume_exploration(
             })
             .collect();
         state.conflicted_bindings.extend(pruned_conflict_bindings);
+        let woken_edges = state.wb.woken_subgoal_edges();
+        let mut salience_dropped = 0usize;
+        let active_proposals: Vec<&IndexedProposal> = if state.policy.salience_gate
+            && !state.active_supported_target_rows().is_empty()
+        {
+            let w_floor = SALIENCE_WEIGHT_RATIO * state.r1_max_phase_a_weight;
+            let rg_floor = SALIENCE_RELAY_RATIO * state.r1_max_relay_gate;
+            let before_len = active_proposals.len();
+            let kept: Vec<&IndexedProposal> = active_proposals
+                .into_iter()
+                .filter(|p| {
+                    if woken_edges
+                        .contains(&(p.root_id, p.via_id, p.via_port_child_id, p.target_id))
+                    {
+                        return true;
+                    }
+                    if p.via_is_verified_premise {
+                        state.r1_max_relay_gate <= 0.0 || p.relay * p.gate >= rg_floor
+                    } else {
+                        state.r1_max_phase_a_weight <= 0.0 || p.weight() >= w_floor
+                    }
+                })
+                .collect();
+            salience_dropped = before_len - kept.len();
+            kept
+        } else {
+            active_proposals
+        };
         let mut direct_verified_this_round = 0usize;
         let mut direct_failed_this_round = 0usize;
         let mut round_direct_qk_reads = 0usize;
         // B55: Never compare 1-hop `hit.first` directly against 2-hop `first * gate * relay` or
         // abort a whole round after verifying a single 1-hop hit. Evaluate 1-hop `direct_hits`
         // (batched up to `MAX_CANDIDATES_PER_ROUND`) only when no active 2-hop proposals remain.
-        if active_proposals.is_empty() {
+        if active_proposals.is_empty() && salience_dropped == 0 {
             for hit in &rp.direct_hits {
                 let direct_key: EdgeKey = (hit.root_id, hit.relation_id, None, hit.relation_id);
                 let hop1_conflicted = hit
@@ -3727,7 +4009,6 @@ pub(in super::super) fn resume_exploration(
         // B62: Prioritize strictly the exact edges woken by new evidence (NOT whole `Pending`
         // rows), then prefer fresh (not-yet-verified) token triples and non-reverse (`B -> A`)
         // pairs before falling back to matrix weight.
-        let woken_edges = state.wb.woken_subgoal_edges();
         let mut prioritized: Vec<&IndexedProposal> = active_proposals;
         prioritized.sort_by(|a, b| {
             let rank = |p: &IndexedProposal| -> (bool, bool, bool) {
@@ -3862,7 +4143,9 @@ pub(in super::super) fn resume_exploration(
             if state.recall_budget_exhausted {
                 continue;
             }
-            state.termination = if !state.suspended_edges.is_empty() && state.falsified_edges.is_empty() {
+            state.termination = if salience_dropped > 0 {
+                TerminationReason::LowResidualStopped
+            } else if !state.suspended_edges.is_empty() && state.falsified_edges.is_empty() {
                 if state
                     .suspended_edges
                     .values()
@@ -4593,6 +4876,65 @@ pub(in super::super) fn resume_exploration(
             };
             break;
         }
+
+        // Track newly covered verified/consolidated target rows so advancing multi-hop chains
+        // (`stale_new_row_rounds == 0`) are never interrupted by early stopping.
+        let supported_rows = state.active_supported_target_rows();
+        let new_target_row = supported_rows
+            .iter()
+            .any(|r| !state.seen_verified_target_rows.contains(r));
+        state.seen_verified_target_rows.extend(supported_rows.iter().copied());
+        if new_target_row {
+            state.stale_new_row_rounds = 0;
+        } else {
+            state.stale_new_row_rounds += 1;
+        }
+
+        // Check `!recall_budget_exhausted` (NOT `!has_unprobed_pending_subgoal()`): active subgoal
+        // probes run at the start of the NEXT round, so any `insufficient` distractor edge just
+        // added in THIS round is still unprobed at round-end and would otherwise block early stop
+        // on 97% of stalled traces; `!probe_added_any && round_atoms_added == 0 && round_wakeups == 0`
+        // already ensures we never stop on a round where probing uncovered new evidence.
+        if !state.recall_budget_exhausted
+            && !probe_added_any
+            && round_wakeups == 0
+            && round_atoms_added == 0
+            && !supported_rows.is_empty()
+        {
+            if state.policy.answer_early_stop
+                && state.stale_new_row_rounds >= 1
+                && !state.initial_selected_rows.is_empty()
+                && state
+                    .initial_selected_rows
+                    .iter()
+                    .all(|r| supported_rows.contains(r))
+            {
+                let active_now = state.active_verified_paths();
+                let init_conflicted = state.initial_selected_rows.iter().any(|&r| {
+                    (!prev_conflict_rows.contains(&r) && state.conflict_rows.contains(&r))
+                        || state.has_authoritative_conflict_on_row(r, &active_now)
+                });
+                if !init_conflicted {
+                    state.termination = TerminationReason::VerifiedAnswerReady;
+                    break;
+                }
+            }
+            if let Some(min_stale) = state.policy.residual_stop_stale_rounds {
+                if state.stale_new_row_rounds >= min_stale
+                    && higher_verified_this_round == 0
+                    && conflicts == 0
+                    && state.r1_cf_z2 > LOW_RESIDUAL_Z2_ABS
+                {
+                    let cf_z2 = state.counterfactual_residual_z2(dual, base_scores);
+                    if cf_z2 <= LOW_RESIDUAL_Z2_RATIO * state.r1_cf_z2
+                        || cf_z2 <= LOW_RESIDUAL_Z2_ABS
+                    {
+                        state.termination = TerminationReason::LowResidualStopped;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     if state.termination == TerminationReason::BudgetReached
@@ -4985,7 +5327,7 @@ pub(in super::super) fn finalize_exploration(
 
 /// Run directed exploration for up to `max_rounds` and preserve `ExplorationState` when pausing
 /// at `TerminationReason::BudgetReached` (B41 / R6).
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(in super::super) fn run_exploration_outcome_with_budget(
     loop_ctx: &Loop,
     reader: &Reader,
@@ -5005,6 +5347,49 @@ pub(in super::super) fn run_exploration_outcome_with_budget(
     audit: bool,
     stats: &mut reread::Stats,
 ) -> Result<ExplorationOutcome> {
+    run_exploration_outcome_with_policy(
+        loop_ctx,
+        reader,
+        text,
+        q,
+        graph,
+        opening,
+        base_scores,
+        q_vec,
+        s_vecs,
+        before_scores,
+        atoms,
+        disputed,
+        model,
+        consolidated,
+        max_rounds,
+        ExplorationPolicy::exhaustive(),
+        audit,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn run_exploration_outcome_with_policy(
+    loop_ctx: &Loop,
+    reader: &Reader,
+    text: &[String],
+    q: &str,
+    graph: &Graph,
+    opening: Option<&blocks::Opening>,
+    base_scores: &[f64],
+    q_vec: &ActiveDVec,
+    s_vecs: &[ActiveDVec],
+    before_scores: &[f64],
+    atoms: &[Atom],
+    disputed: &[bool],
+    model: &Model,
+    consolidated: &ConsolidatedBank,
+    max_rounds: usize,
+    policy: ExplorationPolicy,
+    audit: bool,
+    stats: &mut reread::Stats,
+) -> Result<ExplorationOutcome> {
     let dual = loop_ctx.dual.as_ref().ok_or("need dynamic attention")?;
     let mut state = start_exploration_internal(
         dual,
@@ -5017,6 +5402,7 @@ pub(in super::super) fn run_exploration_outcome_with_budget(
         consolidated,
         DEFAULT_RECALL_CHECK_BUDGET,
     );
+    state.configure_policy(policy, dual, base_scores, q_vec, s_vecs, before_scores);
     resume_exploration(
         &mut state,
         loop_ctx,

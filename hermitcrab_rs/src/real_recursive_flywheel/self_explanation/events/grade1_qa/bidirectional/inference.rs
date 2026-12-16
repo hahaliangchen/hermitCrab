@@ -553,7 +553,7 @@ impl Model {
             }
             let opening = reader.open(passage);
             let no_dispute = vec![false; passage.len()];
-            let (_, exp, _) = explore::run_exploration_with_bank(
+            let (_, exp, _) = explore::run_exploration_with_policy(
                 cycle,
                 reader,
                 passage,
@@ -568,6 +568,8 @@ impl Model {
                 &no_dispute,
                 &model,
                 &empty_bank,
+                explore::DEFAULT_MAX_EXPLORE_ROUNDS,
+                explore::ExplorationPolicy::learning(),
                 false,
                 &mut stats,
             )?;

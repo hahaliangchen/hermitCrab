@@ -836,3 +836,202 @@ fn b61_shared_port_class_and_revocation_guard() -> Result<()> {
     assert!(!ok3 && r3 == 0, "falsified_edges must bypass warm cache: ok={ok3}, reads={r3}");
     Ok(())
 }
+
+/// Step 3 (spec §0.2, 2026-12-16) policy, salience-gate, and early-stop guard (zero `Book::open`):
+/// 1. `VerifiedAnswerReady` fires in `Answer` mode once initially selected rows are verified with
+///    zero authoritative conflicts and no new target row is covered — even when an unprobed
+///    distractor `Pending` subgoal was just created and a later-round chain remains — and resume
+///    is idempotent until `reactivate_for_new_evidence` or `revoke_consolidated` re-arms it.
+/// 2. An authoritative `PV#` `RootTarget` conflict on the initially selected row blocks
+///    `VerifiedAnswerReady`; `Learning` mode also never stops via `VerifiedAnswerReady`.
+/// 3. Depth-aware salience gate drops a sub-threshold (`< 0.01`) Phase-B hop (`LowResidualStopped`)
+///    while preserving a multi-hop `60k` chain whose cumulative `weight()` drops below `0.01 * w1`
+///    yet whose local single-hop `relay * gate` stays strong, with `2 + 6 == 8` bit-exact resume.
+/// 4. `weak_root_unlock` stays intact under `Learning` mode even when the backup root is `< 0.01`
+///    of the falsified strong root (because the gate activates only after >= 1 verified/consolidated row).
+/// 5. Counterfactual-masking `LowResidualStopped` fires after `min_stale` when `cf_z2` drops below
+///    `0.10 * r1_cf_z2` (honestly billing `forward_passage_counted` checks).
+#[test]
+fn step3_policy_early_stop_and_salience_guard() -> Result<()> {
+    let base = [0.2; 4];
+    let before = [0.2, 0.9, 0.2, 0.2]; // row 1 initially selected
+    let mut d = empty_dual();
+    d.m1.insert((1, 2), block(X, X, 8.0)); // root -> 甲(row 0)
+    d.m2.insert((2, 4), block(X, X, 8.0)); // 甲 -> 丙(row 1, verified in r1)
+    d.m2.insert((2, 5), block(X, X, 8.0)); // 甲 -> 丁(row 2, ungrounded -> Pending subgoal in r1)
+    d.m2.insert((4, 6), block(X, X, 8.0)); // 丙 -> 戊(row 3, would fire in r2)
+    let atoms = [
+        Atom { row: None, at: 0, slot: 10_700, channel: 1, vector: X },    // 0: 根
+        Atom { row: Some(0), at: 0, slot: 10_701, channel: 2, vector: X }, // 1: 甲
+        Atom { row: Some(1), at: 0, slot: 10_702, channel: 3, vector: X }, // 2: 乙 (covered by cons)
+        Atom { row: Some(1), at: 1, slot: 10_703, channel: 4, vector: X }, // 3: 丙 (verifies row 1 in r1)
+        Atom { row: Some(2), at: 0, slot: 10_704, channel: 5, vector: X }, // 4: 丁 (ungrounded)
+        Atom { row: Some(3), at: 0, slot: 10_705, channel: 6, vector: X }, // 5: 戊 (linked to 丙)
+    ];
+    let (tx, rd, cy, mut g, qe, _mm, qv, sv) =
+        static_fixture(&["甲。", "乙丙。", "丁。", "戊。"], "根？", &[], &d, None, &atoms, true)?;
+    g.rows[0][0].grounded.push((10_710, X));
+    g.rows[0][qe + 1].grounded.extend([(10_710, X), (10_711, X)]);
+    g.rows[1][qe + 2].grounded.extend([(10_711, X), (10_712, X)]);
+    g.rows[3][qe + 1].grounded.push((10_712, X));
+
+    let mk_state = |policy: explore::ExplorationPolicy| -> (explore::ExplorationState, usize) {
+        let mut st = explore::start_exploration(&d, &g, &base, &qv, &sv, &atoms, &Bank::default());
+        let proof = explore::ConsolidatedNodeProof {
+            root_id_a: 0, root_a: atoms[0], root_id_b: 0, root_b: atoms[0],
+            bound_roots: vec![(0, atoms[0])], root_tuple: vec![0, 0],
+            tree: explore::BoundProofNode::Leaf { atom_id: 2, root_id: Some(0) },
+        };
+        let link = explore::DescentLink {
+            child_node_id: 2, local_slot: atoms[2].slot, local_channel: 3,
+            rotation_to_parent: ID3, local_axis: X, branch_root_id: Some(0), branch_root: Some(atoms[0]),
+        };
+        let cid = st.wb.record_consolidated_hit(0, 2, 0, atoms[0], 1, 0, X, 5.0, &[2], vec![link], Some(proof));
+        st.configure_policy(policy, &d, &base, &qv, &sv, &before);
+        (st, cid)
+    };
+    let mut rs = reread::Stats::default();
+
+    // 1. Answer mode stops at round 1 (`VerifiedAnswerReady`) even with unprobed subgoal on row 2.
+    let (mut st_ans, cid_ans) = mk_state(explore::ExplorationPolicy::answer());
+    explore::resume_exploration(&mut st_ans, &cy, &rd, &tx, "根？", &g, None, &base, 4, &mut rs)?;
+    assert_eq!(st_ans.termination, explore::TerminationReason::VerifiedAnswerReady);
+    assert_eq!(st_ans.completed_rounds, 1, "must stop after round 1 with row 1 already covered");
+    assert!(st_ans.wb.has_unprobed_pending_subgoal(), "unprobed distractor subgoal must be present");
+    assert!(!st_ans.verified_paths.iter().any(|p| p.target.row == Some(3)));
+    // Idempotent resume while early-stopped.
+    explore::resume_exploration(&mut st_ans, &cy, &rd, &tx, "根？", &g, None, &base, 4, &mut rs)?;
+    assert_eq!((st_ans.completed_rounds, st_ans.termination), (1, explore::TerminationReason::VerifiedAnswerReady));
+    // Revoking the sole covering consolidated node re-arms `BudgetReached`.
+    let restored = st_ans.revoke_consolidated(cid_ans);
+    assert_eq!(restored, vec![2]);
+    assert_eq!(st_ans.termination, explore::TerminationReason::BudgetReached);
+    // `reactivate_for_new_evidence` also re-arms from `VerifiedAnswerReady`.
+    let (mut st_re, _) = mk_state(explore::ExplorationPolicy::answer());
+    explore::resume_exploration(&mut st_re, &cy, &rd, &tx, "根？", &g, None, &base, 4, &mut rs)?;
+    st_re.reactivate_for_new_evidence();
+    assert_eq!(st_re.termination, explore::TerminationReason::BudgetReached);
+
+    // 2a. Learning mode does NOT stop via `VerifiedAnswerReady` and continues to row 3 in round 2.
+    let (mut st_lrn, _) = mk_state(explore::ExplorationPolicy::learning());
+    explore::resume_exploration(&mut st_lrn, &cy, &rd, &tx, "根？", &g, None, &base, 4, &mut rs)?;
+    assert_ne!(st_lrn.termination, explore::TerminationReason::VerifiedAnswerReady);
+    assert!(st_lrn.verified_paths.iter().any(|p| p.target.row == Some(3)));
+
+    // 2b. Authoritative PV# RootTarget conflict on row 1 blocks `VerifiedAnswerReady`.
+    let (mut st_conf, _) = mk_state(explore::ExplorationPolicy {
+        answer_early_stop: true, salience_gate: false, residual_stop_stale_rounds: None,
+    });
+    st_conf.conflicted_bindings.insert((1, 0, 1, 1, atoms[3].slot, reread::ConflictScope::RootTarget, true));
+    explore::resume_exploration(&mut st_conf, &cy, &rd, &tx, "根？", &g, None, &base, 4, &mut rs)?;
+    assert_ne!(st_conf.termination, explore::TerminationReason::VerifiedAnswerReady);
+    assert!(st_conf.verified_paths.iter().any(|p| p.target.row == Some(3)));
+
+    // 3. Depth-aware salience gate: sub-threshold Phase-B hop triggers `LowResidualStopped`,
+    //    whereas a 4-hop chain with tiny cumulative `weight()` (strong local hop) completes cleanly
+    //    and matches `2 + 6 == 8` bit-for-bit.
+    let mut ds = empty_dual();
+    ds.m1.insert((1, 2), block(X, X, 20.0));
+    ds.m2.insert((2, 3), block(X, X, 20.0)); // strong hop1 (relay = 0.3*(20.5^2-0.25) = 126)
+    ds.m2.insert((3, 4), block(X, X, 0.01)); // tiny Phase-B hop (relay = 0.3*0.0101 << 0.01*126)
+    let ats = [
+        Atom { row: None, at: 0, slot: 10_720, channel: 1, vector: X },
+        Atom { row: Some(0), at: 0, slot: 10_721, channel: 2, vector: X },
+        Atom { row: Some(1), at: 0, slot: 10_722, channel: 3, vector: X },
+        Atom { row: Some(2), at: 0, slot: 10_723, channel: 4, vector: X },
+    ];
+    let (txs, rds, cys, mut gs, qes, _mms, qvs, svs) =
+        static_fixture(&["甲。", "乙。", "丙。"], "根？", &[], &ds, None, &ats, true)?;
+    gs.rows[0][0].grounded.push((10_730, X));
+    gs.rows[0][qes + 1].grounded.extend([(10_730, X), (10_731, X)]);
+    gs.rows[1][qes + 1].grounded.extend([(10_731, X), (10_732, X)]);
+    gs.rows[2][qes + 1].grounded.push((10_732, X));
+    let mut st_sal = explore::start_exploration(&ds, &gs, &[0.2; 3], &qvs, &svs, &ats, &Bank::default());
+    st_sal.configure_policy(
+        explore::ExplorationPolicy { answer_early_stop: false, salience_gate: true, residual_stop_stale_rounds: None },
+        &ds, &[0.2; 3], &qvs, &svs, &[0.2; 3],
+    );
+    explore::resume_exploration(&mut st_sal, &cys, &rds, &txs, "根？", &gs, None, &[0.2; 3], 4, &mut rs)?;
+    assert_eq!(st_sal.termination, explore::TerminationReason::LowResidualStopped);
+    assert!(!st_sal.verified_paths.iter().any(|p| p.target.row == Some(2)), "sub-threshold hop must be gated");
+
+    // 4-hop weak-product chain (each hop gain 0.1 -> cumulative product << 0.01*w1, local ratio == 1.0).
+    let mut dd = empty_dual();
+    dd.m1.insert((1, 2), block(X, X, 0.1));
+    dd.m2.insert((2, 3), block(X, X, 0.1));
+    dd.m2.insert((3, 4), block(X, X, 0.1));
+    dd.m2.insert((4, 5), block(X, X, 0.1));
+    let atd = [
+        Atom { row: None, at: 0, slot: 10_740, channel: 1, vector: X },
+        Atom { row: Some(0), at: 0, slot: 10_741, channel: 2, vector: X },
+        Atom { row: Some(1), at: 0, slot: 10_742, channel: 3, vector: X },
+        Atom { row: Some(2), at: 0, slot: 10_743, channel: 4, vector: X },
+        Atom { row: Some(3), at: 0, slot: 10_744, channel: 5, vector: X },
+    ];
+    let (txd, rdd, cyd, mut gd, qed, _mmd, qvd, svd) =
+        static_fixture(&["甲。", "乙。", "丙。", "丁。"], "根？", &[], &dd, None, &atd, true)?;
+    gd.rows[0][0].grounded.push((10_750, X));
+    for i in 0..4 {
+        gd.rows[i][qed + 1].grounded.push((10_750 + i, X));
+        if i + 1 < 4 {
+            gd.rows[i][qed + 1].grounded.push((10_751 + i, X));
+        }
+    }
+    let mut st_full = explore::start_exploration(&dd, &gd, &[0.2; 4], &qvd, &svd, &atd, &Bank::default());
+    st_full.configure_policy(explore::ExplorationPolicy::learning(), &dd, &[0.2; 4], &qvd, &svd, &[0.2; 4]);
+    explore::resume_exploration(&mut st_full, &cyd, &rdd, &txd, "根？", &gd, None, &[0.2; 4], 8, &mut rs)?;
+    assert!(st_full.verified_paths.iter().any(|p| p.target.row == Some(3)), "deep chain with ratio=1.0 local hop must survive");
+    let w1 = st_full.verified_paths.iter().map(|p| p.weight).fold(0.0, f64::max);
+    let w3 = st_full.verified_paths.iter().find(|p| p.target.row == Some(3)).unwrap().weight;
+    assert!(w3 < 0.01 * w1, "test requires cumulative product {w3} < 0.01 * {w1}");
+    let mut st_sp = explore::start_exploration(&dd, &gd, &[0.2; 4], &qvd, &svd, &atd, &Bank::default());
+    st_sp.configure_policy(explore::ExplorationPolicy::learning(), &dd, &[0.2; 4], &qvd, &svd, &[0.2; 4]);
+    explore::resume_exploration(&mut st_sp, &cyd, &rdd, &txd, "根？", &gd, None, &[0.2; 4], 2, &mut rs)?;
+    assert_eq!(st_sp.termination, explore::TerminationReason::BudgetReached);
+    explore::resume_exploration(&mut st_sp, &cyd, &rdd, &txd, "根？", &gd, None, &[0.2; 4], 6, &mut rs)?;
+    assert!(st_sp.pruning_state_eq(&st_full));
+    assert_eq!((st_sp.termination, st_sp.completed_rounds, st_sp.total_verification_checks, st_sp.verified_paths.len()),
+        (st_full.termination, st_full.completed_rounds, st_full.total_verification_checks, st_full.verified_paths.len()));
+
+    // 4. `weak_root_unlock` preserved even when backup root is << 0.01 of falsified strong root.
+    let pv_slot = 10_760;
+    let mut op = blocks::Opening::empty_static();
+    op.meta.insert(pv_slot, blocks::RoomInfo {
+        slot: pv_slot, label: "PV#0".into(), dim: "c".into(), members: vec!["甲".into(), "乙".into()],
+    });
+    op.qk_rooms.push((pv_slot, static_qk_room("PV#0", &[("甲", X), ("乙", scale3(X, -1.0))])));
+    let mut dw = empty_dual();
+    dw.m1.insert((1, 3), block(X, X, 20.0)); // strong 甲 (conflicts in r1)
+    dw.m1.insert((2, 3), block(X, X, 0.02)); // tiny backup 乙 (<< 0.01 of strong!)
+    dw.m2.insert((3, 4), block(X, X, 4.0));
+    let atw = [
+        Atom { row: None, at: 0, slot: pv_slot, channel: 1, vector: X },
+        Atom { row: None, at: 1, slot: 10_761, channel: 2, vector: X },
+        Atom { row: Some(0), at: 0, slot: pv_slot, channel: 3, vector: X },
+        Atom { row: Some(1), at: 0, slot: 10_762, channel: 4, vector: X },
+    ];
+    let (txw, rdw, cyw, mut gw, qew, _mmw, qvw, svw) =
+        static_fixture(&["乙起。", "丙终。"], "甲乙？", &[], &dw, Some(&op), &atw, true)?;
+    gw.rows[0][qew + 1].grounded.extend([(10_761, X), (10_762, X)]);
+    let mut st_w = explore::start_exploration(&dw, &gw, &[0.2; 2], &qvw, &svw, &atw, &Bank::default());
+    st_w.configure_policy(explore::ExplorationPolicy::learning(), &dw, &[0.2; 2], &qvw, &svw, &[0.2; 2]);
+    explore::resume_exploration(&mut st_w, &cyw, &rdw, &txw, "甲乙？", &gw, Some(&op), &[0.2; 2], 4, &mut rs)?;
+    assert!(st_w.verified_paths.iter().any(|p| p.root_id == 1 && p.via_id == 2 && p.target_id == 3),
+        "tiny weak root must still unlock when strong root conflicts before any verified path");
+
+    // 5. Counterfactual-masking `LowResidualStopped`: masking verified atoms drops `cf_z2` from
+    //    `r1_cf_z2 >> 1e-3` to `0.0` and honestly records the `forward_passage_counted` call
+    //    (with 0 actual `gated_cell` evaluations when no competing atom shares a learned block).
+    let (mut st_cf, _) = mk_state(explore::ExplorationPolicy {
+        answer_early_stop: false, salience_gate: false, residual_stop_stale_rounds: Some(1),
+    });
+    let checks_before = st_cf.total_verification_checks;
+    let upper_before = st_cf.total_verification_forward_checks_upper_bound;
+    assert!(checks_before > 0, "configure_policy must bill initial unmasked forward_passage");
+    explore::resume_exploration(&mut st_cf, &cy, &rd, &tx, "根？", &g, None, &base, 4, &mut rs)?;
+    assert_eq!(st_cf.termination, explore::TerminationReason::LowResidualStopped);
+    assert!(st_cf.total_verification_checks >= checks_before);
+    assert!(st_cf.total_verification_forward_checks_upper_bound > upper_before,
+        "counterfactual forward_passage_counted must be executed and accounted");
+    Ok(())
+}

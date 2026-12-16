@@ -614,6 +614,8 @@ fn grade(
                     bidirectional::inference::explore::TerminationReason::InsufficientEvidence => "insufficient",
                     bidirectional::inference::explore::TerminationReason::MaterialUnverifiedOnly => "material_only",
                     bidirectional::inference::explore::TerminationReason::FixedPointNoProgress => "no_progress",
+                    bidirectional::inference::explore::TerminationReason::VerifiedAnswerReady => "verified_ready",
+                    bidirectional::inference::explore::TerminationReason::LowResidualStopped => "low_residual",
                     bidirectional::inference::explore::TerminationReason::BudgetReached => "budget",
                 };
                 *term_reasons.entry(reason).or_insert(0) += 1;

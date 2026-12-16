@@ -1567,7 +1567,7 @@ impl Loop {
                 first_bits = Some(initial_bits);
                 let model = reader.inference.as_ref().unwrap();
                 let budget = max_rounds.unwrap_or(inference::explore::DEFAULT_MAX_EXPLORE_ROUNDS);
-                let outcome = inference::explore::run_exploration_outcome_with_budget(
+                let outcome = inference::explore::run_exploration_outcome_with_policy(
                     self,
                     reader,
                     text,
@@ -1583,6 +1583,7 @@ impl Loop {
                     model,
                     &model.consolidated,
                     budget,
+                    inference::explore::ExplorationPolicy::answer(),
                     self.before.is_some(),
                     &mut cost.close,
                 )?;
