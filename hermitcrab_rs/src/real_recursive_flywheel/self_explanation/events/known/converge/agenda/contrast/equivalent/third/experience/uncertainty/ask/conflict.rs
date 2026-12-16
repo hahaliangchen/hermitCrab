@@ -95,10 +95,7 @@ impl Local {
                 let d = self.keys.iter().position(|x| x == k).unwrap();
                 let old = self.decoder.block(d);
                 changed |= self.decoder.step(&mut v, d, *y);
-                let page = &mut self.decoder.pages[d / MAX_SLOTS];
-                for a in 0..3 {
-                    page.weights[3 * (d % MAX_SLOTS) + a][..3].copy_from_slice(&old[a]);
-                }
+                self.decoder.blocks[d] = old;
             }
             if !changed {
                 break;

@@ -80,7 +80,7 @@ struct Record {
 }
 
 pub(super) struct Pass<'a> {
-    pub(super) scores: [f64; MAX_SLOTS],
+    pub(super) scores: Vec<f64>,
     paths: &'a [Path],
     cache: Vec<Record>,
 }
@@ -121,7 +121,7 @@ impl Probe {
         rows: usize,
     ) -> Pass<'a> {
         let mut pass = Pass {
-            scores: [0.; MAX_SLOTS],
+            scores: vec![0.; if rows == 1 { 1 } else { rows.max(slots.len()) }],
             paths,
             cache: Vec::with_capacity(paths.len()),
         };
@@ -169,7 +169,7 @@ impl Probe {
         pass: Pass,
         slots: &[Slot],
         x: &[Vector],
-        errors: &[f64; MAX_SLOTS],
+        errors: &[f64],
         dx: &mut [Vector],
         weights: &mut [Vector],
     ) {
@@ -458,8 +458,7 @@ mod tests {
         let mut original = Probe::new(Mode::Joint, 27).unwrap();
         original.word = rng.rand_orthonormal_3x3();
         original.read = rand_unit3(&mut rng);
-        let mut errors = [0.; MAX_SLOTS];
-        errors[..4].copy_from_slice(&[0.3, -0.4, 0.7, -0.2]);
+        let errors = [0.3, -0.4, 0.7, -0.2];
         let loss = |model: &Probe, input: &[Vector], weights: &[Vector]| -> f64 {
             model
                 .forward(&ps, &slots, input, weights, 4)

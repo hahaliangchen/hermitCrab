@@ -438,6 +438,29 @@ pub(super) struct Cost {
     role_bridges: usize,
     intersection: chunks::IntersectionStats,
 }
+/// B69: When `assembly` closes on a structural branch (`asm_bits`), narrow it to the reader's
+/// intent-supervised `chosen` subset only when `chosen` is a non-empty subset strictly inside
+/// `asm_bits` AND agrees with `base_chosen` (trained `Field` readout). Keeps full `asm_bits`
+/// on unseen multi-hop swaps (`base_chosen == []`), single-hop `M1`-only lifts (B36 Case C),
+/// and whenever `chosen` spills onto a rival branch.
+fn narrow_closed_assembly(
+    asm_bits: Vec<bool>,
+    chosen: &[bool],
+    base_chosen: &[bool],
+    covers_roots: bool,
+) -> Vec<bool> {
+    if covers_roots
+        && chosen.len() == asm_bits.len()
+        && base_chosen == chosen
+        && chosen.iter().any(|&c| c)
+        && chosen.iter().zip(&asm_bits).all(|(&c, &a)| !c || a)
+    {
+        chosen.to_vec()
+    } else {
+        asm_bits
+    }
+}
+
 impl Cost {
     fn route_answer(
         &mut self,
@@ -445,11 +468,18 @@ impl Cost {
         text: &[String],
         q: &str,
         verbose: bool,
+        narrow: Option<(&[bool], &[bool])>,
     ) -> Result<Option<String>> {
         if verbose && (trace.accepted() || trace.inference.is_none()) {
             println!("关系装配轨迹 {q} {}", serde_json::to_string(&trace)?);
         }
-        let answer = trace.bits(text.len());
+        let answer = trace.bits(text.len()).map(|asm| match narrow {
+            Some((chosen, base_chosen)) => {
+                let covers = trace.covers_all_roots(chosen);
+                narrow_closed_assembly(asm, chosen, base_chosen, covers)
+            }
+            None => asm,
+        });
         self.route = Some(trace);
         let Some(bits) = answer else { return Ok(None) };
         if self.capture {
@@ -1416,6 +1446,7 @@ impl Loop {
                 .filter_map(|(s, &yes)| yes.then_some(s.as_str()))
                 .collect()
         };
+        let base_bits: Vec<bool> = checkpoint.base_scores.iter().map(|&v| v > 0.5).collect();
         let first_bits: Vec<bool> = checkpoint.y2.iter().map(|&v| v > 0.5).collect();
         let directed_revised = accepted_bits != first_bits;
         if is_paused {
@@ -1434,6 +1465,7 @@ impl Loop {
                     &checkpoint.text,
                     &checkpoint.question,
                     reader.verbose,
+                    Some((&accepted_bits, &base_bits)),
                 )? {
                     return Ok(AnswerOutcome::Completed(answer));
                 }
@@ -1461,6 +1493,7 @@ impl Loop {
             &checkpoint.text,
             &checkpoint.question,
             reader.verbose,
+            Some((&accepted_bits, &base_bits)),
         )? {
             return Ok(AnswerOutcome::Completed(answer));
         }
@@ -1547,7 +1580,7 @@ impl Loop {
         }
         if reader.assemble && reader.inference.is_none() {
             let trace = assembly::resolve(&graph, opening.as_ref());
-            if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
+            if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose, None)? {
                 return Ok(AnswerOutcome::Completed(answer));
             }
         }
@@ -1681,7 +1714,13 @@ impl Loop {
                         .is_some_and(|b| !state.has_authoritative_conflict_on_bits(&b));
                 if assembly_clean {
                     drop(demands);
-                    if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
+                    if let Some(answer) = cost.route_answer(
+                        trace,
+                        text,
+                        q,
+                        reader.verbose,
+                        Some((&chosen, &base_chosen)),
+                    )? {
                         return Ok(AnswerOutcome::Completed(answer));
                     }
                     unreachable!("accepted assembly trace must produce bits");
@@ -1715,7 +1754,13 @@ impl Loop {
             }
             if directed_revised {
                 cost.route = Some(trace);
-            } else if let Some(answer) = cost.route_answer(trace, text, q, reader.verbose)? {
+            } else if let Some(answer) = cost.route_answer(
+                trace,
+                text,
+                q,
+                reader.verbose,
+                Some((&chosen, &base_chosen)),
+            )? {
                 return Ok(AnswerOutcome::Completed(answer));
             }
         }

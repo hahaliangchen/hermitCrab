@@ -77,7 +77,8 @@ fn propose(
         result.bad_fit += usize::from(model.decode(v) != model.examples[i]);
     }
     // Same starting points in both arms. All guesses are ephemeral.
-    starts.extend((0..MAX_SLOTS).map(|_| rand_unit3(&mut rng)));
+    const RANDOM_STARTS: usize = 27;
+    starts.extend((0..RANDOM_STARTS).map(|_| rand_unit3(&mut rng)));
     let frozen: Vec<_> = (0..model.keys.len())
         .map(|i| model.decoder.block(i))
         .collect();

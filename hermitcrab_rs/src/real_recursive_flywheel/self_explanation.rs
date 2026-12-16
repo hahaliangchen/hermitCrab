@@ -1,9 +1,8 @@
 //! A small, inspectable cloze experiment. All lexical decisions come from raw text.
 //! The two alternatives in a local 3D room are exchangeable, with no designated polarity.
-use super::{backprop_real_sentence, RealRoom3D, MAX_SLOTS};
+use super::{backprop_real_sentence, DynamicWorkbench, RealRoom3D};
 use crate::hippocampus::{HippocampusPrefix, SlimHippocampus};
 use crate::math3d::{align_so3_single, dot3, mat3x3_mul_vec3, norm3, unit3, FastRng};
-use crate::matrix81_learning_sim::Matrix81Workbench;
 use crate::relation_inference_sim::Highway3x3;
 use crate::school_grade1::{add3, scale3, sub3};
 use std::collections::{BTreeMap, BTreeSet};
@@ -282,9 +281,6 @@ fn train(
     seed: u64,
 ) -> Result<Brain, Box<dyn Error>> {
     let n = discovery.groups.len();
-    if n > MAX_SLOTS {
-        return Err(format!("local experiment exceeds {MAX_SLOTS} slots ({n})").into());
-    }
     let mut rng = FastRng::new(seed);
     let mut rooms: Vec<_> = discovery
         .groups
@@ -292,7 +288,7 @@ fn train(
         .enumerate()
         .map(|(id, words)| RealRoom3D::new_random(format!("R#{id}"), words, &mut rng))
         .collect();
-    let mut wb = Matrix81Workbench::new(n);
+    let mut wb = DynamicWorkbench::new(n);
     let mut biases = vec![[0.0; 3]; n];
     let mut attention = vec![0.0; n];
     for _ in 0..160 {
@@ -369,7 +365,7 @@ fn train(
             attention[dst] = 1.0;
             for _ in 0..100 {
                 for (_, delta, value) in &evidence {
-                    let mut h = [0.0; 81];
+                    let mut h = vec![0.0; n * 3];
                     h[via * 3..via * 3 + 3].copy_from_slice(delta);
                     h[dst * 3..dst * 3 + 3].copy_from_slice(&brain.rooms[dst].vectors[value]);
                     wb.train_frame_with_attention(

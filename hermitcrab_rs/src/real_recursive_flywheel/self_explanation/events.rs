@@ -1,12 +1,11 @@
 //! Self-supervised continuation prediction. One slot per surface occurrence.
 //! A continuation with an open span trains a pointer to the original input.
 //! All other recurring continuations train sentence-level readouts.
-use super::super::{rand_unit3, relu2, MAX_SLOTS};
+use super::super::{rand_unit3, relu2, DynamicWorkbench};
 use super::{build, reusable_spans, Brain, LESSONS};
 use crate::hippocampus::consolidation::{LocalIndex, Shortcuts};
 use crate::hippocampus::{HippocampusPrefix, SlimHippocampus};
 use crate::math3d::{dot3, mat3x3_mul_vec3, mat3x3_transpose, FastRng};
-use crate::matrix81_learning_sim::Matrix81Workbench;
 use crate::school_grade1::{add3, scale3, sub3};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -584,7 +583,7 @@ impl Field {
             .max()
             .unwrap_or(0);
         let rows = training.iter().map(|(_, y)| y.len()).max().unwrap_or(0);
-        let mut wb = Matrix81Workbench::new(width);
+        let mut wb = DynamicWorkbench::new(width);
         // Each row is the learned question at a specific occurrence, each
         // column a source occurrence. Include diagonal blocks for copying.
         // Give rare local contrast sets enough updates to learn interactions,
@@ -604,7 +603,7 @@ impl Field {
                     .as_ref()
                     .map(|probe| probe.forward(paths, slots, &x, &field.weights, targets.len()));
                 let mut dx = vec![[0.0; 3]; slots.len()];
-                let mut errors = [0.; MAX_SLOTS];
+                let mut errors = vec![0.; targets.len()];
                 let mut db = [0.0; 3];
                 let mut dl = [0.0; 3];
                 for (i, &target) in targets.iter().enumerate() {
@@ -817,9 +816,6 @@ impl Experiment {
                 )
             })
             .collect();
-        if training.iter().any(|(t, _, _)| t.len() > MAX_SLOTS) {
-            return Err("training window too long".into());
-        }
         let fields: Vec<_> = families
             .into_keys()
             .collect::<Vec<_>>()

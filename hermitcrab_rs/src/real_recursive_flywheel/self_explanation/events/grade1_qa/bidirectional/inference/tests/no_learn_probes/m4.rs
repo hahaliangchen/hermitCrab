@@ -1525,3 +1525,45 @@ fn b67_merge_inherited_preserves_frozen_entries_and_dedups() -> Result<()> {
     assert_eq!((e_inh, e_add, empty_m.len()), (0, 5, 5));
     Ok(())
 }
+
+#[test]
+fn b68_dynamic_workbench_and_b69_assembly_narrowing_guards() {
+    // B68: DynamicWorkbench has zero hardcoded 27-slot cap.
+    let n = 64usize;
+    let mut wb = crate::real_recursive_flywheel::DynamicWorkbench::new(n);
+    assert_eq!((wb.active_slots, wb.weights.len(), wb.weights[0].len()), (n, n * 3, n * 3));
+    let mut h = vec![0.0; n * 3];
+    h[45 * 3..45 * 3 + 3].copy_from_slice(&X);
+    h[62 * 3..62 * 3 + 3].copy_from_slice(&Y);
+    let mut attn = vec![0.0; n];
+    attn[62] = 1.0;
+    for _ in 0..80 {
+        wb.train_frame_with_attention(&h, &[45, 62], &attn, 0.1, 0.0005, false);
+    }
+    let (edges, comps) = wb.excavate_blocks(0.2);
+    assert!(edges.iter().any(|&(dst, src, _, _)| dst == 62 && src == 45));
+    assert!(comps.iter().any(|c| c == &[45, 62]));
+    assert!(wb.block_norm(45, 62) < 1e-12, "frozen slot 45 (attn=0) must stay untouched");
+    wb.reset();
+    assert_eq!((wb.step, wb.block_norm(62, 45)), (0, 0.0));
+    let wb_big = crate::real_recursive_flywheel::DynamicWorkbench::new(128);
+    assert_eq!(wb_big.active_slots, 128);
+
+    // B69: Narrow closed assembly only on non-empty strict subset agreeing with `base_chosen`
+    // AND still covering every resolved question root (reusing `assembly`'s root invariant).
+    let narrow = crate::real_recursive_flywheel::self_explanation::events::grade1_qa::bidirectional::narrow_closed_assembly;
+    let asm = || vec![true, false, true, false];
+    assert_eq!(narrow(asm(), &[true, false, false, false], &[true, false, false, false], true), vec![true, false, false, false]);
+    assert_eq!(narrow(asm(), &[false, false, true, false], &[false, false, true, false], true), vec![false, false, true, false]);
+    // Dropping a 2-hop bridging premise that holds the question root (`covers_roots == false`) keeps full branch.
+    assert_eq!(narrow(asm(), &[false, false, true, false], &[false, false, true, false], false), vec![true, false, true, false]);
+    // Empty `chosen` (unseen `换位` swap) keeps full closed branch.
+    assert_eq!(narrow(asm(), &[false; 4], &[false; 4], true), vec![true, false, true, false]);
+    // `M1`-only lift without `base_chosen` agreement (B36 Case C) keeps full closed branch.
+    assert_eq!(narrow(asm(), &[true, false, false, false], &[false; 4], true), vec![true, false, true, false]);
+    // Rival-branch spill keeps full closed branch (never leaks outside structural branch).
+    assert_eq!(narrow(asm(), &[true, true, false, false], &[true, true, false, false], true), vec![true, false, true, false]);
+    assert_eq!(narrow(asm(), &[false, true, false, false], &[false, true, false, false], true), vec![true, false, true, false]);
+    // Mismatched length fails closed to `asm`.
+    assert_eq!(narrow(asm(), &[true, false], &[true, false], true), vec![true, false, true, false]);
+}

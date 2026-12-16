@@ -219,7 +219,7 @@ impl Course {
             || lower.encoder.surface(prompt, false).len(),
             |(words, _)| words.len(),
         );
-        if len == 0 || len > MAX_SLOTS {
+        if len == 0 {
             return Err(format!("invalid prompt width {len}").into());
         }
         let answer = self.tutor.read(

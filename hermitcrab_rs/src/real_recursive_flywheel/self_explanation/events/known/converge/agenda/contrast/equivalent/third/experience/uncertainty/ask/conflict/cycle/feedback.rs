@@ -410,7 +410,7 @@ mod tests {
             // Common readout and the alternative require opposite signs
             // on the same coordinate. No unit vector can activate both.
             for (i, x) in [1., 1., -1.].into_iter().enumerate() {
-                decoder.pages[0].weights[i * 3][0] = x;
+                decoder.blocks[i][0][0] = x;
             }
             let model = Local {
                 decoder,

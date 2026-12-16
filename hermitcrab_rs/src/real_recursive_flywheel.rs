@@ -25,7 +25,7 @@
 //!      carves bright real-world cross-room `3x3` highways!
 //!    - Destroys `81x81` and audits real 1–2 hop cross-room reasoning traces on elementary probes!
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::time::Instant;
 
@@ -33,14 +33,206 @@ use crate::math3d::{
     align_so3_single, dot3, mat3x3_mul_mat3x3, mat3x3_mul_vec3, mat3x3_transpose, rodrigues_so3,
     unit3, FastRng,
 };
-use crate::matrix81_learning_sim::Matrix81Workbench;
 use crate::real_speech_pipeline::load_pure_grade1_to_6_textbooks;
 use crate::relation_inference_sim::Highway3x3;
 use crate::school_grade1::{add3, is_cjk, scale3, sub3};
 
 pub(crate) mod self_explanation;
 
-const MAX_SLOTS: usize = 27;
+/// Dynamically sized `(active_slots * 3) × (active_slots * 3)` learning workbench
+/// (B68: replaces the legacy fixed `27`-slot / `81×81` matrix with zero hardcoded cap).
+pub(self) struct DynamicWorkbench {
+    pub(self) weights: Vec<Vec<f64>>,
+    pub(self) active_slots: usize,
+    pub(self) step: usize,
+}
+
+impl DynamicWorkbench {
+    pub(self) fn new(active_slots: usize) -> Self {
+        let dim = active_slots * 3;
+        Self {
+            weights: vec![vec![0.0; dim]; dim],
+            active_slots,
+            step: 0,
+        }
+    }
+
+    pub(self) fn reset(&mut self) {
+        for row in &mut self.weights {
+            row.fill(0.0);
+        }
+        self.step = 0;
+    }
+
+    pub(self) fn slice_3x3(&self, dst_slot: usize, src_slot: usize) -> [[f64; 3]; 3] {
+        let mut block = [[0.0; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                block[r][c] = self.weights[dst_slot * 3 + r][src_slot * 3 + c];
+            }
+        }
+        block
+    }
+
+    pub(self) fn block_norm(&self, dst_slot: usize, src_slot: usize) -> f64 {
+        let mut sum = 0.0;
+        for r in 0..3 {
+            for c in 0..3 {
+                let v = self.weights[dst_slot * 3 + r][src_slot * 3 + c];
+                sum += v * v;
+            }
+        }
+        sum.sqrt()
+    }
+
+    fn predict_slot(&self, h: &[f64], dst_slot: usize) -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for src in 0..self.active_slots {
+            if src == dst_slot {
+                continue;
+            }
+            let sx = h[src * 3];
+            let sy = h[src * 3 + 1];
+            let sz = h[src * 3 + 2];
+            if sx == 0.0 && sy == 0.0 && sz == 0.0 {
+                continue;
+            }
+            for r in 0..3 {
+                let row = dst_slot * 3 + r;
+                out[r] += self.weights[row][src * 3] * sx
+                    + self.weights[row][src * 3 + 1] * sy
+                    + self.weights[row][src * 3 + 2] * sz;
+            }
+        }
+        out
+    }
+
+    pub(self) fn train_frame_with_attention(
+        &mut self,
+        h: &[f64],
+        active: &[usize],
+        slot_attention: &[f64],
+        lr: f64,
+        group_l1: f64,
+        include_absent_targets: bool,
+    ) {
+        debug_assert_eq!(h.len(), self.active_slots * 3);
+        if active.is_empty() {
+            return;
+        }
+        let active_set: BTreeSet<usize> = active.iter().copied().collect();
+        let targets: Vec<usize> = if include_absent_targets {
+            (0..self.active_slots).collect()
+        } else {
+            active.to_vec()
+        };
+        for dst in targets {
+            let attn = slot_attention.get(dst).copied().unwrap_or(1.0);
+            if attn <= 1e-9 {
+                continue;
+            }
+            let target = [h[dst * 3], h[dst * 3 + 1], h[dst * 3 + 2]];
+            let pred = self.predict_slot(h, dst);
+            if norm3(pred) < 1e-12 && !active_set.contains(&dst) {
+                continue;
+            }
+            let err = sub3(pred, target);
+            let eff_lr = attn
+                * if active_set.contains(&dst) {
+                    lr
+                } else {
+                    lr * 0.35
+                };
+            for &src in active {
+                if src == dst {
+                    continue;
+                }
+                let x = [h[src * 3], h[src * 3 + 1], h[src * 3 + 2]];
+                for r in 0..3 {
+                    let row = dst * 3 + r;
+                    for c in 0..3 {
+                        self.weights[row][src * 3 + c] -= eff_lr * err[r] * x[c];
+                    }
+                }
+            }
+        }
+        if group_l1 > 0.0 {
+            for dst in 0..self.active_slots {
+                if slot_attention.get(dst).copied().unwrap_or(1.0) <= 1e-9 {
+                    continue;
+                }
+                for src in 0..self.active_slots {
+                    if dst == src {
+                        continue;
+                    }
+                    let bn = self.block_norm(dst, src);
+                    if bn <= group_l1 {
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                self.weights[dst * 3 + r][src * 3 + c] = 0.0;
+                            }
+                        }
+                    } else {
+                        let shrink = (bn - group_l1) / bn;
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                self.weights[dst * 3 + r][src * 3 + c] *= shrink;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.step += 1;
+    }
+
+    pub(self) fn excavate_blocks(
+        &self,
+        norm_threshold: f64,
+    ) -> (Vec<(usize, usize, f64, [[f64; 3]; 3])>, Vec<Vec<usize>>) {
+        let mut edges = Vec::new();
+        let mut adj: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for dst in 0..self.active_slots {
+            for src in 0..self.active_slots {
+                if dst == src {
+                    continue;
+                }
+                let bn = self.block_norm(dst, src);
+                if bn >= norm_threshold {
+                    edges.push((dst, src, bn, self.slice_3x3(dst, src)));
+                    adj.entry(dst).or_default().insert(src);
+                    adj.entry(src).or_default().insert(dst);
+                }
+            }
+        }
+        edges.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        let mut visited = BTreeSet::new();
+        let mut components = Vec::new();
+        for &start in adj.keys() {
+            if visited.contains(&start) {
+                continue;
+            }
+            let mut comp = Vec::new();
+            let mut q = VecDeque::new();
+            visited.insert(start);
+            q.push_back(start);
+            while let Some(u) = q.pop_front() {
+                comp.push(u);
+                if let Some(nbrs) = adj.get(&u) {
+                    for &v in nbrs {
+                        if visited.insert(v) {
+                            q.push_back(v);
+                        }
+                    }
+                }
+            }
+            comp.sort();
+            components.push(comp);
+        }
+        components.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        (edges, components)
+    }
+}
 
 // One item per occurrence. Routing to a room does not merge values or
 // discard other words. Positional rotations are orthogonal, so the inverse
@@ -78,11 +270,12 @@ fn ordered_frame(
 ) -> Vec<Occurrence> {
     // Local causal QK over lexical addresses includes unclassified tokens.
     // Transport each learned tag into its occurrence's context independently.
+    const LOCAL_CONTEXT_WINDOW: usize = 27;
     let mut frame = Vec::with_capacity(words.len());
     for (i, word) in words.iter().enumerate() {
         let q = addresses[word];
         let mut context = q;
-        let start = (i + 1).saturating_sub(MAX_SLOTS);
+        let start = (i + 1).saturating_sub(LOCAL_CONTEXT_WINDOW);
         for (j, other) in words[start..i].iter().enumerate() {
             let rotation = rodrigues_so3([0.0, 0.0, 1.0], (i - start - j) as f64);
             // Masked room words must never leak through the context of a later source.
@@ -96,7 +289,7 @@ fn ordered_frame(
             word: word.clone(),
             tags: index.get(word).cloned().unwrap_or_default(),
             rotation: mat3x3_mul_mat3x3(
-                &rodrigues_so3([0.0, 0.0, 1.0], i as f64 / MAX_SLOTS as f64),
+                &rodrigues_so3([0.0, 0.0, 1.0], i as f64 / LOCAL_CONTEXT_WINDOW as f64),
                 &align_so3_single(q, context),
             ),
         });
@@ -591,7 +784,7 @@ impl RealRoom3D {
 /// One end-to-end masked-room contrastive backprop step on a real segmented sentence.
 fn backprop_real_sentence(
     rooms: &mut [RealRoom3D],
-    wb: &mut Matrix81Workbench,
+    wb: &mut DynamicWorkbench,
     biases: &mut [[f64; 3]],
     tokens: &[Occurrence],
     slot_attention: &[f64],
@@ -898,7 +1091,7 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
         .iter()
         .map(|w| (w.clone(), rand_unit3(&mut address_rng)))
         .collect();
-    let mut w1_wb = Matrix81Workbench::new(n_w1.max(1));
+    let mut w1_wb = DynamicWorkbench::new(n_w1.max(1));
     let mut w1_biases = vec![[0.0; 3]; n_w1];
     let w1_attn = vec![1.0; n_w1];
     let w1_frames = learning_frames(&sent_ids, &id_to_tok, &room_index(&rooms), &addresses, 0);
@@ -934,7 +1127,7 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
     content_cands.sort_by(|&a, &b| word_spec[b].total_cmp(&word_spec[a]).then(a.cmp(&b)));
     content_cands.truncate(550);
 
-    let max_w2 = (MAX_SLOTS - n_w1).min(18);
+    let max_w2 = 18;
     // Cluster Wave-2 pure-content rooms with strong topic co-occurrence + syntactic coherence!
     let wave2_groups = cluster_candidate_words(
         &sent_ids,
@@ -966,7 +1159,7 @@ pub fn run_real_recursive_flywheel(verbose: bool) -> Result<RealFlywheelReport, 
     // =========================================================================
     let word_rooms = room_index(&rooms);
     let w2_frames = learning_frames(&sent_ids, &id_to_tok, &word_rooms, &addresses, n_w1);
-    let mut wb2 = Matrix81Workbench::new(total_slots);
+    let mut wb2 = DynamicWorkbench::new(total_slots);
     let mut biases = vec![[0.0; 3]; total_slots];
     let mut slot_attention = vec![0.0; total_slots];
     for s in n_w1..total_slots {
@@ -1269,7 +1462,7 @@ mod tests {
         reversed.swap(0, 2);
         let swapped = ordered_frame(&reversed, &index, &addresses);
         let step = |tokens: &[Occurrence]| {
-            let mut wb = Matrix81Workbench::new(2);
+            let mut wb = DynamicWorkbench::new(2);
             let mut live = rooms.clone();
             backprop_real_sentence(
                 &mut live,

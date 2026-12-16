@@ -617,7 +617,7 @@ pub(super) fn predict_folded(
     stats: &mut FoldStats,
 ) -> Option<bool> {
     let p = field.independent.as_ref()?;
-    if tokens.len() > MAX_SLOTS || field.blocks.is_empty() {
+    if field.blocks.is_empty() {
         return None;
     }
     stats.rows += 1;
@@ -847,7 +847,7 @@ pub(super) fn trace_folded<'a>(
     room_info: impl Fn(usize) -> Option<&'a blocks::RoomInfo>,
 ) -> Option<VizRow> {
     let p = field.independent.as_ref()?;
-    if tokens.len() > MAX_SLOTS || field.blocks.is_empty() {
+    if field.blocks.is_empty() {
         return None;
     }
     let room_label = |id: usize| {
@@ -1400,7 +1400,7 @@ pub(super) fn trace_folded<'a>(
 
 pub(super) fn score_without_cross(field: &Field, tokens: &[Token]) -> Option<f64> {
     let p = field.independent.as_ref()?;
-    if tokens.len() > MAX_SLOTS || field.blocks.is_empty() {
+    if field.blocks.is_empty() {
         return None;
     }
     let bundle = Bundle::new(field, tokens, None);
@@ -1412,7 +1412,7 @@ pub(super) fn score_without_cross(field: &Field, tokens: &[Token]) -> Option<f64
 // to test whether an independent transferable route reaches the same answer ("殊途同归").
 pub(super) fn score_without_settled_ground(field: &Field, tokens: &[Token]) -> Option<f64> {
     let p = field.independent.as_ref()?;
-    if tokens.len() > MAX_SLOTS || field.blocks.is_empty() {
+    if field.blocks.is_empty() {
         return None;
     }
     let bundle = Bundle::new(field, tokens, None);
@@ -1427,7 +1427,7 @@ pub(super) fn score_without_settled_ground(field: &Field, tokens: &[Token]) -> O
 #[allow(dead_code)]
 pub(super) fn score_without_shortcuts(field: &Field, tokens: &[Token]) -> Option<f64> {
     let p = field.independent.as_ref()?;
-    if tokens.len() > MAX_SLOTS || field.blocks.is_empty() {
+    if field.blocks.is_empty() {
         return None;
     }
     let bundle = Bundle::new(field, tokens, None);
@@ -1576,7 +1576,7 @@ pub(super) fn adjust_all_rows(field: &mut Field, delta: &[f64], rate: f64) {
 fn step(
     field: &mut Field,
     p: &mut Projections,
-    wb: &mut Matrix81Workbench,
+    wb: &mut DynamicWorkbench,
     bundle: &Bundle,
     y: &[f64],
     rate: f64,
@@ -1789,7 +1789,7 @@ fn step(
 // Keep the private 81x81 blocks, shuffled example order and PRNG across
 // checkpoints. The inference snapshot in field.blocks already includes S.
 pub(super) struct Practice {
-    wb: Matrix81Workbench,
+    wb: DynamicWorkbench,
     order: Vec<usize>,
     rng: FastRng,
     previous: bool,
@@ -1798,7 +1798,7 @@ pub(super) struct Practice {
 impl Practice {
     pub(super) fn new(examples: &[(Vec<Token>, Vec<Token>, &Story)], rng: FastRng) -> Self {
         Self {
-            wb: Matrix81Workbench::new(examples.iter().map(|e| e.0.len()).max().unwrap_or(0)),
+            wb: DynamicWorkbench::new(examples.iter().map(|e| e.0.len()).max().unwrap_or(0)),
             order: (0..examples.len()).collect(),
             rng,
             previous: false,
@@ -2113,7 +2113,7 @@ pub(super) fn terms(
     tokens: &[Token],
     hidden: Option<&BTreeSet<String>>,
 ) -> Option<Vec<(f64, f64)>> {
-    if tokens.len() > MAX_SLOTS || field.blocks.is_empty() {
+    if field.blocks.is_empty() {
         return None;
     }
     let bundle = Bundle::new(field, tokens, hidden);
@@ -3134,7 +3134,7 @@ mod tests {
         let dv = (loss(e, 0., 0.) - loss(-e, 0., 0.)) / (2. * e);
         let dm = (loss(0., e, 0.) - loss(0., -e, 0.)) / (2. * e);
         let dw = (loss(0., 0., e) - loss(0., 0., -e)) / (2. * e);
-        let mut wb = Matrix81Workbench::new(2);
+        let mut wb = DynamicWorkbench::new(2);
         step(&mut field, &mut p, &mut wb, &bundle, &[0.4], 1., true);
         assert!(((0.15 - field.weights[0][0]) / 0.025 - dv).abs() < 1e-8);
         assert!((-p.maps[0][0][1] / 0.0005 - dm).abs() < 1e-8);
@@ -3197,17 +3197,21 @@ mod tests {
         assert!(edges > 0 && used);
         assert!(rooms.len() > 1);
         let sample = next.encoder.encode(stories(STORIES)[0].event, false);
-        let mut long = vec![sample[0].clone(); MAX_SLOTS];
+        let mut long = vec![sample[0].clone(); 27];
         for t in &mut long {
             t.incoming.clear();
         }
         assert!(field.blocks.len() < long.len());
         let all = terms(field, p, &long, None).unwrap();
-        assert_eq!(all.len(), MAX_SLOTS);
+        assert_eq!(all.len(), 27);
         long.last_mut().unwrap().raw = [0.; 3];
         assert_ne!(all[0], terms(field, p, &long, None).unwrap()[0]);
-        long.push(sample[0].clone());
-        assert!(terms(field, p, &long, None).is_none());
+        // B68: No hardcoded 27-slot cap; sequences beyond 27 tokens score via dynamic shared blocks.
+        long.resize(64, sample[0].clone());
+        for t in &mut long[27..] {
+            t.incoming.clear();
+        }
+        assert_eq!(terms(field, p, &long, None).unwrap().len(), 64);
     }
 
     #[test]
@@ -3309,7 +3313,7 @@ mod tests {
         let before_cross = p.cross[0][1];
         let before_abs = p.abstract_cross[2][0];
         let before_same = p.same_room[1][2];
-        let mut wb = Matrix81Workbench::new(4);
+        let mut wb = DynamicWorkbench::new(4);
         step(&mut field, &mut p, &mut wb, &bundle, &[0.6], 1., true);
         // Verify row 1 (not just row 0!) was actually trained in multi-row 81x81!
         assert!(

@@ -193,12 +193,6 @@ impl Layout {
                 }
             })
             .collect();
-        if sentences
-            .iter()
-            .any(|s| s.len() + question.len() > MAX_SLOTS)
-        {
-            return None;
-        }
         Some(Self {
             question,
             sentences,
@@ -438,16 +432,17 @@ mod tests {
     }
 
     #[test]
-    fn overflow_abstains_instead_of_truncating() {
+    fn expand_grows_past_27_slots_without_truncating() {
         let mut lex = SelfMinedLexicon::default();
         lex.confirm_block("纸盒");
         let layout = Layout {
-            question: vec!["纸盒".into(); MAX_SLOTS - 1],
-            sentences: vec![vec!["纸".into()]],
+            question: vec!["纸盒".into(); 26],
+            sentences: vec![vec!["纸盒".into(); 10]],
         };
         let cuts = layout.differences(&lex, &[true]);
-        assert!(layout.expand(&cuts).is_none());
-        assert_eq!(layout.question.len(), MAX_SLOTS - 1);
+        let expanded = layout.expand(&cuts).expect("B68: must expand past 27 slots");
+        assert!(expanded.question.len() + expanded.sentences[0].len() > 27);
+        assert_eq!(layout.question.len(), 26);
     }
 
     #[test]

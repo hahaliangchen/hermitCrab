@@ -158,23 +158,20 @@ fn discover(rows: &[Example], n: usize) -> Vec<Vec<usize>> {
 }
 
 // All higher words share the same 3D input slot. The decoder gets no
-// member id, group index, or prior prediction. Page readouts in batches
-// of 27 without assigning any semantic region to a matrix coordinate.
+// member id, group index, or prior prediction, and stores one 3x3 block
+// per axis dynamically with no fixed page/slot cap (B68).
 struct Decoder {
-    pages: Vec<Matrix81Workbench>,
+    blocks: Vec<Matrix>,
     axes: Vec<Vector>,
 }
 
 impl Decoder {
     fn new(axes: Vec<Vector>) -> Self {
-        let pages = axes
-            .chunks(MAX_SLOTS)
-            .map(|x| Matrix81Workbench::new(x.len()))
-            .collect();
-        Self { pages, axes }
+        let blocks = vec![[[0.0; 3]; 3]; axes.len()];
+        Self { blocks, axes }
     }
     fn block(&self, d: usize) -> Matrix {
-        self.pages[d / MAX_SLOTS].slice_3x3(d % MAX_SLOTS, 0)
+        self.blocks[d]
     }
     fn score(&self, word: Vector, d: usize) -> f64 {
         dot3(self.axes[d], mat3x3_mul_vec3(&self.block(d), word))
@@ -197,10 +194,10 @@ impl Decoder {
         }
         let delta = scale3(self.axes[d], 0.08 * err);
         let grad = mat3x3_mul_vec3(&mat3x3_transpose(&self.block(d)), delta);
-        let page = &mut self.pages[d / MAX_SLOTS];
+        let block = &mut self.blocks[d];
         for a in 0..3 {
             for b in 0..3 {
-                page.weights[3 * (d % MAX_SLOTS) + a][b] -= delta[a] * word[b];
+                block[a][b] -= delta[a] * word[b];
             }
         }
         *word = unit3(sub3(*word, grad));

@@ -52,9 +52,6 @@ impl Student {
         encoder.memory = index;
         encoder.relay = relay;
         let examples = examples(&encoder, raw);
-        if examples.iter().any(|(t, _, _)| t.len() > MAX_SLOTS) {
-            return Err("training window too long".into());
-        }
         let pending = families
             .into_keys()
             .enumerate()

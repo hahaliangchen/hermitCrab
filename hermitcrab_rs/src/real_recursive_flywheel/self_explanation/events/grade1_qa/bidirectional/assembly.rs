@@ -84,6 +84,22 @@ impl Trace {
             bits
         })
     }
+    /// Same root-binding invariant as closure (`root_mismatch`): every resolved question root
+    /// token must still be covered by at least one kept visit row (prevents B69 intent narrowing
+    /// from dropping a 2-hop bridging premise like `小燕在方池边。` when `chosen` only fires on
+    /// `方池里的水面升高了。`).
+    pub(super) fn covers_all_roots(&self, bits: &[bool]) -> bool {
+        self.root.iter().all(|&q| {
+            self.positions.get(q).is_some_and(|qp| {
+                self.visits.iter().any(|v| {
+                    bits.get(v.row).copied().unwrap_or(false)
+                        && v.targets
+                            .iter()
+                            .any(|&id| self.positions.get(id).is_some_and(|tp| tp.text == qp.text))
+                })
+            })
+        })
+    }
     fn push(&mut self, row: Option<usize>, at: usize, t: &Token) {
         self.positions.push(Position {
             row,

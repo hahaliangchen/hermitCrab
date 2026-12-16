@@ -179,12 +179,8 @@ fn pair_in_stats(
     let lex = view.map_or(&memory.lexicon, |v| v.lexicon(&memory.lexicon));
     let mut words = blocks::words(lex, question);
     words.extend(blocks::words(lex, sentence));
-    if words.is_empty() || words.len() > MAX_SLOTS {
-        return Err(format!(
-            "{} slots for {question} {sentence}, cannot read without truncation",
-            words.len()
-        )
-        .into());
+    if words.is_empty() {
+        return Err(format!("empty tokens for {question} {sentence}").into());
     }
     Ok(encode_row_stats(enc, &words, view))
 }
