@@ -793,7 +793,7 @@ impl Book {
                 seed ^ 0x51a7_u64.wrapping_add((b_idx as u64 + 1).wrapping_mul(0x9e37_79b9)),
             );
             room.observe_composite_branch(&clauses);
-            room.fit_composite(120);
+            room.fit_composite(360);
             // Rigid SO(3) unified compass calibration (v17b): align each composite branch's
             // primary pole onto canonical +e_x = [1, 0, 0] (0-bit distortion of intra-room
             // dot/distance!) so cross-room D×D blocks (P# x PV#, P# x PS#, P# x A#) maintain
@@ -848,7 +848,7 @@ impl Book {
                 seed ^ 0x91a7_u64.wrapping_add((pv_idx as u64 + 1).wrapping_mul(0x517c_c1b7)),
             );
             pv_room.observe_conflict_branches(&only_a, &only_b);
-            pv_room.fit_composite(180);
+            pv_room.fit_composite(360);
             // Rigid SO(3) unified compass calibration for PV#k: Branch A -> +e_x, Branch B -> -e_x.
             if let Some(anchor_a) = only_a.first() {
                 pv_room.align_anchor_to_axis(anchor_a, [1.0, 0.0, 0.0]);

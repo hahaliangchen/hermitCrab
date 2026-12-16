@@ -1187,6 +1187,32 @@ fn unit6(mut v: [f64; 6]) -> [f64; 6] {
     v
 }
 
+#[inline]
+fn unit_sphere_grad(v: Vector, fallback_u: &[f64; 6]) -> Vector {
+    let n = norm3(v);
+    let dir = if n > 1e-12 {
+        [v[0] / n, v[1] / n, v[2] / n]
+    } else {
+        let hi = [fallback_u[0], fallback_u[1], fallback_u[2]];
+        let hn = norm3(hi);
+        if hn > 1e-12 {
+            [hi[0] / hn, hi[1] / hn, hi[2] / hn]
+        } else {
+            let lo = [fallback_u[3], fallback_u[4], fallback_u[5]];
+            let ln = norm3(lo);
+            if ln > 1e-12 {
+                [lo[0] / ln, lo[1] / ln, lo[2] / ln]
+            } else {
+                [1.0, 0.0, 0.0]
+            }
+        }
+    };
+    // Exact gradient of 0.5 * (||v|| - 1)^2: matches 0.5 * (||v||^2 - 1) * v to
+    // first order near ||v|| = 1, while retaining unit outward pull at ||v|| -> 0
+    // so large or antipodal rooms cannot collapse into the origin saddle point (B65).
+    sub3(v, dir)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 impl QkRoom3x6 {
     pub(super) fn new(label: impl Into<String>, seed: u64) -> Self {
@@ -1319,6 +1345,13 @@ impl QkRoom3x6 {
         let lr_u = 0.02;
         let mut final_worst = 0.0_f64;
         let tol = if self.soft_pairs.is_empty() { 1e-6 } else { 0.02 };
+        let bump_worst = |worst: &mut f64, err: f64| {
+            if err.is_finite() {
+                *worst = worst.max(err);
+            } else {
+                *worst = f64::INFINITY;
+            }
+        };
         for _ in 0..steps {
             let mut worst = 0.0_f64;
             for src in &vocab {
@@ -1344,28 +1377,35 @@ impl QkRoom3x6 {
                     let (dq_pair, mut dk) = if is_pos {
                         // Align Q u_src == K u_dst on the unit sphere (`dot -> +1.0`).
                         let diff = sub3(qv, kv);
-                        worst = worst.max(norm3(diff));
-                        let nq2 = dot3(qv, qv);
-                        let nk2 = dot3(kv, kv);
+                        let nq = norm3(qv);
+                        let nk = norm3(kv);
+                        bump_worst(&mut worst, norm3(diff));
+                        bump_worst(&mut worst, (nq - 1.0).abs());
+                        bump_worst(&mut worst, (nk - 1.0).abs());
                         (
-                            add3(diff, scale3(qv, 0.5 * (nq2 - 1.0))),
-                            add3(scale3(diff, -1.0), scale3(kv, 0.5 * (nk2 - 1.0))),
+                            add3(diff, unit_sphere_grad(qv, &u_src)),
+                            add3(scale3(diff, -1.0), unit_sphere_grad(kv, &u_dst)),
                         )
                     } else if is_neg {
                         // Exact antipodal V-conflict repulsion: `Q u_src == -K u_dst` (`dot -> -1.0`).
                         let sum = add3(qv, kv);
-                        worst = worst.max(norm3(sum));
-                        let nq2 = dot3(qv, qv);
-                        let nk2 = dot3(kv, kv);
+                        let nq = norm3(qv);
+                        let nk = norm3(kv);
+                        bump_worst(&mut worst, norm3(sum));
+                        bump_worst(&mut worst, (nq - 1.0).abs());
+                        bump_worst(&mut worst, (nk - 1.0).abs());
                         (
-                            add3(sum, scale3(qv, 0.5 * (nq2 - 1.0))),
-                            add3(sum, scale3(kv, 0.5 * (nk2 - 1.0))),
+                            add3(sum, unit_sphere_grad(qv, &u_src)),
+                            add3(sum, unit_sphere_grad(kv, &u_dst)),
                         )
                     } else {
                         // One-sided soft reverse floor (`dot >= 0.75`): keeps reverse QA readable
                         // without fighting forward exact alignment (`+1.0`).
                         let deficit = 0.75 - dot3(qv, kv);
-                        if deficit > 0.0 {
+                        if !deficit.is_finite() {
+                            worst = f64::INFINITY;
+                            ([0.0; 3], [0.0; 3])
+                        } else if deficit > 0.0 {
                             worst = worst.max(deficit);
                             let g = -0.8 * deficit;
                             (scale3(kv, g), scale3(qv, g))
@@ -2278,5 +2318,153 @@ mod tests {
         assert_eq!(bank.rooms.len(), 2);
         let bank_hits = bank.query_candidates("刘邦", QkDirection::Forward, 0.70, 0.75);
         assert!(bank_hits.iter().any(|(w, _, _)| w == "韩信"));
+    }
+
+    #[test]
+    fn b65_fit_composite_avoids_zero_norm_saddle_and_preserves_all_words() {
+        let check_unit_and_aligned = |room: &QkRoom3x6, words: &[String], tag: &str| {
+            let mut min_n = f64::INFINITY;
+            let mut max_n = 0.0_f64;
+            for w in words {
+                let qv = room.query_pos(w).expect("query word present");
+                let kv = room.key_pos(w).expect("key word present");
+                let nq = norm3(qv);
+                let nk = norm3(kv);
+                assert!(nq.is_finite() && nk.is_finite(), "{tag}: non-finite norm for {w}");
+                min_n = min_n.min(nq).min(nk);
+                max_n = max_n.max(nq).max(nk);
+            }
+            if !(min_n > 0.90 && max_n < 1.10) {
+                eprintln!("FAIL {tag}: norms [{min_n:.4}, {max_n:.4}]");
+            }
+            min_n > 0.90 && max_n < 1.10
+        };
+
+        // 1. Exact seed-31 P# and PV# sizes that previously collapsed below 1e-6 (n=23, 22, 15)
+        //    plus larger rooms (n=40) and small antipodal-prone rooms (n=2, 4) across seeds.
+        let p_seeds = [
+            31_u64 ^ 0x51a7_u64.wrapping_add(1_u64.wrapping_mul(0x9e37_79b9)),
+            31_u64 ^ 0x51a7_u64.wrapping_add(2_u64.wrapping_mul(0x9e37_79b9)),
+            31_u64 ^ 0x51a7_u64.wrapping_add(3_u64.wrapping_mul(0x9e37_79b9)),
+            0,
+            7,
+            42,
+            99,
+            2026,
+        ];
+        let mut fails = 0usize;
+        for &n in &[2_usize, 5, 12, 15, 23, 40] {
+            let ws: Vec<String> = (0..n).map(|i| format!("词{i}")).collect();
+            for &s in &p_seeds {
+                let mut room = QkRoom3x6::new(format!("P#{n}"), s);
+                room.observe_composite_branch(&[ws.clone()]);
+                let worst = room.fit_composite(360);
+                if !check_unit_and_aligned(&room, &ws, &format!("P# n={n} seed={s} w={worst:.4}")) {
+                    fails += 1;
+                    continue;
+                }
+                let anchor = ws[0].as_str();
+                assert!(room.align_anchor_to_axis(anchor, [1.0, 0.0, 0.0]));
+                let ka = room.key_pos(anchor).unwrap();
+                for w in &ws {
+                    let qv = room.query_pos(w).unwrap();
+                    let kv = room.key_pos(w).unwrap();
+                    if !(dot3(qv, ka) > 0.85 && dot3(kv, ka) > 0.85) {
+                        eprintln!("FAIL ALIGN P# n={n} s={s} {w} qk=({:.3},{:.3})", dot3(qv, ka), dot3(kv, ka));
+                        fails += 1;
+                        break;
+                    }
+                }
+                if worst < 0.02 {
+                    for w in &ws {
+                        assert!((norm3(room.query_pos(w).unwrap()) - 1.0).abs() <= 0.05);
+                        assert!((norm3(room.key_pos(w).unwrap()) - 1.0).abs() <= 0.05);
+                    }
+                }
+            }
+        }
+
+        // 2. PV# antipodal conflict rooms (including n=22 balanced & skewed, n=15, n=4, n=40).
+        let pv_seeds = [
+            31_u64 ^ 0x91a7_u64.wrapping_add(1_u64.wrapping_mul(0x517c_c1b7)),
+            31_u64 ^ 0x91a7_u64.wrapping_add(4_u64.wrapping_mul(0x517c_c1b7)),
+            0,
+            19,
+            101,
+            777,
+        ];
+        for &(na, nb) in &[(2_usize, 2_usize), (7, 8), (11, 11), (3, 19), (20, 20)] {
+            let a: Vec<String> = (0..na).map(|i| format!("甲{i}")).collect();
+            let b: Vec<String> = (0..nb).map(|i| format!("乙{i}")).collect();
+            let all: Vec<String> = a.iter().chain(b.iter()).cloned().collect();
+            for &s in &pv_seeds {
+                let mut room = QkRoom3x6::new(format!("PV#{na}+{nb}"), s);
+                room.observe_conflict_branches(&a, &b);
+                let w = room.fit_composite(360);
+                if !check_unit_and_aligned(&room, &all, &format!("PV# {na}+{nb} seed={s} w={w:.4}")) {
+                    fails += 1;
+                    continue;
+                }
+                assert!(room.align_anchor_to_axis(&a[0], [1.0, 0.0, 0.0]));
+                'pv_chk: for wa in &a {
+                    for wb in &b {
+                        let d_ab = dot3(room.query_pos(wa).unwrap(), room.key_pos(wb).unwrap());
+                        let d_aa = dot3(room.query_pos(wa).unwrap(), room.key_pos(wa).unwrap());
+                        if d_ab > -0.85 || d_aa < 0.85 {
+                            eprintln!("FAIL ALIGN PV# {na}+{nb} s={s}: d_ab={d_ab:.3} d_aa={d_aa:.3}");
+                            fails += 1;
+                            break 'pv_chk;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Exact zero-matrix initialization must escape the saddle instead of returning early.
+        let ws: Vec<String> = (0..10).map(|i| format!("零{i}")).collect();
+        let mut z_p = QkRoom3x6::new("P#zero", 31);
+        z_p.observe_composite_branch(&[ws.clone()]);
+        z_p.q = [[0.0; 6]; 3];
+        z_p.k = [[0.0; 6]; 3];
+        let wp = z_p.fit_composite(180);
+        if !check_unit_and_aligned(&z_p, &ws, &format!("P# exact-zero init w={wp:.4}")) { fails += 1; }
+
+        let a: Vec<String> = (0..6).map(|i| format!("零甲{i}")).collect();
+        let b: Vec<String> = (0..6).map(|i| format!("零乙{i}")).collect();
+        let all: Vec<String> = a.iter().chain(b.iter()).cloned().collect();
+        let mut z_pv = QkRoom3x6::new("PV#zero", 31);
+        z_pv.observe_conflict_branches(&a, &b);
+        z_pv.q = [[0.0; 6]; 3];
+        z_pv.k = [[0.0; 6]; 3];
+        let wpv = z_pv.fit_composite(360);
+        assert!(check_unit_and_aligned(&z_pv, &all, &format!("PV# exact-zero init w={wpv:.4}")));
+        assert!(dot3(z_pv.query_pos(&a[0]).unwrap(), z_pv.key_pos(&b[0]).unwrap()) <= -0.85);
+
+        // 4. Tiny non-zero near-origin perturbation with 1 step must NOT falsely satisfy tol.
+        let mut tiny = QkRoom3x6::new("PV#tiny", 31);
+        tiny.observe_conflict_branches(&["左".into()], &["右".into()]);
+        tiny.q = [[1e-9; 6]; 3];
+        tiny.k = [[1e-9; 6]; 3];
+        let r1 = tiny.fit_composite(1);
+        assert!(r1 > 0.9, "near-origin PV# must report unit-sphere residual > 0.9, got {r1}");
+
+        // 5. Post-convergence large P# (n=23) also stays on the unit sphere even at 120 steps,
+        //    and small antipodal-prone n=2 converges cleanly across 32 seeds within 360 steps.
+        let ws23: Vec<String> = (0..23).map(|i| format!("大{i}")).collect();
+        let mut big = QkRoom3x6::new("P#1", p_seeds[1]);
+        big.observe_composite_branch(&[ws23.clone()]);
+        let _ = big.fit_composite(120);
+        assert!(check_unit_and_aligned(&big, &ws23, "P# n=23 120-step"));
+        let ws2 = vec!["词0".to_string(), "词1".to_string()];
+        for s in 0..32_u64 {
+            let mut r2 = QkRoom3x6::new("P#2", s);
+            r2.observe_composite_branch(&[ws2.clone()]);
+            let w2 = r2.fit_composite(360);
+            assert!(
+                check_unit_and_aligned(&r2, &ws2, &format!("P# n=2 seed={s} w={w2:.4}")),
+                "n=2 seed={s} failed to converge within 360 steps (w={w2})"
+            );
+        }
+        assert_eq!(fails, 0, "total failures: {fails}");
     }
 }

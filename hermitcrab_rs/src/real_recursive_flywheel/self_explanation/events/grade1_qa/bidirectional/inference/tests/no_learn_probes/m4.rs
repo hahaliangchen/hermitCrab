@@ -1035,3 +1035,293 @@ fn step3_policy_early_stop_and_salience_guard() -> Result<()> {
         "counterfactual forward_passage_counted must be executed and accounted");
     Ok(())
 }
+
+/// B61 adversarial verification (strictly zero `Book::open`):
+/// 1. Differential oracle comparing `propose_from_workbench` (shared `PortClass`) bit-for-bit
+///    against an ungrouped naive Phase-B scan across distinct roots, distinct witnesses
+///    (`ancestor_ids` / `constituent_slots` blocking the strongest member), exact weight ties,
+///    `ConvergentHigher` vs `Consolidated` tie-breaks, `-0.0/+0.0` vector normalization,
+///    `1e308` product overflow fallback, `INFINITY`/`NAN` weights, `excluded_edges`, and revocations.
+/// 2. Authoritative `revoke_consolidated` with shared-coverage siblings, downstream derived
+///    cascade, distinct `root_id`/`via_id` in `active_report_paths`, and re-arming from
+///    `VerifiedAnswerReady` / `LowResidualStopped`.
+/// 3. B52 `resume_exploration` opening recheck with `recheck_cache`: identical failing edges share
+///    the warm cache (0 extra QK reads) and both revoke, while distinct `root_id` and distinct `via_id`
+///    witnesses miss the cache and survive active.
+/// 4. `verify_edges_current_evidence` cache key isolation across `via_is_compound` and `direction`,
+///    plus confirmation that `falsified_edges` does not poison the cache for subsequent checks.
+#[test]
+fn b61_adversarial_roots_witnesses_revocation_and_resume() -> Result<()> {
+    let add_mat = |a: Matrix, b: Matrix| -> Matrix {
+        std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] + b[i][j]))
+    };
+    let mut d = empty_dual();
+    d.m2.insert((3, 5), add_mat(block(X, X, 6.0), block(Y, X, 2.0)));
+    d.m2.insert((3, 6), block(X, X, 4.0));
+    d.m2_bwd.insert((3, 5), block(X, X, 3.0));
+    let atoms = [
+        Atom { row: None, at: 0, slot: 10_850, channel: 1, vector: X },    // 0: root A (甲)
+        Atom { row: None, at: 1, slot: 10_851, channel: 1, vector: X },    // 1: root B (乙)
+        Atom { row: None, at: 2, slot: 10_852, channel: 1, vector: X },    // 2: root C (丙)
+        Atom { row: Some(0), at: 0, slot: 10_860, channel: 2, vector: X }, // 3: via 丁 (row 0)
+        Atom { row: Some(0), at: 1, slot: 10_861, channel: 2, vector: X }, // 4: via 戊 (row 0, alt witness)
+        Atom { row: Some(1), at: 0, slot: 10_862, channel: 3, vector: X }, // 5: child 己 (row 1)
+        Atom { row: Some(2), at: 0, slot: 10_863, channel: 5, vector: X }, // 6: target 庚 (row 2)
+        Atom { row: Some(3), at: 0, slot: 10_864, channel: 6, vector: X }, // 7: target 辛 (row 3)
+        Atom { row: Some(0), at: 2, slot: 10_865, channel: 5, vector: X }, // 8: backward target 壬 (row 0)
+    ];
+    let (tx, rd, cy, g, _qe, _mm, qv, sv) = static_fixture(
+        &["丁戊壬。", "己。", "庚。", "辛。"],
+        "甲乙丙？",
+        &[],
+        &d,
+        None,
+        &atoms,
+        true,
+    )?;
+    let mut st =
+        explore::start_exploration(&d, &g, &[0.2; 4], &qv, &sv, &atoms, &Bank::default());
+    let mk_cons = |st: &mut explore::ExplorationState, rid: usize, dir: Vector, w: f64, cov: &[usize]| -> usize {
+        let proof = explore::ConsolidatedNodeProof {
+            root_id_a: rid, root_a: atoms[rid], root_id_b: rid, root_b: atoms[rid],
+            bound_roots: vec![(rid, atoms[rid])], root_tuple: vec![rid, rid],
+            tree: explore::BoundProofNode::Leaf { atom_id: cov[0], root_id: Some(rid) },
+        };
+        let link = explore::DescentLink {
+            child_node_id: 5, local_slot: atoms[5].slot, local_channel: 3,
+            rotation_to_parent: ID3, local_axis: dir, branch_root_id: Some(rid), branch_root: Some(atoms[rid]),
+        };
+        st.wb.record_consolidated_hit(0, 2, rid, atoms[rid], 1, 0, dir, w, cov, vec![link], Some(proof))
+    };
+
+    // Place a Consolidated node BEFORE a ConvergentHigher node and another AFTER it (same weight/key).
+    let neg_zero_x = [1.0, -0.0, 0.0];
+    let n_ovf = mk_cons(&mut st, 0, X, 1e308, &[3, 5]);        // overflows `w * gate * relay` -> +inf
+    let n_anc = mk_cons(&mut st, 0, X, 50.0, &[3, 5]);         // ancestor blocks target 6, allows 7 & 8
+    st.wb.nodes[n_anc].ancestor_ids.insert(6);
+    let n_slot = mk_cons(&mut st, 1, neg_zero_x, 40.0, &[4, 5]); // constituent_slot blocks target 7, allows 6 & 8
+    st.wb.nodes[n_slot].constituent_slots.insert(atoms[7].slot);
+    let n_tie_lo = mk_cons(&mut st, 1, X, 12.0, &[3, 5]);      // lower node_id than ConvergentHigher tie
+    // Create a ConvergentHigher with exact same `(slot=HIGHER_GROUND_BASE+0, ch=3, child=5, ord=0, w=12.0)`.
+    let n_ch = st.wb.record_convergent_higher(
+        1, 0, 2, atoms[2], 2, atoms[2], 5, 5, 1, 0, X, ID3, ID3, X, X, 12.0,
+    );
+    st.wb.nodes[n_ch].atom.slot = st.wb.nodes[n_tie_lo].atom.slot;
+    let n_tie_hi = mk_cons(&mut st, 2, X, 12.0, &[4, 5]);      // higher node_id than ConvergentHigher tie
+    let n_mid = mk_cons(&mut st, 0, neg_zero_x, 9.0, &[4, 5]);
+    let n_y = mk_cons(&mut st, 2, Y, 30.0, &[3, 5]);           // distinct descended direction
+    let n_inf = mk_cons(&mut st, 0, X, f64::INFINITY, &[3, 5]);
+    let n_nan = mk_cons(&mut st, 1, X, f64::NAN, &[4, 5]);
+    let _ = (n_ovf, n_inf, n_nan, n_y);
+
+    type PropSig = (usize, usize, Option<usize>, Option<usize>, usize, u64, u64, u64, [u64; 3], bool, bool);
+    let sig = |p: &explore::IndexedProposal| -> PropSig {
+        let nb = |x: f64| if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
+        (
+            p.root_id, p.via_id, p.via_port_index, p.via_port_child_id, p.target_id,
+            nb(p.first), nb(p.relay), nb(p.gate),
+            [nb(p.direction[0]), nb(p.direction[1]), nb(p.direction[2])],
+            p.uses_higher, p.via_is_verified_premise,
+        )
+    };
+    let naive_phase_b = |wb: &workbench::RelationWorkbench, excl: &BTreeSet<(usize, usize, Option<usize>, usize)>| -> Vec<PropSig> {
+        let intent = d.intent(&qv);
+        let competing: Vec<&workbench::RelationNode> = wb.nodes.iter().filter(|n| n.can_compete && wb.is_node_currently_active(n.id)).collect();
+        let mut best: BTreeMap<(usize, usize, usize, usize, Option<usize>, usize), (f64, PropSig)> = BTreeMap::new();
+        for port in wb.active_premise_ports() {
+            let pn = &wb.nodes[port.node_id];
+            let via_is_higher = matches!(pn.source, workbench::RelationSource::ConvergentHigher | workbench::RelationSource::Consolidated);
+            for &tn in &competing {
+                let tid = tn.id;
+                let t = tn.atom;
+                if t.row == port.atom.row || tid == port.node_id { continue; }
+                if pn.ancestor_ids.contains(&tid) || tn.ancestor_ids.contains(&port.node_id) || pn.constituent_slots.contains(&t.slot) { continue; }
+                if excl.contains(&(port.root_id, port.node_id, port.port_child_id, tid)) { continue; }
+                let fwd = port.atom.row < t.row;
+                let map = if fwd { &d.m2 } else { &d.m2_bwd };
+                if !map.contains_key(&(port.atom.channel, t.channel)) { continue; }
+                let gate = intent[usize::from(!fwd)];
+                let Some((relay, dir)) = d.interaction(Hop::relay(fwd), port.atom.input(), t.input()) else { continue; };
+                let w = port.premise_weight * gate * relay;
+                if !w.is_finite() || w <= 0.0 { continue; }
+                let key = (port.atom.row.unwrap(), port.atom.slot, port.atom.channel, pn.ordinal, port.port_child_id, tid);
+                let udir = unit3(dir);
+                let nb = |x: f64| if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
+                let ps = (
+                    port.root_id, port.node_id, port.port_index, port.port_child_id, tid,
+                    nb(port.premise_weight), nb(relay), nb(gate),
+                    [nb(udir[0]), nb(udir[1]), nb(udir[2])],
+                    via_is_higher, true,
+                );
+                if best.get(&key).is_none_or(|&(pw, _)| w > pw) {
+                    best.insert(key, (w, ps));
+                }
+            }
+        }
+        let mut out: Vec<(f64, PropSig)> = best.into_values().collect();
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.into_iter().map(|(_, s)| s).collect()
+    };
+
+    let all_edges = [
+        (0, n_anc, Some(5), 7),
+        (1, n_slot, Some(5), 6),
+        (1, n_tie_lo, Some(5), 6),
+        (2, n_ch, Some(5), 6),
+        (2, n_tie_hi, Some(5), 6),
+        (0, n_mid, Some(5), 6),
+    ];
+    for mask in 0..(1_usize << all_edges.len()) {
+        let mut excl = BTreeSet::new();
+        for (bit, &ek) in all_edges.iter().enumerate() {
+            if (mask >> bit) & 1 == 1 {
+                excl.insert(ek);
+            }
+        }
+        let got: Vec<PropSig> = explore::propose_from_workbench(&d, &qv, &st.wb, &excl)
+            .proposals
+            .iter()
+            .map(sig)
+            .collect();
+        let want = naive_phase_b(&st.wb, &excl);
+        assert_eq!(got, want, "B61 differential oracle mismatch at excl mask={mask:#x}");
+    }
+    // Verify distinct witness fallback specifically: target 6 skips `n_ovf` (overflow) & `n_anc` (ancestor) -> picks `n_slot` (root 1);
+    // target 7 skips `n_ovf` -> picks `n_anc` (root 0, not blocked on 7).
+    let rp0 = explore::propose_from_workbench(&d, &qv, &st.wb, &BTreeSet::new());
+    let p6 = rp0.proposals.iter().find(|p| p.target_id == 6).expect("target 6");
+    let p7 = rp0.proposals.iter().find(|p| p.target_id == 7).expect("target 7");
+    assert_eq!((p6.via_id, p6.root_id), (n_slot, 1));
+    assert_eq!((p7.via_id, p7.root_id), (n_anc, 0));
+
+    // Verify `ConvergentHigher` vs `Consolidated` exact-weight tie-break across revocations.
+    let mut st_tie = explore::start_exploration(&d, &g, &[0.2; 4], &qv, &sv, &atoms, &Bank::default());
+    let tl = mk_cons(&mut st_tie, 0, X, 12.0, &[3, 5]);
+    let ch = st_tie.wb.record_convergent_higher(1, 0, 1, atoms[1], 1, atoms[1], 5, 5, 1, 0, X, ID3, ID3, X, X, 12.0);
+    st_tie.wb.nodes[ch].atom.slot = st_tie.wb.nodes[tl].atom.slot;
+    let th = mk_cons(&mut st_tie, 2, X, 12.0, &[4, 5]);
+    let empty = BTreeSet::new();
+    let pick6 = |s: &explore::ExplorationState| {
+        explore::propose_from_workbench(&d, &qv, &s.wb, &empty)
+            .proposals.into_iter().find(|p| p.target_id == 6).map(|p| (p.via_id, p.root_id))
+    };
+    assert_eq!(pick6(&st_tie), Some((tl, 0)), "lower node_id Consolidated must beat equal-weight ConvergentHigher");
+    let _ = st_tie.revoke_consolidated(tl);
+    assert_eq!(pick6(&st_tie), Some((ch, 1)), "lower node_id ConvergentHigher must beat equal-weight higher Consolidated");
+    st_tie.wb.nodes[ch].status = workbench::RelationLifecycle::Falsified;
+    st_tie.wb.nodes[ch].can_serve_as_premise = false;
+    assert_eq!(pick6(&st_tie), Some((th, 2)), "higher node_id Consolidated takes over after ConvergentHigher revoked");
+
+    // 2. Authoritative `revoke_consolidated` + sibling-preserving cascade + `active_report_paths`
+    //    (distinct roots & distinct witnesses) + re-arming from `VerifiedAnswerReady` / `LowResidualStopped`.
+    let mut st_rev = explore::start_exploration(&d, &g, &[0.2; 4], &qv, &sv, &atoms, &Bank::default());
+    let s1 = mk_cons(&mut st_rev, 0, X, 10.0, &[3, 5]);
+    let s2 = mk_cons(&mut st_rev, 0, X, 8.0, &[3, 5]); // same covered atoms & root
+    let s3 = mk_cons(&mut st_rev, 1, X, 6.0, &[4, 5]); // different root & witness leaf
+    let mk_edge = |rid: usize, vid: usize, dir: Vector, comp: bool| consolidate::BoundDerivedEdge {
+        root_id: rid, via_id: vid, target_id: 5, via_channel: 2, target_channel: 3,
+        via_vec: X, direction: dir, forward: true, first: 3.0, relay: 2.0, via_is_compound: comp,
+    };
+    st_rev.consolidated_node_edges.insert(s1, vec![mk_edge(0, 3, X, false)]);
+    st_rev.consolidated_node_edges.insert(s2, vec![mk_edge(0, 3, X, false)]);
+    st_rev.consolidated_node_edges.insert(s3, vec![mk_edge(1, 3, X, false), mk_edge(0, 4, X, false)]);
+    let deriv = st_rev.wb.record_verified_derivation(
+        1, 0, atoms[0], s1, Some(0), Some(5), st_rev.wb.nodes[s1].atom, 6, atoms[6], true, X, 5.0, "c".into(),
+    );
+    st_rev.termination = explore::TerminationReason::VerifiedAnswerReady;
+    let rp_before: BTreeSet<(usize, usize, usize)> = st_rev.active_report_paths(&[], &d, &qv, &g)
+        .into_iter().map(|p| (p.root_id, p.via_id, p.target_id)).collect();
+    assert_eq!(rp_before, BTreeSet::from([(0, 3, 5), (1, 3, 5), (0, 4, 5)]));
+    // Revoke `s1`: `s2` keeps atoms [3,5] covered, `deriv` cascades (releasing only atom 6),
+    // termination re-arms to `BudgetReached`, and `(0, 3, 5)` remains emitted via `s2`.
+    let restored1 = st_rev.revoke_consolidated(s1);
+    assert_eq!(restored1, vec![6], "only cascaded atom 6 is released; sibling s2 still covers [3, 5]");
+    assert!(!st_rev.wb.nodes[3].can_compete && !st_rev.wb.nodes[5].can_compete);
+    assert!(!st_rev.wb.is_node_currently_active(deriv), "dependent derivation of s1 must cascade-revoke");
+    assert!(st_rev.wb.nodes[6].can_compete, "atom 6 released by cascaded derivation must compete again");
+    assert_eq!(st_rev.termination, explore::TerminationReason::BudgetReached, "must re-arm from VerifiedAnswerReady");
+    let rp_mid: BTreeSet<(usize, usize, usize)> = st_rev.active_report_paths(&[], &d, &qv, &g)
+        .into_iter().map(|p| (p.root_id, p.via_id, p.target_id)).collect();
+    assert_eq!(rp_mid, BTreeSet::from([(0, 3, 5), (1, 3, 5), (0, 4, 5)]));
+    // Revoke `s2` from `LowResidualStopped`: leaf 3 restored (5 still covered by s3), `(0, 3, 5)` drops,
+    // while distinct root `(1, 3, 5)` and distinct witness `(0, 4, 5)` survive.
+    st_rev.termination = explore::TerminationReason::LowResidualStopped;
+    let restored2 = st_rev.revoke_consolidated(s2);
+    assert_eq!(restored2, vec![3]);
+    assert!(st_rev.wb.nodes[3].can_compete && !st_rev.wb.nodes[5].can_compete);
+    assert_eq!(st_rev.termination, explore::TerminationReason::BudgetReached, "must re-arm from LowResidualStopped");
+    let rp_after: BTreeSet<(usize, usize, usize)> = st_rev.active_report_paths(&[], &d, &qv, &g)
+        .into_iter().map(|p| (p.root_id, p.via_id, p.target_id)).collect();
+    assert_eq!(rp_after, BTreeSet::from([(1, 3, 5), (0, 4, 5)]));
+
+    // 3. B52 `resume_exploration` opening recheck with `recheck_cache` (distinct roots & witnesses).
+    let pv_slot = blocks::FRONTIER_GROUND_BASE + 880;
+    let p_slot = blocks::FRONTIER_GROUND_BASE + 881;
+    let mut op = blocks::Opening::empty_static();
+    // PV#0: root A (甲) opposes target 己 (-X), while root B (乙) agrees (+X) with 丁 & 己.
+    op.qk_rooms.push((pv_slot, static_qk_room("PV#0", &[("甲", X), ("乙", [-1.0, 0.0, 0.0]), ("丁", [-1.0, 0.0, 0.0]), ("己", [-1.0, 0.0, 0.0])])));
+    op.meta.insert(pv_slot, blocks::RoomInfo { slot: pv_slot, label: "PV#0".into(), dim: "3x6".into(), members: vec!["甲".into(), "乙".into(), "丁".into(), "己".into()] });
+    // P#0: connects 甲 <-> 戊 <-> 庚 (clean witness for root A on a separate target).
+    op.qk_rooms.push((p_slot, static_qk_room("P#0", &[("甲", X), ("戊", X), ("庚", X)])));
+    op.meta.insert(p_slot, blocks::RoomInfo { slot: p_slot, label: "P#0".into(), dim: "3x6".into(), members: vec!["甲".into(), "戊".into(), "庚".into()] });
+    let d_empty = empty_dual();
+    let (tx_b52, rd_b52, cy_b52, mut g_b52, qe, _mm2, qv_b52, sv_b52) = static_fixture(
+        &["丁戊壬。", "己。", "庚。", "辛。"],
+        "甲乙丙？",
+        &[],
+        &d_empty,
+        Some(&op),
+        &atoms,
+        true,
+    )?;
+    for r in &mut g_b52.rows {
+        r[0].grounded.extend([(pv_slot, X), (p_slot, X)]);       // 甲
+        r[1].grounded.push((pv_slot, [-1.0, 0.0, 0.0]));         // 乙
+    }
+    g_b52.rows[0][qe + 1].grounded.push((pv_slot, [-1.0, 0.0, 0.0])); // 丁
+    g_b52.rows[0][qe + 2].grounded.push((p_slot, X));                 // 戊
+    g_b52.rows[1][qe + 1].grounded.push((pv_slot, [-1.0, 0.0, 0.0])); // 己
+    g_b52.rows[2][qe + 1].grounded.push((p_slot, X));                 // 庚
+    let _ = (tx, rd, cy);
+    let mut st_b52 = explore::start_exploration(&d_empty, &g_b52, &[0.2; 4], &qv_b52, &sv_b52, &atoms, &Bank::default());
+    let b1 = mk_cons(&mut st_b52, 0, X, 10.0, &[3]);
+    let b2 = mk_cons(&mut st_b52, 0, X, 9.0, &[3]);
+    let g_root = mk_cons(&mut st_b52, 1, X, 8.0, &[3]);
+    let g_via = mk_cons(&mut st_b52, 0, X, 7.0, &[4]);
+    let bad_e = mk_edge(0, 3, X, false);       // 甲 -> 丁 -> 己 (PV#0 conflict)
+    let ok_root_e = mk_edge(1, 3, X, false);   // 乙 -> 丁 -> 己 (same pole in PV#0, ok)
+    let mut ok_via_e = mk_edge(0, 4, X, false);
+    ok_via_e.target_id = 6;                    // 甲 -> 戊 -> 庚 (P#0 ok)
+    st_b52.consolidated_node_edges.insert(b1, vec![bad_e.clone()]);
+    st_b52.consolidated_node_edges.insert(b2, vec![bad_e.clone()]);
+    st_b52.consolidated_node_edges.insert(g_root, vec![ok_root_e.clone()]);
+    st_b52.consolidated_node_edges.insert(g_via, vec![ok_via_e.clone()]);
+    let qk_index: BTreeMap<usize, (&blocks::RoomInfo, &chunks::QkRoom3x6)> = op.qk_rooms.iter()
+        .filter_map(|(s, r)| op.meta.get(s).map(|m| (*s, (m, r)))).collect();
+    let (_, reads_bad) = explore::verify_edges_current_evidence(std::slice::from_ref(&bad_e), &g_b52, &qk_index, &atoms, None, None);
+    let (ok_r, reads_root) = explore::verify_edges_current_evidence(std::slice::from_ref(&ok_root_e), &g_b52, &qk_index, &atoms, None, None);
+    let (ok_v, reads_via) = explore::verify_edges_current_evidence(std::slice::from_ref(&ok_via_e), &g_b52, &qk_index, &atoms, None, None);
+    assert!(ok_r && ok_v && reads_bad > 0);
+    let mut rs = reread::Stats::default();
+    explore::resume_exploration(&mut st_b52, &cy_b52, &rd_b52, &tx_b52, "甲乙丙？", &g_b52, Some(&op), &[0.2; 4], 1, &mut rs)?;
+    assert!(!st_b52.wb.is_node_currently_active(b1) && !st_b52.wb.is_node_currently_active(b2));
+    assert!(st_b52.wb.is_node_currently_active(g_root), "distinct non-conflicting root must survive cached revocation");
+    assert!(st_b52.wb.is_node_currently_active(g_via), "distinct non-conflicting witness must survive cached revocation");
+    assert_eq!(st_b52.physical_qk_reads_total, reads_bad + reads_root + reads_via, "b2 must hit warm recheck_cache (0 extra reads)");
+
+    // 4. `verify_edges_current_evidence` cache key isolation (`via_is_compound`, `direction`, no falsified poisoning).
+    let mut cache = BTreeMap::new();
+    let mut fals = BTreeSet::new();
+    fals.insert((1, 3, None, 5));
+    let (f_ok, f_reads) = explore::verify_edges_current_evidence(std::slice::from_ref(&ok_root_e), &g_b52, &qk_index, &atoms, Some(&fals), Some(&mut cache));
+    assert!(!f_ok && f_reads == 0 && cache.is_empty(), "falsified_edges must not poison warm cache");
+    let (c_ok1, c_r1) = explore::verify_edges_current_evidence(std::slice::from_ref(&ok_root_e), &g_b52, &qk_index, &atoms, None, Some(&mut cache));
+    let mut diff_dir = ok_root_e.clone();
+    diff_dir.direction = Y; // orthogonal to target X -> dir_align = 0 < 0.35 -> false
+    let (c_dir_ok, _) = explore::verify_edges_current_evidence(std::slice::from_ref(&diff_dir), &g_b52, &qk_index, &atoms, None, Some(&mut cache));
+    let mut diff_comp = ok_root_e.clone();
+    diff_comp.via_is_compound = true; // distinct cache key -> must re-read QK (not hit false-compound cache)
+    let (c_comp_ok, c_comp_r) = explore::verify_edges_current_evidence(std::slice::from_ref(&diff_comp), &g_b52, &qk_index, &atoms, None, Some(&mut cache));
+    assert!(c_ok1 && c_r1 > 0 && !c_dir_ok && c_comp_ok && c_comp_r > 0);
+    Ok(())
+}
