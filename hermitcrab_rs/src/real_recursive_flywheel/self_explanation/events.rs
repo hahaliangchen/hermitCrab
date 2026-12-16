@@ -21,6 +21,8 @@ pub(crate) mod grade1_qa;
 mod independent;
 mod known;
 mod recursive;
+#[cfg(test)]
+mod resonance;
 mod words;
 
 const STORIES: &str = include_str!("../../../../data/event_stories.txt");
