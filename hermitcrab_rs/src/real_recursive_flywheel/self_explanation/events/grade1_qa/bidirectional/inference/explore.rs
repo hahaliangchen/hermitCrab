@@ -19,7 +19,7 @@ use super::consolidate::{
 pub(in super::super) use super::workbench::{
     is_valid_so3, BoundProofNode, ConsolidatedNodeProof, DagReplay, DescentLink, EdgeKey,
     RecursiveDescentTrace, RelationLifecycle, RelationNode, RelationSource, RelationWorkbench,
-    SubGoalStatus, WorkbenchSnapshot, DESCENT_ALIGN_MIN, HIGHER_GROUND_BASE,
+    SubGoalStatus, WorkbenchSnapshot, DERIVED_GROUND_BASE, DESCENT_ALIGN_MIN, HIGHER_GROUND_BASE,
 };
 use super::*;
 use crate::math3d::{align_so3_single, mat3x3_mul_mat3x3, norm3, unit3};
@@ -1864,17 +1864,28 @@ pub(in super::super) struct ExplorationState {
     /// Token pairs `(root_at, via_row, via_at)` that already suffered a `PV#`/`P#` `RootVia`
     /// conflict; independent of the chosen `target` and preserved across pause/resume (B57).
     conflicted_hop1_pairs: BTreeSet<(usize, usize, usize)>,
-    /// `(root_at, target_row, target_at, target_slot)` with a `PV#` `RootTarget` conflict (B57).
-    conflicted_root_target_pairs: BTreeSet<(usize, usize, usize, usize)>,
-    /// `(via_row, via_at, target_row, target_at, target_slot) -> via_verified` for `ViaTarget`
-    /// conflicts; independent of `root` once `via_verified` holds (B57).
-    conflicted_via_target_pairs: BTreeMap<(usize, usize, usize, usize, usize), bool>,
+    /// `(root_at, target_row, target_at) -> (refutes_target, conflict_rooms)` for `RootTarget`
+    /// conflicts; checked against the proposal's bound slots so alternate slots on the same token
+    /// do not re-trigger the same `PV#` conflict (B57/B62).
+    conflicted_root_target_pairs: BTreeMap<(usize, usize, usize), (bool, BTreeSet<usize>)>,
+    /// `(via_row, via_at, target_row, target_at) -> (via_verified, conflict_rooms)` for
+    /// `ViaTarget` conflicts; independent of `root` once `via_verified` holds and checked against
+    /// the proposal's bound slots (B57/B62).
+    conflicted_via_target_pairs: BTreeMap<(usize, usize, usize, usize), (bool, BTreeSet<usize>)>,
     /// Token pairs `(root_at, via_row, via_at)` whose unverified hop-1 failed without
-    /// `weak_direction_alignment`; cleared whenever `all_split_evidence` grows or work reopens (B57).
+    /// `weak_direction_alignment`; invalidated per split row or when work reopens (B57/B62).
     failed_hop1_pairs: BTreeSet<(usize, usize, usize)>,
     /// Token pairs `(via_row, via_at, target_row, target_at)` whose hop-2 failed without
-    /// `weak_direction_alignment`; cleared whenever `all_split_evidence` grows or work reopens (B57).
+    /// `weak_direction_alignment`; invalidated per split row or when work reopens (B57/B62).
     failed_hop2_pairs: BTreeSet<(usize, usize, usize, usize)>,
+    /// Token triples `(root_at, via_row, via_at, target_row, target_at) -> via_verified` that
+    /// already returned `Insufficient`/`MaterialOnly` without `weak_direction_alignment` (B62).
+    /// Blocks cross-slot retries of the identical 3-token triple unless a proposal introduces an
+    /// ungrounded `qk_index` room linking a hop or new split evidence arrives on its rows.
+    failed_token_triples: BTreeMap<(usize, usize, usize, usize, usize), bool>,
+    /// Directed hop-2 token pairs `(via_row, via_at, target_row, target_at)` already evaluated in
+    /// prior rounds, used strictly to demote reverse `B -> A` ping-pong behind fresh pairs (B62).
+    visited_hop2_pairs: BTreeSet<(usize, usize, usize, usize)>,
     /// Persistent sentence-local split-graph cache across rounds (B60, bit-exact across pause/resume).
     split_cache: SplitCache,
     /// Subgoal gap keys `(needed_row, needed_at, anchor_row, anchor_at, hop1_verified)` already
@@ -1936,6 +1947,12 @@ impl ExplorationState {
             if let Some(vr) = vn.atom.row {
                 if let Some(rn) = self.wb.nodes.get(r_id) {
                     self.failed_hop1_pairs.remove(&(rn.atom.at, vr, vn.atom.at));
+                    if let Some(tn) = self.wb.nodes.get(t_id) {
+                        if let Some(tr) = tn.atom.row {
+                            self.failed_token_triples
+                                .remove(&(rn.atom.at, vr, vn.atom.at, tr, tn.atom.at));
+                        }
+                    }
                 }
                 if let Some(tn) = self.wb.nodes.get(t_id) {
                     if let Some(tr) = tn.atom.row {
@@ -1945,6 +1962,41 @@ impl ExplorationState {
                 }
             }
         }
+    }
+
+    fn invalidate_failed_for_split_rows(&mut self, rows: &BTreeSet<Option<usize>>) {
+        if rows.is_empty() {
+            return;
+        }
+        let has_q = rows.contains(&None);
+        if has_q {
+            self.failed_hop1_pairs.clear();
+            self.failed_token_triples
+                .retain(|&(_, vr, _, tr, _), &mut vv| {
+                    vv && !rows.contains(&Some(vr)) && !rows.contains(&Some(tr))
+                });
+        } else {
+            self.failed_hop1_pairs
+                .retain(|&(_, vr, _)| !rows.contains(&Some(vr)));
+            self.failed_token_triples
+                .retain(|&(_, vr, _, tr, _), _| {
+                    !rows.contains(&Some(vr)) && !rows.contains(&Some(tr))
+                });
+        }
+        self.failed_hop2_pairs
+            .retain(|&(vr, _, tr, _)| !rows.contains(&Some(vr)) && !rows.contains(&Some(tr)));
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn pruning_state_eq(&self, other: &Self) -> bool {
+        self.conflicted_hop1_pairs == other.conflicted_hop1_pairs
+            && self.conflicted_root_target_pairs == other.conflicted_root_target_pairs
+            && self.conflicted_via_target_pairs == other.conflicted_via_target_pairs
+            && self.failed_hop1_pairs == other.failed_hop1_pairs
+            && self.failed_hop2_pairs == other.failed_hop2_pairs
+            && self.failed_token_triples == other.failed_token_triples
+            && self.probed_subgoal_keys == other.probed_subgoal_keys
+            && self.visited_hop2_pairs == other.visited_hop2_pairs
     }
 
     fn all_excluded_edges(&self) -> BTreeSet<EdgeKey> {
@@ -2160,6 +2212,7 @@ impl ExplorationState {
         if reopened_work {
             self.failed_hop1_pairs.clear();
             self.failed_hop2_pairs.clear();
+            self.failed_token_triples.clear();
             self.probed_subgoal_keys.clear();
             if self.termination != TerminationReason::BudgetReached {
                 self.termination = TerminationReason::BudgetReached;
@@ -2588,10 +2641,12 @@ fn start_exploration_internal(
         evaluated_edges: BTreeSet::new(),
         tried_direct_edges: BTreeSet::new(),
         conflicted_hop1_pairs: BTreeSet::new(),
-        conflicted_root_target_pairs: BTreeSet::new(),
+        conflicted_root_target_pairs: BTreeMap::new(),
         conflicted_via_target_pairs: BTreeMap::new(),
         failed_hop1_pairs: BTreeSet::new(),
         failed_hop2_pairs: BTreeSet::new(),
+        failed_token_triples: BTreeMap::new(),
+        visited_hop2_pairs: BTreeSet::new(),
         split_cache: SplitCache::default(),
         probed_subgoal_keys: BTreeSet::new(),
         conflict_rows: BTreeSet::new(),
@@ -2878,10 +2933,12 @@ fn run_active_subgoal_probes(
     state.physical_visits_total += probe_outcome.physical_visits_total;
 
     let mut new_nodes = Vec::new();
+    let mut probe_split_rows = BTreeSet::<Option<usize>>::new();
     for (row, start, end, slot, ordinal, ch, vec) in probe_outcome.evidence.newly_uncovered_atoms() {
         if chunks::is_abstract_slot(slot) {
             continue;
         }
+        probe_split_rows.insert(row);
         let at = token_offset_for_byte_start(graph, row, start);
         if let Some(nid) = state
             .wb
@@ -2903,8 +2960,7 @@ fn run_active_subgoal_probes(
         .all_split_evidence
         .merge_from(probe_outcome.evidence.clone());
     if state.all_split_evidence.len() > probe_split_before {
-        state.failed_hop1_pairs.clear();
-        state.failed_hop2_pairs.clear();
+        state.invalidate_failed_for_split_rows(&probe_split_rows);
     }
     state.combined_evidence.merge_from(probe_outcome.evidence);
 
@@ -2913,13 +2969,10 @@ fn run_active_subgoal_probes(
         for woken in state.wb.wake_subgoals_on_new_nodes(round, &new_nodes) {
             if state.suspended_edges.remove(&woken).is_some() {
                 state.evaluated_edges.remove(&woken);
+                state.unprune_edge(woken);
                 woken_count += 1;
             }
         }
-    }
-    if woken_count > 0 {
-        state.failed_hop1_pairs.clear();
-        state.failed_hop2_pairs.clear();
     }
     Ok((new_nodes, woken_count, probe_outcome.physical_qk_reads))
 }
@@ -3118,74 +3171,233 @@ pub(in super::super) fn resume_exploration(
                 || room_links_ab(ex_slot)
                 || te.grounded.iter().any(|&(s, _)| room_links_ab(s))
         };
-        let is_pruned = |p: &IndexedProposal, st: &ExplorationState| -> bool {
-            let (Some(via_row), Some(target_row)) = (p.via.row, p.target.row) else {
+        let bound_slots_hit_any = |p: &IndexedProposal, rooms: &BTreeSet<usize>| -> bool {
+            rooms.contains(&p.root.slot)
+                || rooms.contains(&p.via.slot)
+                || rooms.contains(&p.target.slot)
+                || token_at(None, p.root.at)
+                    .is_some_and(|t| t.grounded.iter().any(|&(s, _)| rooms.contains(&s)))
+                || token_at(p.via.row, p.via.at)
+                    .is_some_and(|t| t.grounded.iter().any(|&(s, _)| rooms.contains(&s)))
+                || token_at(p.target.row, p.target.at)
+                    .is_some_and(|t| t.grounded.iter().any(|&(s, _)| rooms.contains(&s)))
+        };
+        let has_ungrounded_qk_link = |p: &IndexedProposal, via_row: usize, target_row: usize| -> bool {
+            let (Some(tr), Some(tv), Some(tt)) = (
+                token_at(None, p.root.at),
+                token_at(Some(via_row), p.via.at),
+                token_at(Some(target_row), p.target.at),
+            ) else {
                 return false;
             };
-            if st
-                .conflicted_root_target_pairs
-                .contains(&(p.root.at, target_row, p.target.at, p.target.slot))
-            {
-                return true;
-            }
-            let via_verified = p.via_is_verified_premise || st.wb.is_verified_premise(p.via_id);
-            if let Some(&recorded_verified) = st.conflicted_via_target_pairs.get(&(
-                via_row,
-                p.via.at,
-                target_row,
-                p.target.at,
-                p.target.slot,
-            )) {
-                if !via_verified || recorded_verified {
-                    return true;
+            let is_grounded = |s: usize| {
+                tr.grounded.iter().any(|&(g, _)| g == s)
+                    || tv.grounded.iter().any(|&(g, _)| g == s)
+                    || tt.grounded.iter().any(|&(g, _)| g == s)
+            };
+            [p.root.slot, p.via.slot, p.target.slot]
+                .into_iter()
+                .any(|s| {
+                    !is_grounded(s)
+                        && qk_index.get(&s).is_some_and(|&(_, room)| {
+                            (room.query_pos(&tr.text).is_some() && room.key_pos(&tv.text).is_some())
+                                || (room.query_pos(&tv.text).is_some()
+                                    && room.key_pos(&tt.text).is_some())
+                        })
+                })
+        };
+        let node_ord = |st: &ExplorationState, id: usize| -> usize {
+            st.wb.nodes.get(id).map_or(0, |n| n.ordinal)
+        };
+        let build_verified_sets = |st: &ExplorationState| {
+            let mut triples = BTreeSet::<(usize, usize, usize, usize, usize)>::new();
+            let mut ord_ch =
+                BTreeSet::<(usize, usize, usize, usize, usize, usize, usize, usize, usize)>::new();
+            for vp in st.active_verified_paths() {
+                if vp.is_direct_hop {
+                    continue;
+                }
+                if let (Some(vr), Some(tr)) = (vp.via.row, vp.target.row) {
+                    triples.insert((vp.root.at, vr, vp.via.at, tr, vp.target.at));
+                    ord_ch.insert((
+                        vp.root_id,
+                        node_ord(st, vp.root_id),
+                        vr,
+                        vp.via.at,
+                        node_ord(st, vp.via_id),
+                        tr,
+                        vp.target.at,
+                        node_ord(st, vp.target_id),
+                        vp.target.channel,
+                    ));
                 }
             }
-            if !via_verified {
-                let h1 = (p.root.at, via_row, p.via.at);
-                if st.conflicted_hop1_pairs.contains(&h1) {
+            (triples, ord_ch)
+        };
+        let (verified_triples, verified_ord_ch) = build_verified_sets(state);
+        let is_pruned =
+            |p: &IndexedProposal,
+             st: &ExplorationState,
+             ver_ord_ch: &BTreeSet<(usize, usize, usize, usize, usize, usize, usize, usize, usize)>|
+             -> bool {
+                let (Some(via_row), Some(target_row)) = (p.via.row, p.target.row) else {
+                    return false;
+                };
+                if let Some((_, rooms)) =
+                    st.conflicted_root_target_pairs
+                        .get(&(p.root.at, target_row, p.target.at))
+                {
+                    if bound_slots_hit_any(p, rooms) {
+                        return true;
+                    }
+                }
+                let via_verified = p.via_is_verified_premise || st.wb.is_verified_premise(p.via_id);
+                if let Some((recorded_verified, rooms)) = st.conflicted_via_target_pairs.get(&(
+                    via_row,
+                    p.via.at,
+                    target_row,
+                    p.target.at,
+                )) {
+                    if (!via_verified || *recorded_verified) && bound_slots_hit_any(p, rooms) {
+                        return true;
+                    }
+                }
+                if !p.uses_higher
+                    && p.via.slot < DERIVED_GROUND_BASE
+                    && ver_ord_ch.contains(&(
+                        p.root_id,
+                        node_ord(st, p.root_id),
+                        via_row,
+                        p.via.at,
+                        node_ord(st, p.via_id),
+                        target_row,
+                        p.target.at,
+                        node_ord(st, p.target_id),
+                        p.target.channel,
+                    ))
+                {
                     return true;
                 }
-                if st.failed_hop1_pairs.contains(&h1)
+                if !via_verified {
+                    let h1 = (p.root.at, via_row, p.via.at);
+                    if st.conflicted_hop1_pairs.contains(&h1) {
+                        return true;
+                    }
+                    if st.failed_hop1_pairs.contains(&h1)
+                        && !extra_could_aid_hop(
+                            None,
+                            p.root.at,
+                            p.root.slot,
+                            Some(via_row),
+                            p.via.at,
+                            p.via.slot,
+                            Some(target_row),
+                            p.target.at,
+                            p.target.slot,
+                        )
+                    {
+                        return true;
+                    }
+                }
+                let h2 = (via_row, p.via.at, target_row, p.target.at);
+                if st.failed_hop2_pairs.contains(&h2)
                     && !extra_could_aid_hop(
-                        None,
-                        p.root.at,
-                        p.root.slot,
                         Some(via_row),
                         p.via.at,
                         p.via.slot,
                         Some(target_row),
                         p.target.at,
                         p.target.slot,
+                        None,
+                        p.root.at,
+                        p.root.slot,
                     )
                 {
                     return true;
                 }
-            }
-            let h2 = (via_row, p.via.at, target_row, p.target.at);
-            st.failed_hop2_pairs.contains(&h2)
-                && !extra_could_aid_hop(
-                    Some(via_row),
-                    p.via.at,
-                    p.via.slot,
-                    Some(target_row),
-                    p.target.at,
-                    p.target.slot,
-                    None,
+                if let Some(&recorded_verified) = st.failed_token_triples.get(&(
                     p.root.at,
-                    p.root.slot,
-                )
-        };
+                    via_row,
+                    p.via.at,
+                    target_row,
+                    p.target.at,
+                )) {
+                    if (!via_verified || recorded_verified)
+                        && !has_ungrounded_qk_link(p, via_row, target_row)
+                    {
+                        return true;
+                    }
+                }
+                false
+            };
 
+        let mut pruned_conflict_bindings = Vec::new();
         let active_proposals: Vec<&IndexedProposal> = rp
             .proposals
             .iter()
             .filter(|p| {
-                !state
+                if state
                     .evaluated_edges
                     .contains(&(p.root_id, p.via_id, p.via_port_child_id, p.target_id))
-                    && !is_pruned(p, state)
+                {
+                    return false;
+                }
+                if let (Some(via_row), Some(target_row)) = (p.via.row, p.target.row) {
+                    if let Some(&(refutes, ref rooms)) = state
+                        .conflicted_root_target_pairs
+                        .get(&(p.root.at, target_row, p.target.at))
+                    {
+                        if bound_slots_hit_any(p, rooms) {
+                            if refutes
+                                && dot3(unit3(p.direction), unit3(p.target.vector)) > -0.25
+                            {
+                                pruned_conflict_bindings.push((
+                                    p.via_id,
+                                    via_row,
+                                    target_row,
+                                    p.target.at,
+                                    p.target.slot,
+                                    ConflictScope::RootTarget,
+                                    true,
+                                ));
+                            }
+                            return false;
+                        }
+                    }
+                    let via_verified =
+                        p.via_is_verified_premise || state.wb.is_verified_premise(p.via_id);
+                    if let Some(&(rec_v, ref rooms)) = state.conflicted_via_target_pairs.get(&(
+                        via_row,
+                        p.via.at,
+                        target_row,
+                        p.target.at,
+                    )) {
+                        if (!via_verified || rec_v) && bound_slots_hit_any(p, rooms) {
+                            if via_verified
+                                && rec_v
+                                && !state
+                                    .conflicted_hop1_pairs
+                                    .contains(&(p.root.at, via_row, p.via.at))
+                                && dot3(unit3(p.direction), unit3(p.target.vector)) > -0.25
+                            {
+                                pruned_conflict_bindings.push((
+                                    p.via_id,
+                                    via_row,
+                                    target_row,
+                                    p.target.at,
+                                    p.target.slot,
+                                    ConflictScope::ViaTarget,
+                                    true,
+                                ));
+                            }
+                            return false;
+                        }
+                    }
+                }
+                !is_pruned(p, state, &verified_ord_ch)
             })
             .collect();
+        state.conflicted_bindings.extend(pruned_conflict_bindings);
         let mut direct_verified_this_round = 0usize;
         let mut direct_failed_this_round = 0usize;
         let mut round_direct_qk_reads = 0usize;
@@ -3335,18 +3547,33 @@ pub(in super::super) fn resume_exploration(
             break;
         }
 
-        // Prioritize candidates targeting active unsatisfied PremiseSubGoal rows.
-        let subgoal_rows = state.wb.active_subgoal_rows();
+        // B62: Prioritize strictly the exact edges woken by new evidence (NOT whole `Pending`
+        // rows), then prefer fresh (not-yet-verified) token triples and non-reverse (`B -> A`)
+        // pairs before falling back to matrix weight.
+        let woken_edges = state.wb.woken_subgoal_edges();
         let mut prioritized: Vec<&IndexedProposal> = active_proposals;
-        if !subgoal_rows.is_empty() {
-            prioritized.sort_by(|a, b| {
-                let a_sub = a.target.row.is_some_and(|r| subgoal_rows.contains(&r));
-                let b_sub = b.target.row.is_some_and(|r| subgoal_rows.contains(&r));
-                b_sub
-                    .cmp(&a_sub)
-                    .then_with(|| b.weight().total_cmp(&a.weight()))
-            });
-        }
+        prioritized.sort_by(|a, b| {
+            let rank = |p: &IndexedProposal| -> (bool, bool, bool) {
+                let is_woken = woken_edges
+                    .contains(&(p.root_id, p.via_id, p.via_port_child_id, p.target_id));
+                let is_fresh_triple = match (p.via.row, p.target.row) {
+                    (Some(vr), Some(tr)) => {
+                        !verified_triples.contains(&(p.root.at, vr, p.via.at, tr, p.target.at))
+                    }
+                    _ => true,
+                };
+                let is_not_reverse = match (p.via.row, p.target.row) {
+                    (Some(vr), Some(tr)) => !state
+                        .visited_hop2_pairs
+                        .contains(&(tr, p.target.at, vr, p.via.at)),
+                    _ => true,
+                };
+                (is_woken, is_fresh_triple, is_not_reverse)
+            };
+            rank(b)
+                .cmp(&rank(a))
+                .then_with(|| b.weight().total_cmp(&a.weight()))
+        });
 
         // B57: Two-pass selection gives each distinct unverified `(root.at, via.row, via.at)` at
         // most one slot first so one failing hop-1 cannot monopolize the round across N targets,
@@ -3356,6 +3583,7 @@ pub(in super::super) fn resume_exploration(
         let mut seen_msg = BTreeSet::new();
         let mut seen_unverified_hop1 = BTreeSet::new();
         let mut seen_token_triple = BTreeSet::new();
+        let mut seen_hop2_this_round = BTreeSet::new();
         for p in prioritized {
             let root_ord = state.wb.nodes.get(p.root_id).map_or(0, |n| n.ordinal);
             let via_ord = state.wb.nodes.get(p.via_id).map_or(0, |n| n.ordinal);
@@ -3387,7 +3615,16 @@ pub(in super::super) fn resume_exploration(
                     p.target.row,
                     p.target.at,
                 ));
-                if unique_h1 && unique_triple {
+                let not_same_round_reverse = match (p.via.row, p.target.row) {
+                    (Some(vr), Some(tr)) => {
+                        !seen_hop2_this_round.contains(&(tr, p.target.at, vr, p.via.at))
+                    }
+                    _ => true,
+                };
+                if unique_h1 && unique_triple && not_same_round_reverse {
+                    if let (Some(vr), Some(tr)) = (p.via.row, p.target.row) {
+                        seen_hop2_this_round.insert((vr, p.via.at, tr, p.target.at));
+                    }
                     selected_props.push(p.clone());
                     if selected_props.len() >= MAX_CANDIDATES_PER_ROUND {
                         break;
@@ -3468,6 +3705,11 @@ pub(in super::super) fn resume_exploration(
             state
                 .evaluated_edges
                 .insert((p.root_id, p.via_id, p.via_port_child_id, p.target_id));
+            if let (Some(vr), Some(tr)) = (p.via.row, p.target.row) {
+                state
+                    .visited_hop2_pairs
+                    .insert((vr, p.via.at, tr, p.target.at));
+            }
         }
 
         let candidates: Vec<DirectedCandidate> = selected_props
@@ -3545,10 +3787,12 @@ pub(in super::super) fn resume_exploration(
         // AND into local working vectors `(q_work, ss_work)`.
         let mut round_new_nodes: Vec<usize> = probe_new_nodes;
         let mut outcome_split_node_ids: Vec<usize> = Vec::new();
+        let mut outcome_split_rows = BTreeSet::<Option<usize>>::new();
         for (row, start, end, slot, ordinal, ch, vec) in outcome.evidence.newly_uncovered_atoms() {
             if chunks::is_abstract_slot(slot) {
                 continue;
             }
+            outcome_split_rows.insert(row);
             let at = token_offset_for_byte_start(graph, row, start);
             if let Some(nid) = state
                 .wb
@@ -3629,47 +3873,67 @@ pub(in super::super) fn resume_exploration(
                                 cand.root_at,
                             )
                         };
-                    state.wb.register_subgoal(
-                        round,
-                        edge_key,
-                        needed_row,
-                        needed_slot,
-                        needed_at,
-                        anchor_row,
-                        anchor_slot,
-                        anchor_at,
-                        hop1_verified,
-                    );
-                    if visit.added_atoms > 0 && selected_props.len() == 1 {
-                        state
-                            .wb
-                            .seed_subgoal_tried_triggers(edge_key, &outcome_split_node_ids);
+                    if missing_link != "weak_direction_alignment" {
+                        state.wb.register_subgoal(
+                            round,
+                            edge_key,
+                            needed_row,
+                            needed_slot,
+                            needed_at,
+                            anchor_row,
+                            anchor_slot,
+                            anchor_at,
+                            hop1_verified,
+                        );
+                        if visit.added_atoms > 0 && selected_props.len() == 1 {
+                            state
+                                .wb
+                                .seed_subgoal_tried_triggers(edge_key, &outcome_split_node_ids);
+                        }
                     }
                     state.suspended_edges.insert(
                         edge_key,
                         (needed_row, format!("material_only:{missing_link}")),
                     );
-                    if !split_evidence_grew {
-                        if missing_link == "missing_root_via_binding"
-                            || missing_link == "split_unlinked_to_binding"
-                        {
-                            state
-                                .failed_hop1_pairs
-                                .insert((cand.root_at, cand.via_row, cand.via_at));
-                        }
-                        if missing_link == "missing_via_target_binding"
-                            || missing_link == "split_unlinked_to_binding"
-                        {
-                            state.failed_hop2_pairs.insert((
+                    let affects_h1 = outcome_split_rows.contains(&None)
+                        || outcome_split_rows.contains(&Some(cand.via_row));
+                    let affects_h2 = outcome_split_rows.contains(&Some(cand.via_row))
+                        || outcome_split_rows.contains(&Some(cand.target_row));
+                    if !affects_h1
+                        && (missing_link == "missing_root_via_binding"
+                            || missing_link == "split_unlinked_to_binding")
+                    {
+                        state
+                            .failed_hop1_pairs
+                            .insert((cand.root_at, cand.via_row, cand.via_at));
+                    }
+                    if !affects_h2
+                        && (missing_link == "missing_via_target_binding"
+                            || missing_link == "split_unlinked_to_binding")
+                    {
+                        state.failed_hop2_pairs.insert((
+                            cand.via_row,
+                            cand.via_at,
+                            cand.target_row,
+                            cand.target_at,
+                        ));
+                    }
+                    if !affects_h1 && !affects_h2 && missing_link != "weak_direction_alignment" {
+                        let entry = state
+                            .failed_token_triples
+                            .entry((
+                                cand.root_at,
                                 cand.via_row,
                                 cand.via_at,
                                 cand.target_row,
                                 cand.target_at,
-                            ));
-                        }
+                            ))
+                            .or_insert(false);
+                        *entry |= hop1_verified || cand.via_is_verified_premise;
                     }
                 }
                 Verdict::Conflict {
+                    room,
                     scope,
                     refutes_target,
                     via_verified,
@@ -3705,12 +3969,12 @@ pub(in super::super) fn resume_exploration(
                         }
                         ConflictScope::RootTarget => {
                             state.wb.mark_edge_falsified(prop.target_id);
-                            state.conflicted_root_target_pairs.insert((
-                                cand.root_at,
-                                cand.target_row,
-                                cand.target_at,
-                                cand.target_slot,
-                            ));
+                            let entry = state
+                                .conflicted_root_target_pairs
+                                .entry((cand.root_at, cand.target_row, cand.target_at))
+                                .or_insert_with(|| (false, BTreeSet::new()));
+                            entry.0 |= *refutes_target;
+                            entry.1.insert(*room);
                         }
                         ConflictScope::ViaTarget => {
                             state.wb.mark_edge_falsified(prop.target_id);
@@ -3721,10 +3985,10 @@ pub(in super::super) fn resume_exploration(
                                     cand.via_at,
                                     cand.target_row,
                                     cand.target_at,
-                                    cand.target_slot,
                                 ))
-                                .or_insert(false);
-                            *entry |= *via_verified;
+                                .or_insert_with(|| (false, BTreeSet::new()));
+                            entry.0 |= *via_verified;
+                            entry.1.insert(*room);
                         }
                         ConflictScope::EdgeDirection => {
                             state.wb.mark_edge_falsified(prop.target_id)
@@ -3785,46 +4049,67 @@ pub(in super::super) fn resume_exploration(
                                 cand.root_at,
                             )
                         };
-                    state.wb.register_subgoal(
-                        round,
-                        edge_key,
-                        needed_row,
-                        needed_slot,
-                        needed_at,
-                        anchor_row,
-                        anchor_slot,
-                        anchor_at,
-                        *hop1_verified,
-                    );
+                    if !missing_premise.starts_with("weak_direction_alignment:") {
+                        state.wb.register_subgoal(
+                            round,
+                            edge_key,
+                            needed_row,
+                            needed_slot,
+                            needed_at,
+                            anchor_row,
+                            anchor_slot,
+                            anchor_at,
+                            *hop1_verified,
+                        );
+                    }
                     state
                         .suspended_edges
                         .insert(edge_key, (needed_row, missing_premise.clone()));
-                    if !split_evidence_grew {
-                        if missing_premise.starts_with("missing_root_via:")
-                            || missing_premise.starts_with("missing_both_hops:")
-                        {
-                            state
-                                .failed_hop1_pairs
-                                .insert((cand.root_at, cand.via_row, cand.via_at));
-                        }
-                        if missing_premise.starts_with("missing_via_target:")
-                            || missing_premise.starts_with("missing_both_hops:")
-                        {
-                            state.failed_hop2_pairs.insert((
+                    let affects_h1 = outcome_split_rows.contains(&None)
+                        || outcome_split_rows.contains(&Some(cand.via_row));
+                    let affects_h2 = outcome_split_rows.contains(&Some(cand.via_row))
+                        || outcome_split_rows.contains(&Some(cand.target_row));
+                    if !affects_h1
+                        && (missing_premise.starts_with("missing_root_via:")
+                            || missing_premise.starts_with("missing_both_hops:"))
+                    {
+                        state
+                            .failed_hop1_pairs
+                            .insert((cand.root_at, cand.via_row, cand.via_at));
+                    }
+                    if !affects_h2
+                        && (missing_premise.starts_with("missing_via_target:")
+                            || missing_premise.starts_with("missing_both_hops:"))
+                    {
+                        state.failed_hop2_pairs.insert((
+                            cand.via_row,
+                            cand.via_at,
+                            cand.target_row,
+                            cand.target_at,
+                        ));
+                    }
+                    if !affects_h1
+                        && !affects_h2
+                        && !missing_premise.starts_with("weak_direction_alignment:")
+                    {
+                        let entry = state
+                            .failed_token_triples
+                            .entry((
+                                cand.root_at,
                                 cand.via_row,
                                 cand.via_at,
                                 cand.target_row,
                                 cand.target_at,
-                            ));
-                        }
+                            ))
+                            .or_insert(false);
+                        *entry |= *hop1_verified || cand.via_is_verified_premise;
                     }
                 }
             }
         }
 
         if split_evidence_grew {
-            state.failed_hop1_pairs.clear();
-            state.failed_hop2_pairs.clear();
+            state.invalidate_failed_for_split_rows(&outcome_split_rows);
         }
         // Pass 2: write back `Verdict::Verified` ONLY when `prop.via_id` is still currently active
         // (and `edge_key` was not falsified) after all conflicts/revocations in Pass 1!
@@ -3872,9 +4157,12 @@ pub(in super::super) fn resume_exploration(
                     cand.target_at
                 ),
             );
-            state
+            if state
                 .wb
-                .promote_via_premise(prop.via_id, prop.root_id, prop.root, prop.first);
+                .promote_via_premise(prop.via_id, prop.root_id, prop.root, prop.first)
+            {
+                round_new_nodes.push(prop.via_id);
+            }
             // ONLY NOW (after actual verification passes!) mark any waiting sub-goal Satisfied!
             state
                 .wb
@@ -4018,12 +4306,6 @@ pub(in super::super) fn resume_exploration(
                                 old_p.weight.max(new_p.weight),
                             );
                             hr.workbench_node_id = Some(h_node_id);
-                            for woken in state.wb.wake_subgoals_on_new_nodes(round, &[h_node_id]) {
-                                if state.suspended_edges.remove(&woken).is_some() {
-                                    state.evaluated_edges.remove(&woken);
-                                    round_wakeups += 1;
-                                }
-                            }
                         }
                         higher_verified_this_round += 1;
                     }
@@ -4076,13 +4358,14 @@ pub(in super::super) fn resume_exploration(
                 let peek = propose_from_workbench(dual, &state.q_work, &state.wb, &next_excl);
                 state.total_first_checks += peek.first_checks;
                 state.total_relay_checks += peek.relay_checks;
+                let (_, post_ver_ord_ch) = build_verified_sets(state);
                 let has_unseen_prop = peek.proposals.iter().any(|p| {
                     !state.evaluated_edges.contains(&(
                         p.root_id,
                         p.via_id,
                         p.via_port_child_id,
                         p.target_id,
-                    )) && !is_pruned(p, state)
+                    )) && !is_pruned(p, state, &post_ver_ord_ch)
                 });
                 let has_unseen_direct = peek.direct_hits.iter().any(|h| {
                     !state.verified_ids.contains(&h.relation_id)

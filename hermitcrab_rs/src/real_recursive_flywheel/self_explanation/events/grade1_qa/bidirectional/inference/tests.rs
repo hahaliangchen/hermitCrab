@@ -1875,13 +1875,12 @@ fn reread_split_enters_workbench_and_actively_wakes_suspended_subgoal() -> Resul
         "Insufficient verdict must register an active PremiseSubGoal: rounds={:?}",
         report.rounds
     );
-    // Part A strict Woken vs Satisfied boundary: splitting "圆盒" on row 4 wakes re-evaluation
-    // of the waiting edge to "亮" (`subgoals_woken >= 1`, `wakeups_triggered >= 1`), but because
-    // "亮" STILL lacks a verified link, the sub-goal MUST revert cleanly to `Pending` and NEVER
-    // be falsely marked `Satisfied`!
-    assert!(
-        wb.subgoals_woken >= 1 && wb.wakeups_triggered >= 1,
-        "newly injected RereadSplit node must wake the suspended sub-goal for re-check: {:?}",
+    // Part A strict Woken vs Satisfied boundary (B62): splitting a DIFFERENT token "圆盒" (at=0)
+    // on row 4 cannot overlap "亮" (at=1) in `spans_overlap`, so it must NOT falsely wake or
+    // mark the waiting sub-goal `Satisfied` (R5: "至多唤醒，不标记完成").
+    assert_eq!(
+        wb.subgoals_woken, 0,
+        "unrelated different-token same-row split must NOT falsely wake sub-goal: {:?}",
         wb.subgoals
     );
     assert_eq!(
@@ -3238,6 +3237,7 @@ mod no_learn_probes {
         assert_eq!(a.tried_direct_edges, b.tried_direct_edges, "tried_direct_edges");
         assert_eq!(a.conflict_rows, b.conflict_rows, "conflict_rows");
         assert_eq!(a.conflicted_bindings, b.conflicted_bindings, "conflicted_bindings");
+        assert!(a.pruning_state_eq(b), "pruning_state_eq");
         assert_eq!(serde_json::to_value(&a.verified_paths).unwrap(), serde_json::to_value(&b.verified_paths).unwrap(), "verified_paths");
         assert_eq!(a.verified_sigs, b.verified_sigs, "verified_sigs");
         assert_eq!(a.verified_sig_origins, b.verified_sig_origins, "verified_sig_origins");
@@ -4535,8 +4535,9 @@ mod no_learn_probes {
         let mut opening = blocks::Opening::empty_static();
         opening.coords.insert("圆".into(), vec![(shared_slot, X)]);
 
-        // Part A: unrelated same-row split ("圆盒") wakes Cand 1 waiting on "亮" (at=1),
-        // re-check fails -> reverts Pending, subgoals_satisfied == 0, split node enters Round 2!
+        // Part A: unrelated different-token same-row split ("圆盒" at=0) must NOT falsely wake
+        // or satisfy Cand 1 waiting on "亮" (at=1) (R5: "至多唤醒，不标记完成", B62 token-span guard),
+        // while the split node still enters Round 2!
         let mut d_a = empty_dual();
         d_a.m1.insert((1, 2), [scale3(X, 4.0), [0.; 3], [0.; 3]]); // R -> 踏
         d_a.m1.insert((1, 4), [scale3(Y, 3.0), [0.; 3], [0.; 3]]); // R -> 圆
@@ -4569,7 +4570,8 @@ mod no_learn_probes {
         )?;
         let wba = &rep_a.workbench;
         assert!(wba.reread_split_nodes > 0 && wba.subgoals_created >= 1);
-        assert!(wba.subgoals_woken >= 1 && wba.wakeups_triggered >= 1, "{:?}", wba.subgoals);
+        assert_eq!(wba.subgoals_woken, 0, "unrelated different-token split must not wake: {:?}", wba.subgoals);
+        assert_eq!(wba.wakeups_triggered, 0, "{:?}", wba.subgoals);
         assert_eq!(wba.subgoals_satisfied, 0, "unrelated split must NOT satisfy subgoal: {:?}", wba.subgoals);
         assert_eq!(wba.subgoals[0].status, explore::SubGoalStatus::Pending);
         let split_id = wba
@@ -4579,6 +4581,42 @@ mod no_learn_probes {
             .unwrap()
             .id;
         assert!(rep_a.rounds.len() >= 2 && rep_a.rounds[1].entered_relation_ids.contains(&split_id));
+
+        // Part A2: unrelated-slot split on the SAME target token ("圆盒" at=0) DOES wake the
+        // waiting edge (`subgoals_woken >= 1`), fails re-check, keeps `subgoals_satisfied == 0`,
+        // and reverts `Woken -> Pending`.
+        let mut opening_a2 = blocks::Opening::empty_static();
+        opening_a2.coords.insert("圆".into(), vec![(shared_slot + 1, Y)]);
+        let atoms_a2 = [
+            Atom { row: None, at: 0, slot: 10_000, channel: 1, vector: X },    // 0: 踏
+            Atom { row: Some(0), at: 0, slot: 10_001, channel: 2, vector: X }, // 1: 踏
+            Atom { row: Some(2), at: 0, slot: 10_002, channel: 3, vector: X }, // 2: 圆盒 (target at=0)
+            Atom { row: Some(1), at: 0, slot: 10_003, channel: 4, vector: Y }, // 3: dormant 圆
+        ];
+        let mut d_a2 = empty_dual();
+        d_a2.m1.insert((1, 2), [scale3(X, 2.0), [0.; 3], [0.; 3]]);
+        d_a2.m2.insert((2, 3), [scale3(X, 2.0), [0.; 3], [0.; 3]]);
+        d_a2.m2.insert((4, 3), [[0.; 3], scale3(X, 2.0), [0.; 3]]);
+        let (ta2, ra2, ca2, mut ga2, qea2, ma2, qa2, sa2) = static_fixture(
+            &["踏响。", "圆池。", "圆盒亮。"],
+            "踏？",
+            &["圆盒"],
+            &d_a2,
+            Some(&opening_a2),
+            &atoms_a2,
+            true,
+        )?;
+        ga2.rows[0][0].grounded.push((shared_slot, X));
+        ga2.rows[0][qea2 + 1].grounded.push((shared_slot, X));
+        let mut sta2 = reread::Stats::default();
+        let (_, rep_a2, _) = explore::run_exploration_with_budget(
+            &ca2, &ra2, &ta2, "踏？", &ga2, Some(&opening_a2), &base_a, &qa2, &sa2, &base_a,
+            &atoms_a2, &[false; 3], &ma2, &bank, 4, false, &mut sta2,
+        )?;
+        let wba2 = &rep_a2.workbench;
+        assert!(wba2.subgoals_woken >= 1 && wba2.wakeups_triggered >= 1, "{:?}", wba2.subgoals);
+        assert_eq!(wba2.subgoals_satisfied, 0, "unrelated-slot same-token split must NOT satisfy: {:?}", wba2.subgoals);
+        assert_eq!(wba2.subgoals[0].status, explore::SubGoalStatus::Pending);
 
         // Part B: ZERO Candidate 2! Active sub-goal solver finds room-adjacent dormant "圆",
         // probes row 2, splits "圆盒" -> wakes waiting edge -> Verified -> Satisfied!

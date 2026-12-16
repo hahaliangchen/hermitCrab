@@ -772,9 +772,9 @@ impl RelationWorkbench {
         root_id: usize,
         root: Atom,
         first_weight: f64,
-    ) {
+    ) -> bool {
         if first_weight <= 0.0 {
-            return;
+            return false;
         }
         if let Some(v) = self.nodes.get_mut(via_node_id) {
             if matches!(v.source, RelationSource::Original | RelationSource::RereadSplit)
@@ -785,8 +785,10 @@ impl RelationWorkbench {
                 v.premise_root_id = Some(root_id);
                 v.premise_root = Some(root);
                 v.premise_weight = first_weight;
+                return true;
             }
         }
+        false
     }
 
     /// Inject a newly uncovered reread-split 3D atom directly into the dynamic workbench so it
@@ -1310,18 +1312,24 @@ impl RelationWorkbench {
             .any(|sg| sg.status == SubGoalStatus::Pending && sg.active_probe_attempts == 0)
     }
 
-    /// Active sub-goal row priorities for the next round's candidate selection (purely structural).
-    pub(in super::super) fn active_subgoal_rows(&self) -> BTreeSet<usize> {
+    /// Exact waiting edges whose `PremiseSubGoal` is currently `Woken` (B62: never hoist an
+    /// entire row just because a `Pending` dead edge targets that row).
+    pub(in super::super) fn woken_subgoal_edges(&self) -> BTreeSet<EdgeKey> {
         self.subgoals
             .iter()
-            .filter(|sg| sg.status != SubGoalStatus::Satisfied)
-            .map(|sg| sg.needed_row)
+            .filter(|sg| sg.status == SubGoalStatus::Woken)
+            .map(|sg| sg.waiting_edge)
             .collect()
     }
 
-    /// Check newly arrived workbench nodes (either newly verified relations or newly injected
-    /// reread-split atoms) against all `Pending` `PremiseSubGoal`s, transitioning matches to
-    /// `Woken` (NOT `Satisfied`!) and returning every suspended edge to re-evaluate!
+    /// Check newly arrived workbench nodes against all `Pending` `PremiseSubGoal`s, transitioning
+    /// matches to `Woken` (NOT `Satisfied`!) and returning every suspended edge to re-evaluate.
+    /// B62: Only wake a sub-goal when the node can actually alter its missing guard:
+    /// 1) a `RereadSplit` atom on `(sg.needed_row, sg.needed_at)` or `(sg.anchor_row, sg.anchor_at)`
+    ///    (matching `spans_overlap` in `reread::relations`, including question `anchor_at` when
+    ///    `!hop1_verified`), or
+    /// 2) `w_via` itself becoming a verified premise for `w_root` while `!sg.hop1_verified`.
+    /// Unrelated `DerivedRelation` / `ConvergentHigher` nodes never wake an existing waiting edge.
     pub(in super::super) fn wake_subgoals_on_new_nodes(
         &mut self,
         round: usize,
@@ -1329,29 +1337,41 @@ impl RelationWorkbench {
     ) -> Vec<EdgeKey> {
         let mut woken_edges = Vec::new();
         for &nid in new_node_ids {
-            let Some(node) = self.nodes.get(nid) else {
-                continue;
+            let (n_row_opt, n_at, n_source, n_is_verified_premise, n_premise_root_id) = {
+                let Some(node) = self.nodes.get(nid) else {
+                    continue;
+                };
+                (
+                    node.atom.row,
+                    node.atom.at,
+                    node.source,
+                    self.is_verified_premise(nid),
+                    node.premise_root_id,
+                )
             };
-            let Some(n_row) = node.atom.row else {
-                continue;
-            };
-            let n_slot = node.atom.slot;
             for sg in &mut self.subgoals {
                 if sg.status != SubGoalStatus::Pending || sg.tried_triggers.contains(&nid) {
                     continue;
                 }
-                let (w_root, w_via, _w_port, w_tgt) = sg.waiting_edge;
+                let (w_root, w_via, _w_port, _w_tgt) = sg.waiting_edge;
                 if nid == w_root {
                     continue;
                 }
-                let matches_gap = n_row == sg.needed_row
-                    || n_slot == sg.needed_slot
-                    || (sg.anchor_row == Some(n_row) && node.source == RelationSource::RereadSplit)
-                    || (node.source == RelationSource::DerivedRelation
-                        && (n_row == sg.needed_row
-                            || node.premises.contains(&w_via)
-                            || node.premises.contains(&w_tgt)));
-                if matches_gap {
+                let is_split_on_gap = n_source == RelationSource::RereadSplit
+                    && match n_row_opt {
+                        Some(n_row) => {
+                            (n_row == sg.needed_row && n_at == sg.needed_at)
+                                || (sg.anchor_row == Some(n_row) && n_at == sg.anchor_at)
+                        }
+                        None => {
+                            !sg.hop1_verified && sg.anchor_row.is_none() && n_at == sg.anchor_at
+                        }
+                    };
+                let via_just_verified = !sg.hop1_verified
+                    && nid == w_via
+                    && n_is_verified_premise
+                    && n_premise_root_id == Some(w_root);
+                if is_split_on_gap || via_just_verified {
                     sg.status = SubGoalStatus::Woken;
                     sg.woken_by_node = Some(nid);
                     sg.woken_round = Some(round);

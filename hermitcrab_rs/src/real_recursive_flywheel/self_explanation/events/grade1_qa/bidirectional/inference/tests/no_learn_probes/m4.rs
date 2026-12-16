@@ -505,3 +505,183 @@ fn b55_b56_b58_static_guards() -> Result<()> {
     assert_eq!(rep_55.verified_paths[0].target_id, 3);
     Ok(())
 }
+
+#[test]
+fn b62_wakeup_and_dedup_guards() -> Result<()> {
+    // 1. Workbench unit guard: `DerivedRelation` on `needed_row` / sharing `w_via` must NOT wake
+    //    a `Pending` subgoal; only `RereadSplit` on gap/anchor row or `w_via` itself becoming a
+    //    verified premise for `w_root` while `!hop1_verified` may wake it.
+    let root0 = Atom { row: None, at: 0, slot: 10_900, channel: 1, vector: X };
+    let root1 = Atom { row: None, at: 1, slot: 10_901, channel: 2, vector: Y };
+    let via = Atom { row: Some(0), at: 0, slot: 10_902, channel: 3, vector: X };
+    let tgt = Atom { row: Some(1), at: 0, slot: 10_903, channel: 4, vector: X };
+    let other = Atom { row: Some(1), at: 1, slot: 10_904, channel: 5, vector: X };
+    let mut wb = explore::RelationWorkbench::from_initial_atoms(&[root0, root1, via, tgt, other]);
+    let wait_r0: explore::EdgeKey = (0, 2, None, 3);
+    let wait_r1: explore::EdgeKey = (1, 2, None, 3);
+    wb.register_subgoal(1, wait_r0, 0, via.slot, 0, None, root0.slot, 0, false);
+    wb.register_subgoal(1, wait_r1, 0, via.slot, 0, None, root1.slot, 1, false);
+    assert!(wb.woken_subgoal_edges().is_empty(), "Pending subgoals must not be hoisted as woken");
+
+    // Unrelated DerivedRelation touching `via` and landing on row 1 must NOT wake either subgoal.
+    let deriv_id = wb.record_verified_derivation(
+        1, 0, root0, 2, None, None, via, 4, other, true, X, 1.0, "d".into(),
+    );
+    assert!(wb.wake_subgoals_on_new_nodes(1, &[deriv_id]).is_empty());
+
+    // Promoting `via` for `root0` returns true once and wakes ONLY `wait_r0` (not `wait_r1`).
+    assert!(wb.promote_via_premise(2, 0, root0, 1.0));
+    assert!(!wb.promote_via_premise(2, 0, root0, 1.0));
+    let woken = wb.wake_subgoals_on_new_nodes(1, &[2]);
+    assert_eq!(woken, vec![wait_r0]);
+    assert_eq!(wb.woken_subgoal_edges(), BTreeSet::from([wait_r0]));
+
+    // After reverting `wait_r0` to Pending with `hop1_verified = true`, a new DerivedRelation or
+    // re-passing `via` must NOT wake it, whereas a `RereadSplit` on row 1 DOES wake it once.
+    wb.register_subgoal(2, wait_r0, 1, tgt.slot, 0, Some(0), via.slot, 0, true);
+    assert!(wb.woken_subgoal_edges().is_empty());
+    assert!(wb.wake_subgoals_on_new_nodes(2, &[2, deriv_id]).is_empty());
+    let split_other_row = wb
+        .inject_reread_split_atom(2, Some(2), 0, 3, 0, 10_903, 0, 4, X)
+        .unwrap();
+    assert!(
+        wb.wake_subgoals_on_new_nodes(2, &[split_other_row]).is_empty(),
+        "RereadSplit on unrelated row sharing only slot must not wake hop2 gap"
+    );
+    let split_other_token = wb
+        .inject_reread_split_atom(2, Some(1), 3, 6, 1, 10_950, 0, 6, X)
+        .unwrap();
+    assert!(
+        wb.wake_subgoals_on_new_nodes(2, &[split_other_token]).is_empty(),
+        "RereadSplit on same row at a different token offset must not wake hop2 gap"
+    );
+    let split_gap_row = wb
+        .inject_reread_split_atom(2, Some(1), 0, 3, 0, 10_950, 0, 6, X)
+        .unwrap();
+    assert_eq!(wb.wake_subgoals_on_new_nodes(2, &[split_gap_row]), vec![wait_r0]);
+    assert!(wb.wake_subgoals_on_new_nodes(3, &[split_gap_row]).is_empty());
+
+    // 2. End-to-end static guard: a suspended edge on row 1 stays suspended (0 wakeups, 1 visit)
+    //    when a sibling DerivedRelation is verified on the same row and `via`.
+    let mut d = empty_dual();
+    d.m1.insert((1, 2), [scale3(X, 6.0), [0.; 3], [0.; 3]]);
+    d.m2.insert((2, 3), [scale3(X, 5.0), [0.; 3], [0.; 3]]); // succeeds -> DerivedRelation on row 1
+    d.m2.insert((2, 4), [scale3(X, 4.0), [0.; 3], [0.; 3]]); // lacks hop2 -> Insufficient
+    let atoms = [
+        Atom { row: None, at: 0, slot: 10_910, channel: 1, vector: X },    // 根
+        Atom { row: Some(0), at: 0, slot: 10_911, channel: 2, vector: X }, // 甲
+        Atom { row: Some(1), at: 0, slot: 10_912, channel: 3, vector: X }, // 乙 (linked)
+        Atom { row: Some(1), at: 1, slot: 10_913, channel: 4, vector: X }, // 丙 (unlinked)
+    ];
+    let (tx, rd, cy, mut g, qe, mm, qv, sv) =
+        static_fixture(&["甲起。", "乙丙。"], "根？", &[], &d, None, &atoms, true)?;
+    g.rows[0][0].grounded.push((10_920, X));
+    g.rows[0][qe + 1].grounded.extend([(10_920, X), (10_921, X)]);
+    g.rows[1][qe + 1].grounded.push((10_921, X));
+    let mut rs = reread::Stats::default();
+    let (_, rep, _) = explore::run_exploration_with_budget(
+        &cy, &rd, &tx, "根？", &g, None, &[0.2, 0.2], &qv, &sv, &[0.2, 0.2],
+        &atoms, &[false, false], &mm, &Bank::default(), 6, false, &mut rs,
+    )?;
+    assert_eq!(rep.verified_paths.len(), 1);
+    assert_eq!(rep.workbench.wakeups_triggered, 0, "sibling DerivedRelation caused false wakeup: {:?}", rep.workbench.subgoals);
+    let dead_visits = rep
+        .rounds
+        .iter()
+        .flat_map(|r| &r.visits)
+        .filter(|v| v.visited_row == 1 && v.visited_at == 1)
+        .count();
+    assert_eq!(dead_visits, 1, "unlinked dead edge must not be re-visited across rounds");
+
+    // 3. Cross-round PV# RootTarget guard: conflict on target token's first slot prunes an
+    //    alternate slot arriving on the same token (when PV# is grounded on that token) with 0
+    //    extra visits while propagating `conflicted_bindings` for the alternate slot too.
+    let pv_slot = blocks::FRONTIER_GROUND_BASE + 930;
+    let mut opening = blocks::Opening::empty_static();
+    let pv_room = static_qk_room("PV#0", &[("根", X), ("甲", X), ("反", scale3(X, -1.0))]);
+    opening.qk_rooms.push((pv_slot, pv_room));
+    opening.meta.insert(
+        pv_slot,
+        blocks::RoomInfo {
+            slot: pv_slot,
+            label: "PV#0".into(),
+            dim: "3x6·斥QK".into(),
+            members: vec!["根".into(), "甲".into(), "反".into()],
+        },
+    );
+    let mut dp = empty_dual();
+    dp.m1.insert((1, 2), [scale3(X, 6.0), [0.; 3], [0.; 3]]);
+    dp.m2.insert((2, 3), [scale3(X, 8.0), [0.; 3], [0.; 3]]);
+    dp.m2.insert((2, 4), [scale3(X, 7.0), [0.; 3], [0.; 3]]);
+    let atoms_pv = [
+        Atom { row: None, at: 0, slot: 10_940, channel: 1, vector: X },    // 根
+        Atom { row: Some(0), at: 0, slot: 10_941, channel: 2, vector: X }, // 甲
+        Atom { row: Some(1), at: 0, slot: 10_942, channel: 3, vector: X }, // 反 (slot A)
+    ];
+    let (txp, rdp, cyp, mut gp, qep, _mmp, qvp, svp) =
+        static_fixture(&["甲起。", "反。"], "根？", &[], &dp, Some(&opening), &atoms_pv, true)?;
+    gp.rows[0][0].grounded.push((pv_slot, X));
+    gp.rows[0][qep + 1].grounded.push((pv_slot, X));
+    gp.rows[1][qep + 1].grounded.push((pv_slot, scale3(X, -1.0)));
+    let mut st_pv = explore::start_exploration(
+        &dp, &gp, &[0.2, 0.2], &qvp, &svp, &atoms_pv, &Bank::default(),
+    );
+    explore::resume_exploration(
+        &mut st_pv, &cyp, &rdp, &txp, "根？", &gp, Some(&opening), &[0.2, 0.2], 1, &mut rs,
+    )?;
+    assert_eq!(st_pv.rounds.len(), 1);
+    assert_eq!(st_pv.rounds[0].conflicts, 1);
+    // Inject alternate slot B (`10_943`, channel 4) on the exact same conflicted token `(1, 0)`.
+    let alt_id = st_pv
+        .wb
+        .inject_reread_split_atom(1, Some(1), 0, 3, 0, 10_943, 0, 4, X)
+        .unwrap();
+    st_pv.ss_work[1].push(4, X);
+    st_pv.reactivate_for_new_evidence();
+    let _ = alt_id;
+    explore::resume_exploration(
+        &mut st_pv, &cyp, &rdp, &txp, "根？", &gp, Some(&opening), &[0.2, 0.2], 1, &mut rs,
+    )?;
+    let r2_visits: usize = st_pv.rounds.iter().skip(1).map(|r| r.visits.len()).sum();
+    assert_eq!(r2_visits, 0, "alternate slot on PV#-conflicted token must be pruned: {:?}", st_pv.rounds);
+    assert!(
+        st_pv.conflicted_bindings.iter().any(|&(_, _, tr, ta, ts, _, _)| tr == 1 && ta == 0 && ts == 10_943),
+        "pruned alternate slot must still populate conflicted_bindings: {:?}",
+        st_pv.conflicted_bindings
+    );
+
+    // 4. Reverse-edge demotion guard: `B -> A` is deferred behind fresh `A -> C` even when heavier.
+    let mut dr = empty_dual();
+    dr.m1.insert((1, 2), [scale3(X, 10.0), [0.; 3], [0.; 3]]); // 根 -> 甲(row 0)
+    dr.m1.insert((1, 3), [scale3(X, 9.0), [0.; 3], [0.; 3]]);  // 根 -> 乙(row 1)
+    dr.m1.insert((1, 4), [scale3(X, 5.0), [0.; 3], [0.; 3]]);  // 根 -> 丙(row 2)
+    dr.m2.insert((2, 3), [scale3(X, 10.0), [0.; 3], [0.; 3]]);     // 甲 -> 乙 (heaviest)
+    dr.m2_bwd.insert((3, 2), [scale3(X, 9.0), [0.; 3], [0.; 3]]);  // 乙 -> 甲 (reverse, heavier than 丙 -> 丁)
+    dr.m2.insert((4, 5), [scale3(X, 5.0), [0.; 3], [0.; 3]]);      // 丙 -> 丁 (fresh)
+    let atoms_r = [
+        Atom { row: None, at: 0, slot: 10_960, channel: 1, vector: X },    // 根
+        Atom { row: Some(0), at: 0, slot: 10_961, channel: 2, vector: X }, // 甲
+        Atom { row: Some(1), at: 0, slot: 10_962, channel: 3, vector: X }, // 乙
+        Atom { row: Some(2), at: 0, slot: 10_963, channel: 4, vector: X }, // 丙
+        Atom { row: Some(3), at: 0, slot: 10_964, channel: 5, vector: X }, // 丁
+    ];
+    let (txr, rdr, cyr, gr, _qer, mmr, qvr, svr) =
+        static_fixture(&["甲。", "乙。", "丙。", "丁。"], "根？", &[], &dr, None, &atoms_r, true)?;
+    let (_, rep_r, _) = explore::run_exploration_with_budget(
+        &cyr, &rdr, &txr, "根？", &gr, None, &[0.2; 4], &qvr, &svr, &[0.2; 4],
+        &atoms_r, &[false; 4], &mmr, &Bank::default(), 1, false, &mut rs,
+    )?;
+    let order: Vec<(usize, usize)> = rep_r.rounds[0]
+        .visits
+        .iter()
+        .map(|v| (v.via_row, v.visited_row))
+        .collect();
+    let pos_fwd = order.iter().position(|&p| p == (0, 1)).expect("A->B");
+    let pos_fresh = order.iter().position(|&p| p == (2, 3)).expect("C->D");
+    let pos_rev = order.iter().position(|&p| p == (1, 0)).expect("B->A");
+    assert!(
+        pos_fwd < pos_fresh && pos_fresh < pos_rev,
+        "reverse B->A must be deferred behind fresh C->D: order={order:?}"
+    );
+    Ok(())
+}
