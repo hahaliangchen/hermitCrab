@@ -16,6 +16,7 @@ mod dialogue_memory_v2;
 mod dialogue_teacher;
 mod domain_mining;
 mod engine;
+mod hermitcrab_model;
 mod hermitcrab_v3_unified;
 mod hierarchy_cot_sim;
 mod hippocampus;

@@ -104,8 +104,11 @@ impl HippocampusV2 {
     /// 2. 写入稀疏精确死记库并纯 LCS 提炼句式骨架；
     /// 3. 联合训练 64 维双向类 BERT 编码器的裁剪点位头与换位检测头。
     pub fn train_foundation(&mut self, sentences: &[String], epochs: usize) -> TrainReport {
-        // 1. 纯无监督统计自举分词边界（零外部词典）
-        let bootstrapper = UnsupervisedBootstrapper::fit(sentences, self.cfg.bootstrap_cfg.clone());
+        // 1. 纯无监督统计自举分词边界（零外部词典；若已通过 train_segmentation_standalone 预建自举器则直接复用其开放词表统计！）
+        let bootstrapper = match self.bootstrapper.take() {
+            Some(b) => b,
+            None => UnsupervisedBootstrapper::fit(sentences, self.cfg.bootstrap_cfg.clone()),
+        };
         let mut prepared: Vec<(String, Vec<String>, Vec<bool>)> = Vec::with_capacity(sentences.len());
 
         for sent in sentences {
