@@ -2541,8 +2541,18 @@ mod tests {
             hcfg.encoder_cfg.attn_mode = AttentionMode::SparseReLuSq;
             hcfg.encoder_cfg.seed = seed;
             let mut hippo = HippocampusV2::new(hcfg);
-            let _ = hippo.train_foundation(&hippo_train, 20);
-            // Stage 3 切词支持（0-bit 追加，与 plan_a_exp 一致）
+            let _ = hippo.train_foundation(&hippo_train, 12);
+            // 独立精准分词强化（自然语料频次 + 截断前缀一致增强，零外部词典！）
+            let mut seg_corpus = hippo_train.clone();
+            for p in &s3_paras {
+                for part in p.split('。') {
+                    let t = part.trim();
+                    if t.chars().count() >= 4 {
+                        seg_corpus.push(format!("{}。", t));
+                    }
+                }
+            }
+            let seg_acc = hippo.train_segmentation_standalone(&seg_corpus, 24);
             for p in &s3_paras {
                 for part in p.split('。') {
                     let t = part.trim();
@@ -2551,6 +2561,7 @@ mod tests {
                     }
                 }
             }
+            let _ = seg_acc;
 
             let s1_tok: Vec<Vec<String>> = s1_raw.iter().map(|s| tokenize_content(&hippo, s)).collect();
             let s2_tok: Vec<Vec<String>> = s2_raw.iter().map(|s| tokenize_content(&hippo, s)).collect();
@@ -2914,110 +2925,229 @@ mod tests {
             }
 
             // =================================================================
-            // 模式 C：局部 3D 星座房群（每间独立 3D 星座房容量上限 ~36 星，遇超载或无共现自动开新星系房，
-            //        严格 0-bit 保护旧房，验证「单空间 481 星拥挤崩溃 vs 寄居蟹分房多星系」！）
+            // 模式 C：寄居蟹局部 3D 星座房群（V 型冲突 0-bit 回滚分房 + R_0 冲突按需提拔 + 精准海马体分词）
             // =================================================================
             {
-                let s1_f: Vec<Vec<String>> = s1_tok
-                    .iter()
-                    .map(|s| strip_r0_with_deficit(s, &r0_vocab, &b_map))
-                    .collect();
-                let s2_f: Vec<Vec<String>> = s2_tok
-                    .iter()
-                    .map(|s| strip_r0_with_deficit(s, &r0_vocab, &b_map))
-                    .collect();
-                let s3_f: Vec<Vec<String>> = s3_tok
-                    .iter()
-                    .map(|s| strip_r0_with_deficit(s, &r0_vocab, &b_map))
-                    .collect();
-
                 struct GalaxyRoom {
                     gal: FastGalaxy3D,
+                    raw_sents: Vec<Vec<String>>,
                     sents: Vec<Vec<String>>,
+                    promoted_r0: FxHashSet<String>,
                     vocab: FxHashSet<String>,
                 }
+
+                let filter_room_r0 = |raw: &[String],
+                                      r0: &FxHashSet<String>,
+                                      bm: &FxHashMap<String, f64>,
+                                      promoted: &FxHashSet<String>|
+                 -> Vec<String> {
+                    if r0.is_empty() {
+                        return raw.to_vec();
+                    }
+                    let mut eff_r0 = FxHashSet::default();
+                    for w in r0 {
+                        if !promoted.contains(w) {
+                            eff_r0.insert(w.clone());
+                        }
+                    }
+                    strip_r0_with_deficit(raw, &eff_r0, bm)
+                };
+
+                let room_full_recall_ok = |gal: &FastGalaxy3D, sents: &[Vec<String>]| -> bool {
+                    for s in sents {
+                        if s.len() < 2 {
+                            continue;
+                        }
+                        let ids: Vec<usize> = s
+                            .iter()
+                            .filter_map(|w| gal.id_of.get(w).copied())
+                            .collect();
+                        if ids.len() != s.len() {
+                            return false;
+                        }
+                        let pref = &ids[..ids.len() - 1];
+                        let tail_id = *ids.last().unwrap();
+                        if pref.len() >= 2 && gal.trajectory_min_act_ids(pref) <= 0.0 {
+                            return false;
+                        }
+                        let hits = gal.query_local_ids(pref);
+                        if hits.first().map(|h| h.0) != Some(tail_id) {
+                            return false;
+                        }
+                    }
+                    true
+                };
 
                 let t0 = std::time::Instant::now();
                 let mut rooms: Vec<GalaxyRoom> = Vec::new();
                 let mut word_to_rooms: FxHashMap<String, Vec<usize>> = FxHashMap::default();
                 let max_room_stars = 36usize;
+                let mut v_splits = 0usize;
+                let mut r0_promos = 0usize;
 
-                let ingest_stage_rooms = |rooms: &mut Vec<GalaxyRoom>,
-                                          word_to_rooms: &mut FxHashMap<String, Vec<usize>>,
-                                          batch: &[Vec<String>],
-                                          seed_base: u64| {
+                let mut ingest_stage_rooms = |rooms: &mut Vec<GalaxyRoom>,
+                                              word_to_rooms: &mut FxHashMap<String, Vec<usize>>,
+                                              raw_batch: &[Vec<String>],
+                                              seed_base: u64| {
                     let start_room_idx = rooms.len();
-                    // 将本阶段句子按词汇重叠贪心聚成若干 <= max_room_stars 的局部星系簇（新阶段不改已冻结旧房 1 比特！）
-                    let mut clusters: Vec<(Vec<Vec<String>>, FxHashSet<String>)> = Vec::new();
-                    for s in batch {
-                        if s.len() < 2 {
+                    for raw_s in raw_batch {
+                        if raw_s.len() < 2 {
                             continue;
                         }
-                        let s_set: FxHashSet<String> = s.iter().cloned().collect();
-                        let mut best_c: Option<(usize, usize)> = None;
-                        for (ci, (_, cv)) in clusters.iter().enumerate() {
-                            let ov = s_set.iter().filter(|w| cv.contains(*w)).count();
-                            let union_sz = cv.len() + s_set.len() - ov;
-                            if ov >= 1 && union_sz <= max_room_stars {
-                                if best_c.map(|(_, bo)| ov > bo).unwrap_or(true) {
-                                    best_c = Some((ci, ov));
+                        let empty_promo = FxHashSet::default();
+                        let base_eff = filter_room_r0(raw_s, &r0_vocab, &b_map, &empty_promo);
+                        if base_eff.len() < 2 {
+                            continue;
+                        }
+                        let base_set: FxHashSet<&str> =
+                            base_eff.iter().map(|w| w.as_str()).collect();
+
+                        // 排序候选本阶段房（优先内容词重叠最多的同类房，绝不修改已冻结旧阶段房 1 比特！）
+                        let mut cands: Vec<(usize, usize)> = Vec::new();
+                        for rid in start_room_idx..rooms.len() {
+                            let rm = &rooms[rid];
+                            let ov = base_set
+                                .iter()
+                                .filter(|&&w| rm.vocab.contains(w))
+                                .count();
+                            let union_est = rm.vocab.len() + base_set.len() - ov;
+                            if union_est <= max_room_stars && (ov >= 1 || rm.sents.len() <= 2) {
+                                cands.push((ov, rid));
+                            }
+                        }
+                        cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+                        let mut placed = false;
+                        // 仅试最多 3 个最相近候选房，避免 O(R) 扫描
+                        for &(_, rid) in cands.iter().take(3) {
+                            let rm = &rooms[rid];
+                            let mut trial_promo = rm.promoted_r0.clone();
+                            let cand_eff_cur =
+                                filter_room_r0(raw_s, &r0_vocab, &b_map, &trial_promo);
+
+                            // 若剥离 R_0 后与房内已有句发生前缀碰撞/重句碰撞，先尝试 R_0 对称差按需提拔（拯救「被/掌柜/水手/没有」，放过遍在「了」！）
+                            let mut colliding_raw: Option<&Vec<String>> = None;
+                            for (idx, old_eff) in rm.sents.iter().enumerate() {
+                                let same_or_prefix = old_eff == &cand_eff_cur
+                                    || (old_eff.len() == cand_eff_cur.len()
+                                        && old_eff.len() >= 2
+                                        && old_eff[..old_eff.len() - 1]
+                                            == cand_eff_cur[..cand_eff_cur.len() - 1]
+                                        && old_eff.last() != cand_eff_cur.last());
+                                if same_or_prefix && rm.raw_sents[idx] != *raw_s {
+                                    colliding_raw = Some(&rm.raw_sents[idx]);
+                                    break;
                                 }
                             }
-                        }
-                        if let Some((ci, _)) = best_c {
-                            clusters[ci].0.push(s.clone());
-                            clusters[ci].1.extend(s_set);
-                        } else {
-                            // 若单句无重叠且已有未满小簇，先独立成簇保持纯洁性；仅在同簇 <= max_room_stars 时合并
-                            clusters.push((vec![s.clone()], s_set));
-                        }
-                    }
-                    // 把只有 1 句的散落小簇按总星数 <= max_room_stars 适度合并（保持每间房 15~36 星，避免上百间 1 句碎房）
-                    let mut packed: Vec<(Vec<Vec<String>>, FxHashSet<String>)> = Vec::new();
-                    for (cs, cv) in clusters {
-                        if cs.len() == 1 {
-                            if let Some((ps, pv)) = packed
-                                .iter_mut()
-                                .find(|(_, pv)| pv.len() + cv.len() <= max_room_stars)
-                            {
-                                ps.extend(cs);
-                                pv.extend(cv);
+                            let mut promoted_any = false;
+                            if let Some(old_raw) = colliding_raw {
+                                let set_a: FxHashSet<&str> =
+                                    raw_s.iter().map(|s| s.as_str()).collect();
+                                let set_b: FxHashSet<&str> =
+                                    old_raw.iter().map(|s| s.as_str()).collect();
+                                let mut diff_r0: Vec<&str> = set_a
+                                    .symmetric_difference(&set_b)
+                                    .copied()
+                                    .filter(|&w| r0_vocab.contains(w) && !trial_promo.contains(w))
+                                    .collect();
+                                diff_r0.sort_by(|a, b| {
+                                    let ba = b_map.get(*a).copied().unwrap_or(0.0);
+                                    let bb = b_map.get(*b).copied().unwrap_or(0.0);
+                                    ba.total_cmp(&bb).then_with(|| a.cmp(b))
+                                });
+                                for w in diff_r0.into_iter().take(2) {
+                                    // 仅提拔并非房内每句都出现的区分词
+                                    let in_all = rm
+                                        .raw_sents
+                                        .iter()
+                                        .all(|rs| rs.iter().any(|t| t == w))
+                                        && raw_s.iter().any(|t| t == w);
+                                    if !in_all {
+                                        trial_promo.insert(w.to_string());
+                                        promoted_any = true;
+                                    }
+                                }
+                            }
+
+                            let mut trial_raw = rm.raw_sents.clone();
+                            trial_raw.push(raw_s.clone());
+                            let trial_sents: Vec<Vec<String>> = trial_raw
+                                .iter()
+                                .map(|rs| filter_room_r0(rs, &r0_vocab, &b_map, &trial_promo))
+                                .collect();
+                            let mut trial_vocab: FxHashSet<String> = FxHashSet::default();
+                            for ts in &trial_sents {
+                                for w in ts {
+                                    trial_vocab.insert(w.clone());
+                                }
+                            }
+                            if trial_vocab.len() > max_room_stars {
                                 continue;
                             }
+
+                            // V 型冲突刹车试合：必须保证旧句 + 新句全链 100% 无损召回；否则 0-bit 回滚老房！
+                            let mut trial_gal =
+                                FastGalaxy3D::new(seed_base.wrapping_add(rid as u64 * 131));
+                            trial_gal.fit_batch(&trial_sents, 240, [0.0, 0.0, 0.0]);
+                            if room_full_recall_ok(&trial_gal, &trial_sents) {
+                                if promoted_any {
+                                    r0_promos += 1;
+                                }
+                                rooms[rid] = GalaxyRoom {
+                                    gal: trial_gal,
+                                    raw_sents: trial_raw,
+                                    sents: trial_sents,
+                                    promoted_r0: trial_promo,
+                                    vocab: trial_vocab,
+                                };
+                                placed = true;
+                                break;
+                            } else {
+                                v_splits += 1;
+                            }
                         }
-                        packed.push((cs, cv));
+
+                        if !placed {
+                            // 回滚保护已有房，开新局部 3D 星座房
+                            let rid = rooms.len();
+                            let init_promo = FxHashSet::default();
+                            let eff = filter_room_r0(raw_s, &r0_vocab, &b_map, &init_promo);
+                            let vocab: FxHashSet<String> = eff.iter().cloned().collect();
+                            let mut gal =
+                                FastGalaxy3D::new(seed_base.wrapping_add(rid as u64 * 131));
+                            let sents = vec![eff];
+                            gal.fit_batch(&sents, 200, [0.0, 0.0, 0.0]);
+                            rooms.push(GalaxyRoom {
+                                gal,
+                                raw_sents: vec![raw_s.clone()],
+                                sents,
+                                promoted_r0: init_promo,
+                                vocab,
+                            });
+                        }
                     }
 
-                    for (k, (cs, cv)) in packed.into_iter().enumerate() {
-                        let rid = start_room_idx + k;
-                        let mut gal = FastGalaxy3D::new(seed_base.wrapping_add(rid as u64 * 131));
-                        gal.fit_batch(&cs, 280, [0.0, 0.0, 0.0]);
-                        gal.freeze_all();
-                        for name in &gal.names {
-                            word_to_rooms.entry(name.clone()).or_default().push(rid);
+                    // 本阶段全部房训完冻结 0-bit 并注册词倒排索引
+                    for rid in start_room_idx..rooms.len() {
+                        rooms[rid].gal.freeze_all();
+                        for w in &rooms[rid].vocab {
+                            word_to_rooms.entry(w.clone()).or_default().push(rid);
                         }
-                        rooms.push(GalaxyRoom {
-                            gal,
-                            sents: cs,
-                            vocab: cv,
-                        });
                     }
                 };
 
-                ingest_stage_rooms(&mut rooms, &mut word_to_rooms, &s1_f, seed);
-                let s1_rcnt = rooms.len();
+                ingest_stage_rooms(&mut rooms, &mut word_to_rooms, &s1_tok, seed);
                 let s1_snaps: Vec<_> = rooms.iter().map(|r| r.gal.snapshot_bits()).collect();
 
-                ingest_stage_rooms(&mut rooms, &mut word_to_rooms, &s2_f, seed + 1000);
+                ingest_stage_rooms(&mut rooms, &mut word_to_rooms, &s2_tok, seed + 1000);
                 let s1_mut: usize = s1_snaps
                     .iter()
                     .enumerate()
                     .map(|(i, sn)| rooms[i].gal.count_prefix_mutations(sn))
                     .sum();
-                let s12_rcnt = rooms.len();
                 let s12_snaps: Vec<_> = rooms.iter().map(|r| r.gal.snapshot_bits()).collect();
 
-                ingest_stage_rooms(&mut rooms, &mut word_to_rooms, &s3_f, seed + 2000);
+                ingest_stage_rooms(&mut rooms, &mut word_to_rooms, &s3_tok, seed + 2000);
                 let s12_mut: usize = s12_snaps
                     .iter()
                     .enumerate()
@@ -3025,18 +3155,28 @@ mod tests {
                     .sum();
                 let ms = t0.elapsed().as_millis();
 
-                // 局部星座房群查询：仅通过首尾词倒排唤醒候选房（零 O(R) 盲扫），验证前缀全步轨迹在房内活跃 (>0) 后取最强局部星点！
-                let query_rooms = |pref: &[String]| -> Vec<(String, f64, f64, usize)> {
-                    if pref.is_empty() {
+                // 局部星座房群查询：按问句非 R_0 实词倒排唤醒候选房（零 O(R) 盲扫），
+                // 在每间候选房内按该房自己的 promoted_r0 过滤问句，验证全步轨迹活跃 (>0) 后返回最强局部落点！
+                let query_rooms = |raw_pref: &[String]| -> Vec<(String, f64, f64, usize)> {
+                    if raw_pref.is_empty() {
                         return Vec::new();
                     }
-                    let Some(cand_rids) = word_to_rooms.get(pref.last().unwrap()) else {
-                        return Vec::new();
-                    };
+                    let mut cand_rids: FxHashSet<usize> = FxHashSet::default();
+                    for w in raw_pref.iter().rev() {
+                        if let Some(list) = word_to_rooms.get(w) {
+                            for &rid in list {
+                                cand_rids.insert(rid);
+                            }
+                            if !r0_vocab.contains(w) {
+                                break;
+                            }
+                        }
+                    }
                     let mut out = Vec::new();
-                    for &rid in cand_rids {
+                    for rid in cand_rids {
                         let rm = &rooms[rid];
-                        if !pref.iter().all(|w| rm.vocab.contains(w)) {
+                        let pref = filter_room_r0(raw_pref, &r0_vocab, &b_map, &rm.promoted_r0);
+                        if pref.is_empty() || !pref.iter().all(|w| rm.vocab.contains(w)) {
                             continue;
                         }
                         let ids: Vec<usize> = pref
@@ -3061,45 +3201,56 @@ mod tests {
                     out
                 };
 
-                let eval_stage = |batch: &[Vec<String>]| -> (usize, usize) {
+                let eval_stage = |raw_batch: &[Vec<String>]| -> (usize, usize) {
                     let mut ok = 0usize;
                     let mut tot = 0usize;
-                    for s in batch {
-                        if s.len() < 2 {
+                    for raw_s in raw_batch {
+                        // 找到存放该句的房间，在真实有效语义尾词上评测（绝不测末尾无意义的「了」）
+                        let mut found = None;
+                        'find: for rm in &rooms {
+                            for (i, rs) in rm.raw_sents.iter().enumerate() {
+                                if rs == raw_s {
+                                    found = Some((rm, &rm.sents[i]));
+                                    break 'find;
+                                }
+                            }
+                        }
+                        let Some((_, eff_s)) = found else { continue };
+                        if eff_s.len() < 2 {
                             continue;
                         }
                         tot += 1;
-                        let hits = query_rooms(&s[..s.len() - 1]);
-                        if hits.first().map(|h| h.0.as_str()) == Some(s.last().unwrap().as_str()) {
+                        let hits = query_rooms(&eff_s[..eff_s.len() - 1]);
+                        if hits.first().map(|h| h.0.as_str()) == Some(eff_s.last().unwrap().as_str())
+                        {
                             ok += 1;
                         }
                     }
                     (ok, tot)
                 };
 
-                let (s1_ok, s1_tot) = eval_stage(&s1_f);
-                let (s2_ok, s2_tot) = eval_stage(&s2_f);
-                let (s3_ok, s3_tot) = eval_stage(&s3_f);
+                let (s1_ok, s1_tot) = eval_stage(&s1_tok);
+                let (s2_ok, s2_tot) = eval_stage(&s2_tok);
+                let (s3_ok, s3_tot) = eval_stage(&s3_tok);
 
                 let mut hold_void = 0usize;
                 for hs in &holdout_tok {
-                    let hf = strip_r0_with_deficit(hs, &r0_vocab, &b_map);
-                    if hf.len() < 2 {
+                    if hs.len() < 2 {
                         continue;
                     }
-                    if query_rooms(&hf[..hf.len() - 1]).is_empty() {
+                    if query_rooms(&hs[..hs.len() - 1]).is_empty() {
                         hold_void += 1;
                     }
                 }
                 let max_rm_w = rooms.iter().map(|r| r.gal.names.len()).max().unwrap_or(0);
-                let tot_sents_stored: usize = rooms.iter().map(|r| r.sents.len()).sum();
-                let _ = (s1_rcnt, s12_rcnt, tot_sents_stored);
 
                 println!(
-                    "  [ModeC LocalRooms r0=true  ] time={}ms rooms={}(maxW={}) | 0bit_mut=({},{}) | ret S1:{}/{}({:.1}%) S2:{}/{}({:.1}%) S3:{}/{}({:.1}%) | holdout_void={}/{}",
+                    "  [ModeC V-ConfRooms r0+pro ] time={}ms rooms={}(maxW={},v_brk={},r0_pro={}) | 0bit_mut=({},{}) | ret S1:{}/{}({:.1}%) S2:{}/{}({:.1}%) S3:{}/{}({:.1}%) | holdout_void={}/{}",
                     ms,
                     rooms.len(),
                     max_rm_w,
+                    v_splits,
+                    r0_promos,
                     s1_mut,
                     s12_mut,
                     s1_ok,
@@ -3118,8 +3269,8 @@ mod tests {
                 if seed == 31 {
                     println!("    [ModeC seed=31 Block-3 Probes]");
                     for (tag, qtext) in &probes {
-                        let qtok = strip_r0_with_deficit(&tokenize_content(&hippo, qtext), &r0_vocab, &b_map);
-                        let mut chain = qtok.clone();
+                        let raw_q = tokenize_content(&hippo, qtext);
+                        let mut chain = raw_q.clone();
                         let mut derived = Vec::new();
                         for _ in 0..3 {
                             let hits = query_rooms(&chain);
@@ -3130,7 +3281,7 @@ mod tests {
                                 break;
                             }
                         }
-                        println!("      [{}] tok={:?} -> {:?}", tag, qtok, derived);
+                        println!("      [{}] raw_tok={:?} -> {:?}", tag, raw_q, derived);
                     }
                 }
                 assert_eq!(s1_mut, 0);

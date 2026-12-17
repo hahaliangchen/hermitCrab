@@ -151,9 +151,26 @@ impl HippocampusV2 {
 
                 for &idx in chunk {
                     let (ref sent, ref tokens, ref cuts) = prepared[idx];
-                    // 任务 1：无监督自举分词裁剪点位学习
+                    // 任务 1a：无监督自举分词裁剪点位学习（完整句）
                     let l_cut = self.encoder.accumulate_cut_loss(sent, cuts, inv_bs, &mut grad);
                     ep_cut_loss += l_cut * (chunk.len() as f64);
+
+                    // 任务 1b：轻量截断前缀一致性增强（保持换位头主梯度主导，专项前缀强化由 train_segmentation_standalone 承担）
+                    if tokens.len() >= 4 && ep % 2 == 0 {
+                        let max_tok = tokens.len() - 1;
+                        let pref_toks = 2 + ((ep * 7 + idx) % (max_tok - 1));
+                        let pref_sent: String = tokens[..pref_toks].concat();
+                        let pref_chars = pref_sent.chars().count();
+                        if pref_chars >= 2 && pref_chars - 1 <= cuts.len() {
+                            let l_pref = self.encoder.accumulate_cut_loss(
+                                &pref_sent,
+                                &cuts[..(pref_chars - 1)],
+                                0.15 * inv_bs,
+                                &mut grad,
+                            );
+                            ep_cut_loss += l_pref * (chunk.len() as f64);
+                        }
+                    }
 
                     // 任务 2a：原句正例（全字异常目标 = 0.0）
                     let n_chars = sent.chars().count();
@@ -221,7 +238,7 @@ impl HippocampusV2 {
         let mut total_b = 0usize;
         let mut correct_b = 0usize;
         for (sent, _, cuts) in &prepared {
-            let (_, pred_cuts, _) = self.encoder.segment_with_cuts(sent, self.cfg.cut_threshold);
+            let (_, pred_cuts) = self.segment_text(sent);
             for (p, t) in pred_cuts.iter().zip(cuts.iter()) {
                 total_b += 1;
                 if p == t {
@@ -252,10 +269,131 @@ impl HippocampusV2 {
         }
     }
 
-    /// 零遗忘增量追加背诵新句（仅写入稀疏精确死记库，不改写编码器已有权重）。
+    /// 独立精准分词专项训练（仅训练 64 维海马体切词边界头 + 无监督统计自举器 + 截断前缀一致增强）：
+    /// 适合在接关系层之前先单独把分词地基打牢，零外部词典、零停用词表。
+    pub fn train_segmentation_standalone(&mut self, sentences: &[String], epochs: usize) -> f64 {
+        let bootstrapper = match self.bootstrapper.take() {
+            Some(mut b) => {
+                b.observe_sentences(sentences);
+                b
+            }
+            None => UnsupervisedBootstrapper::fit(sentences, self.cfg.bootstrap_cfg.clone()),
+        };
+        let mut prepared: Vec<(String, Vec<String>, Vec<bool>)> = Vec::with_capacity(sentences.len());
+        for sent in sentences {
+            let trimmed = sent.trim();
+            if trimmed.chars().count() < 2 {
+                continue;
+            }
+            self.encoder.ensure_sentence_chars(trimmed);
+            let (tokens, cuts) = bootstrapper.segment_with_cuts(trimmed);
+            prepared.push((trimmed.to_string(), tokens, cuts));
+        }
+        self.bootstrapper = Some(bootstrapper);
+
+        let batch_size = 8usize.min(prepared.len().max(1));
+        let mut order: Vec<usize> = (0..prepared.len()).collect();
+        for ep in 0..epochs {
+            for i in (1..order.len()).rev() {
+                let j = self.encoder.next_rng_usize(i + 1);
+                order.swap(i, j);
+            }
+            let lr_decay = 1.0 - 0.55 * (ep as f64 / epochs.max(1) as f64);
+            let cur_lr = self.cfg.encoder_cfg.lr * lr_decay;
+            for chunk in order.chunks(batch_size) {
+                let mut grad = self.encoder.zero_grad();
+                let inv_bs = 1.0 / (chunk.len() as f64);
+                for &idx in chunk {
+                    let (ref sent, ref tokens, ref cuts) = prepared[idx];
+                    let _ = self.encoder.accumulate_cut_loss(sent, cuts, inv_bs, &mut grad);
+                    if tokens.len() >= 4 {
+                        let max_tok = tokens.len() - 1;
+                        let pref_toks = 2 + self.encoder.next_rng_usize(max_tok - 1);
+                        let pref_sent: String = tokens[..pref_toks].concat();
+                        let pref_chars = pref_sent.chars().count();
+                        if pref_chars >= 2 && pref_chars - 1 <= cuts.len() {
+                            let _ = self.encoder.accumulate_cut_loss(
+                                &pref_sent,
+                                &cuts[..(pref_chars - 1)],
+                                0.75 * inv_bs,
+                                &mut grad,
+                            );
+                        }
+                    }
+                }
+                self.encoder.apply_adamw(&grad, Some(cur_lr));
+            }
+        }
+        let mut tot = 0usize;
+        let mut ok = 0usize;
+        for (sent, _, cuts) in &prepared {
+            let (_, pred_cuts) = self.segment_text(sent);
+            for (p, t) in pred_cuts.iter().zip(cuts.iter()) {
+                tot += 1;
+                if p == t {
+                    ok += 1;
+                }
+            }
+        }
+        if tot == 0 { 1.0 } else { ok as f64 / tot as f64 }
+    }
+
+    /// 融合 64 维双向裁剪头与开放词表无监督自举器的精准切词解码：
+    /// - 编码器高置信边界（p <= 0.25 或 p >= 0.75）直接听 64 维神经编码器；
+    /// - 遇到流式新字（编码器冻结后尚未见过的 OOV 字符，如 Stage 3 的「改任」）或神经边界不确定区间（0.25..0.75）时，
+    ///   无缝回退到实时开放词表无监督自举边界，既保 0-bit 冻结编码器又保新词不断裂！
+    pub fn segment_text(&self, sentence: &str) -> (Vec<String>, Vec<bool>) {
+        let trimmed = sentence.trim();
+        let chars: Vec<char> = trimmed.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        if n == 1 {
+            return (vec![chars[0].to_string()], Vec::new());
+        }
+        let (_, mut cuts, probs) = self.encoder.segment_with_cuts(trimmed, self.cfg.cut_threshold);
+        if let Some(ref boot) = self.bootstrapper {
+            let (_, b_cuts) = boot.segment_with_cuts(trimmed);
+            for t in 0..(n - 1) {
+                if is_boundary_punct(chars[t]) || is_boundary_punct(chars[t + 1]) {
+                    cuts[t] = true;
+                    continue;
+                }
+                let oov_pair = !self.encoder.has_char(chars[t]) || !self.encoder.has_char(chars[t + 1]);
+                let uncertain = probs[t] > 0.25 && probs[t] < 0.75;
+                // 若相邻双字在开放统计词表中具有明确成词凝聚分（如流式新词「改任」），或神经边界不确定/含新字，采纳自举边界
+                let pair_str: String = [chars[t], chars[t + 1]].iter().collect();
+                let strong_new_bigram = oov_pair && boot.word_score(&pair_str).is_some();
+                if oov_pair || uncertain || strong_new_bigram {
+                    cuts[t] = b_cuts[t];
+                }
+            }
+        }
+        let mut tokens = Vec::new();
+        let mut start = 0;
+        for t in 0..(n - 1) {
+            if cuts[t] {
+                tokens.push(chars[start..=t].iter().collect());
+                start = t + 1;
+            }
+        }
+        tokens.push(chars[start..n].iter().collect());
+        (tokens, cuts)
+    }
+
+    /// 零遗忘增量追加背诵新句（仅写入稀疏精确死记库并增量观测开放词表统计，不改写编码器已有权重）。
     pub fn memorize_new_sentence(&mut self, sentence: &str) -> usize {
         let trimmed = sentence.trim();
-        let (tokens, _, _) = self.encoder.segment_with_cuts(trimmed, self.cfg.cut_threshold);
+        if let Some(ref mut boot) = self.bootstrapper {
+            boot.observe_sentences(&[trimmed.to_string()]);
+        } else {
+            self.bootstrapper = Some(UnsupervisedBootstrapper::fit(
+                &[trimmed.to_string()],
+                self.cfg.bootstrap_cfg.clone(),
+            ));
+        }
+        let (tokens, _) = self.segment_text(trimmed);
         let id = self.episodic.memorize(trimmed, tokens);
         self.episodic.rebuild_skeletons();
         id
@@ -264,7 +402,7 @@ impl HippocampusV2 {
     /// 海马体 → 关系网络单向读句接口（只读，不接受反哺，不暴露内部 64 维向量）。
     pub fn read_sentence(&self, sentence: &str) -> ReadOutput {
         let trimmed = sentence.trim();
-        let (tokens, _, _) = self.encoder.segment_with_cuts(trimmed, self.cfg.cut_threshold);
+        let (tokens, _) = self.segment_text(trimmed);
         let spans = tokens_to_char_spans(&tokens);
         let swap_out: SwapScoreOutput = self.encoder.score_swap(trimmed);
 
@@ -317,7 +455,7 @@ impl HippocampusV2 {
     /// 减法去力探针：返回句内词与词之间的基本有向影响矩阵。
     pub fn probe_basic_relations(&self, sentence: &str) -> (Vec<String>, Vec<Vec<f64>>) {
         let trimmed = sentence.trim();
-        let (tokens, _, _) = self.encoder.segment_with_cuts(trimmed, self.cfg.cut_threshold);
+        let (tokens, _) = self.segment_text(trimmed);
         let spans = tokens_to_char_spans(&tokens);
         let forces = self.encoder.probe_subtraction_forces(trimmed, &spans);
         (tokens, forces)
@@ -845,5 +983,85 @@ mod tests {
             "first round should guess verbatim 韩信 and prune it before guessing 彭越"
         );
         assert!(forbidden.contains(&"韩信".to_string()));
+    }
+
+    #[test]
+    fn t8_standalone_precise_segmentation_and_prefix_consistency() {
+        let load_clauses = |path: &str, dedup: bool| -> Vec<String> {
+            let raw = std::fs::read_to_string(path).expect("read corpus");
+            let mut seen = rustc_hash::FxHashSet::default();
+            let mut out = Vec::new();
+            for line in raw.lines() {
+                for part in line.split('。') {
+                    let t = part.trim();
+                    if t.chars().count() >= 4 {
+                        let s = format!("{}。", t);
+                        if !dedup || seen.insert(s.clone()) {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let mut corpus = Vec::new();
+        corpus.extend(load_clauses("../data/event_stories.txt", true).into_iter().take(80));
+        corpus.extend(load_clauses("../data/self_explanation.txt", true));
+        // transfer_stories 保留自然出现频次（职级提高了/降低了/没有变在 16 段里重复出现）
+        corpus.extend(load_clauses("../data/transfer_stories.txt", false));
+
+        let mut cfg = HippocampusV2Config::default();
+        cfg.encoder_cfg.attn_mode = AttentionMode::SparseReLuSq;
+        cfg.encoder_cfg.seed = 31;
+        let mut hippo = HippocampusV2::new(cfg);
+        let acc = hippo.train_segmentation_standalone(&corpus, 28);
+        println!("[T8 STANDALONE SEG] corpus={} cut_acc={:.4}", corpus.len(), acc);
+
+        let check_pairs = [
+            ("周宁封林青为队长。", "周宁封林青为"),
+            ("老赵封阿明为队长。", "老赵封阿明为"),
+            ("如果气温升高，湖面的冰层变薄了。", "如果气温升高，湖面的冰层"),
+            ("如果气温降低，湖面的冰层变厚了。", "如果气温降低，湖面的冰层"),
+            ("当一个人的职位上升，他手里的权力往往会增大。", "当一个人的职位上升，他手里的权力往往会"),
+            ("学徒改任掌柜。", "学徒改任掌柜"),
+            ("掌柜改任学徒。", "掌柜改任学徒"),
+            ("职级提高了。", "职级提高"),
+            ("见习工改任普通员工。", "见习工改任普通员工"),
+        ];
+        let mut prefix_exact = 0usize;
+        for (full, pref) in &check_pairs {
+            let tf = hippo.read_sentence(full).tokens;
+            let tp = hippo.read_sentence(pref).tokens;
+            let is_pref = tf.len() >= tp.len() && tf[..tp.len()] == tp[..];
+            if is_pref {
+                prefix_exact += 1;
+            }
+            println!("  [T8] full={:?}\n       pref={:?} (prefix_match={})", tf, tp, is_pref);
+        }
+        assert!(acc >= 0.94, "expected standalone seg acc >= 0.94, got {}", acc);
+        // 确认不再出现典型跨界错粘残片
+        let ice = hippo.read_sentence("如果气温升高，湖面的冰层变薄了。").tokens;
+        assert!(
+            !ice.iter().any(|t| t == "的冰" || t == "层变" || t == "薄了"),
+            "ice sentence still has glued fragments: {:?}",
+            ice
+        );
+        let feng = hippo.read_sentence("周宁封林青为队长。").tokens;
+        assert!(
+            !feng.iter().any(|t| t == "为队长"),
+            "feng sentence still glued 为队长: {:?}",
+            feng
+        );
+        let tr = hippo.read_sentence("学徒改任掌柜。").tokens;
+        assert!(
+            tr.iter().any(|t| t == "改任") && tr.iter().any(|t| t == "掌柜"),
+            "transfer sentence lost 改任/掌柜: {:?}",
+            tr
+        );
+        assert!(
+            prefix_exact >= 7,
+            "expected >= 7/9 exact prefix consistency, got {}/9",
+            prefix_exact
+        );
     }
 }

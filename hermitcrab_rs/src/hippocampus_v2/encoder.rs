@@ -776,6 +776,10 @@ impl BertHippocampusEncoder {
         self.char_emb.len()
     }
 
+    pub fn has_char(&self, ch: char) -> bool {
+        self.char_emb.contains_key(&ch)
+    }
+
     /// 动态开放字符表：首次遇到任意新字即确定性初始化 64 维向量，永不 `<UNK>`。
     pub fn ensure_char(&mut self, ch: char) -> [f64; D_MODEL] {
         if let Some(&v) = self.char_emb.get(&ch) {
