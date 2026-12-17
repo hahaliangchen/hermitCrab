@@ -175,9 +175,41 @@ impl RelationNetworkV2 {
             }
         }
 
-        // 无兼容旧房（或全部触发 V 型冲突刹车）-> 另开一间全新独立 3×6 Q/K 关系房，并结晶 3D 关系词
+        // 无兼容旧房（或全部触发 V 型冲突刹车）-> 另开一间全新独立 3×6 Q/K 关系房，并结晶 3D 关系词；
+        // 若与某供体底层旧房共享 ≥ 2 个非共线客观词（边/面接条件）且并非直接负梯度互斥冲突，
+        // 自动执行**双侧接口钉住**（新房继承并钉住，同时在供体旧房同步钉住这批公共接口词，防止后续微调把接口拉漂；单点 Point 绝不钉住）
         let new_rid = self.rooms.len();
-        let room = RelationRoom::new(new_rid, core.clone(), self.cfg.seed, self.cfg.room_cfg.clone());
+        let neg_conflicted_rooms: rustc_hash::FxHashSet<usize> = v_conflicts
+            .iter()
+            .filter_map(|(rid, reason)| match reason {
+                VConflictReason::NegativeGradientConflict { .. } => Some(*rid),
+                _ => None,
+            })
+            .collect();
+        let donor_iface = self.find_pinned_interface_donor(core, &neg_conflicted_rooms);
+        let room = if let Some((donor_id, iface_words)) = donor_iface {
+            let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let new_room = RelationRoom::new_with_pinned_interface(
+                new_rid,
+                core.clone(),
+                &self.rooms[donor_id],
+                &iface_words,
+                eye,
+                self.cfg.seed,
+                self.cfg.room_cfg.clone(),
+            );
+            // 双侧钉住：同步钉住供体旧房对应的公共接口词（不改供体已有数值 1 比特，仅防止未来微调挪歪公共榫头）
+            let donor = &mut self.rooms[donor_id];
+            for w in &iface_words {
+                donor.pinned_words.insert(w.clone());
+            }
+            if donor.pinned_words.len() >= 2 {
+                donor.lock_qk_for_interface = true;
+            }
+            new_room
+        } else {
+            RelationRoom::new(new_rid, core.clone(), self.cfg.seed, self.cfg.room_cfg.clone())
+        };
         let rel_vec3 = room.relation_vec3;
         self.rooms.push(room);
         self.relation_words
@@ -193,6 +225,54 @@ impl RelationNetworkV2 {
             expanded_to_3x12: false,
             v_conflicts_encountered: v_conflicts,
         }
+    }
+
+    /// 为即将新建的关系房查找满足「≥ 2 非共线共享接口词（边/面接）」且非直接负梯度互斥的供体旧房（单锚点 Point 绝不钉住）。
+    fn find_pinned_interface_donor(
+        &self,
+        core: &[String],
+        neg_conflicted: &rustc_hash::FxHashSet<usize>,
+    ) -> Option<(usize, Vec<String>)> {
+        let mut best: Option<(usize, Vec<String>)> = None;
+        for (rid, room) in self.rooms.iter().enumerate() {
+            if neg_conflicted.contains(&rid)
+                || self.room_containment_kind(rid) != inference::ContainmentKind::ObjectiveOnly
+            {
+                continue;
+            }
+            let shared = room.shared_words(core);
+            // 必须共享 ≥ 2 词，且新句本身至少带来 1 个新词（真跨房扩展，而非同词互斥翻盘）
+            if shared.len() < 2 || shared.len() >= core.len() {
+                continue;
+            }
+            // 校验共享词在供体房内至少存在一对非共线向量（夹角 > 5°）
+            let qs: Vec<[f64; 3]> = shared.iter().filter_map(|w| room.q_unit_3d(w)).collect();
+            let mut noncol = false;
+            'pair: for i in 0..qs.len() {
+                for j in (i + 1)..qs.len() {
+                    let c = [
+                        qs[i][1] * qs[j][2] - qs[i][2] * qs[j][1],
+                        qs[i][2] * qs[j][0] - qs[i][0] * qs[j][2],
+                        qs[i][0] * qs[j][1] - qs[i][1] * qs[j][0],
+                    ];
+                    if (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt() > 0.0872 {
+                        noncol = true;
+                        break 'pair;
+                    }
+                }
+            }
+            if !noncol {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some((_, b_shared)) => shared.len() > b_shared.len(),
+            };
+            if better {
+                best = Some((rid, shared));
+            }
+        }
+        best
     }
 
     /// 把某间关系房最新的 3D 关系词与房内客观词坐标同步到链表（只触及本房涉及的词，无关旧房 0 扰动）。
@@ -962,5 +1042,216 @@ mod tests {
             trans.direct_predictions, trans.chained_predictions
         );
         assert_eq!(trans.direct_predictions[0].0, "推开");
+    }
+
+    #[test]
+    fn t10_closed_loop_refresh_and_open_loop_zero_write() {
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let batch = vec![
+            ("刘邦封韩信齐王".into(), vec!["刘邦".into(), "封".into(), "韩信".into(), "齐王".into()]),
+            ("刘邦封张耳赵王".into(), vec!["刘邦".into(), "封".into(), "张耳".into(), "赵王".into()]),
+            ("刘邦封彭越梁王".into(), vec!["刘邦".into(), "封".into(), "彭越".into(), "梁王".into()]),
+            ("齐王统领先锋".into(), vec!["齐王".into(), "统领".into(), "先锋".into()]),
+            ("赵王统领后卫".into(), vec!["赵王".into(), "统领".into(), "后卫".into()]),
+            ("梁王统领中军".into(), vec!["梁王".into(), "统领".into(), "中军".into()]),
+            // 一间完全无关的旧房，验证反哺刷新时严格 0-bit 不动！
+            ("苹果甜水果".into(), vec!["苹果".into(), "甜".into(), "水果".into()]),
+            ("橘子酸水果".into(), vec!["橘子".into(), "酸".into(), "水果".into()]),
+        ];
+        let rep = net.ingest_tokenized_batch(&batch);
+        let fruit_rid = rep.placements[6].assigned_room_id;
+        let _ = net.discover_containment_abstractions();
+
+        let fruit_ck_before = net.rooms[fruit_rid].exact_checksum();
+
+        // 10A：闭环验真通过 -> 只反哺刷新参与链路的关系房与关系词，无关水果房严格 0-bit 不动！
+        let res_ok = net.infer_recursive_closed_loop(
+            &["刘邦".into(), "封".into(), "彭越".into()],
+            None,
+            4,
+        );
+        assert_eq!(res_ok.equation_phi.violation_energy, 0.0);
+        let refresh = net.refresh_verified_closure(&res_ok);
+        println!(
+            "[R-T10A closed refresh] accepted={} refreshed={:?} rolled_back={:?}",
+            refresh.accepted, refresh.refreshed_rooms, refresh.rolled_back_rooms
+        );
+        assert!(refresh.accepted);
+        assert!(!refresh.refreshed_rooms.is_empty());
+        assert!(!refresh.refreshed_rooms.contains(&fruit_rid));
+        assert_eq!(
+            net.rooms[fruit_rid].exact_checksum(),
+            fruit_ck_before,
+            "unrelated Fruit room must stay 0-bit untouched during closure refresh!"
+        );
+        // 确认刷新后原有旧句全部保持 100% 精准反推
+        assert_eq!(
+            net.rooms[0].query_target(&["刘邦".into(), "封".into(), "韩信".into()])[0].0,
+            "齐王"
+        );
+        assert_eq!(
+            net.rooms[0].query_target(&["刘邦".into(), "封".into(), "张耳".into()])[0].0,
+            "赵王"
+        );
+
+        // 10B：开环/未知查询（守卫失败 violation_energy > 0）-> 严禁写入记忆，全部房间 0-bit 不动！
+        let all_cks_before: Vec<u64> = net.rooms.iter().map(|r| r.exact_checksum()).collect();
+        let res_bad = net.infer_recursive_closed_loop(
+            &["火星人".into(), "驾驶".into(), "飞船".into()],
+            None,
+            4,
+        );
+        assert!(res_bad.equation_phi.violation_energy > 0.0);
+        let bad_refresh = net.refresh_verified_closure(&res_bad);
+        println!("[R-T10B open-loop reject] {:?}", bad_refresh);
+        assert!(!bad_refresh.accepted);
+        assert!(bad_refresh.refreshed_rooms.is_empty());
+        let all_cks_after: Vec<u64> = net.rooms.iter().map(|r| r.exact_checksum()).collect();
+        assert_eq!(
+            all_cks_before, all_cks_after,
+            "open-loop result must never mutate any room!"
+        );
+    }
+
+    #[test]
+    fn t11_real_repo_corpus_end_to_end_trial() {
+        use crate::relation_v2::inference::AssemblyGrade;
+        use std::time::Instant;
+
+        let p1 = std::path::Path::new("../data/event_stories.txt");
+        let p2 = std::path::Path::new("../data/self_explanation.txt");
+        if !p1.exists() || !p2.exists() {
+            println!("[R-T11] skipped: real repo corpora not found");
+            return;
+        }
+
+        // 只读加载仓库真实语料（前 14 段事件故事 + 前 32 句自解释语料，纯内存隔离，不落盘）
+        let raw1 = std::fs::read_to_string(p1).expect("read event_stories.txt");
+        let raw2 = std::fs::read_to_string(p2).expect("read self_explanation.txt");
+        let mut real_sents: Vec<String> = Vec::new();
+        for line in raw1.lines().take(14) {
+            for part in line.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 4 {
+                    real_sents.push(format!("{}。", t));
+                }
+            }
+        }
+        for line in raw2.lines().take(32) {
+            let t = line.trim();
+            if t.chars().count() >= 4 {
+                real_sents.push(t.to_string());
+            }
+        }
+
+        // 阶段 1：独立先训 64 维海马体地基（零反哺）
+        let t0 = Instant::now();
+        let mut hippo = HippocampusV2::new(HippocampusV2Config::default());
+        let h_rep = hippo.train_foundation(&real_sents, 18);
+        let hippo_ms = t0.elapsed().as_millis();
+        let hippo_ck = hippo.episodic.prefix_checksum(hippo.episodic.len());
+        println!(
+            "[R-T11 Stage1 Hippo] sents={} time={}ms cut_acc={:.3} swap={:.3}->{:.3} skels={} sparsity={:.1}%",
+            h_rep.num_sentences,
+            hippo_ms,
+            h_rep.cut_boundary_acc,
+            h_rep.initial_swap_loss,
+            h_rep.final_swap_loss,
+            h_rep.skeleton_count,
+            h_rep.attention_sparsity * 100.0
+        );
+        assert!(h_rep.cut_boundary_acc >= 0.85);
+
+        // 阶段 2：海马体单向切词喂给 relation_v2 分批冷启动落房（先喂前 24 句，再喂后 24 句）
+        let t1 = Instant::now();
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let batch_a = &real_sents[..24.min(real_sents.len())];
+        let batch_b = &real_sents[24.min(real_sents.len())..48.min(real_sents.len())];
+        let rep_a = net.ingest_batch_from_hippocampus(&hippo, batch_a);
+        let rep_b = net.ingest_batch_from_hippocampus(&hippo, batch_b);
+        let rel_ms = t1.elapsed().as_millis();
+
+        let expanded_3x12 = net.rooms.iter().filter(|r| r.raw_dim == 12).count();
+        let v_conflict_events: usize = rep_a
+            .placements
+            .iter()
+            .chain(rep_b.placements.iter())
+            .map(|p| p.v_conflicts_encountered.len())
+            .sum();
+        println!(
+            "[R-T11 Stage2 Relation] batch_sents={} time={}ms rooms={} (3x12={}) obj_words={} v_conflicts={} fillers={:?}",
+            batch_a.len() + batch_b.len(),
+            rel_ms,
+            net.rooms.len(),
+            expanded_3x12,
+            net.objective_words.len(),
+            v_conflict_events,
+            net.observer_filler_counts
+        );
+        assert!(rep_a.cold_matrix_cleared && rep_b.cold_matrix_cleared);
+        assert!(net.rooms.len() >= 2);
+
+        // 阶段 3：扫描自动包含抽象 + 点/边/面空间拼装审计
+        let abs = net.discover_containment_abstractions();
+        let mut pt_cnt = 0usize;
+        let mut edge_cnt = 0usize;
+        let mut face_cnt = 0usize;
+        let mut drift_cnt = 0usize;
+        for i in 0..net.rooms.len() {
+            for j in (i + 1)..net.rooms.len() {
+                let a = net.assess_spatial_assembly(i, j, 0.25);
+                match a.grade {
+                    AssemblyGrade::Point => pt_cnt += 1,
+                    AssemblyGrade::Edge => edge_cnt += 1,
+                    AssemblyGrade::Face => face_cnt += 1,
+                    AssemblyGrade::Drifted => drift_cnt += 1,
+                    AssemblyGrade::Isolated => {}
+                }
+            }
+        }
+        println!(
+            "[R-T11 Stage3 Structure] abstractions={} assembly(Point={}, Edge={}, Face={}, Drifted={})",
+            abs.len(),
+            pt_cnt,
+            edge_cnt,
+            face_cnt,
+            drift_cnt
+        );
+
+        // 阶段 4：真实问句闭环推理 + 海马体造句蒙答案 + 闭环反哺刷新验证
+        let sample_read = hippo.read_sentence("周宁封林青为队长。");
+        let query_prefix: Vec<String> = sample_read
+            .tokens
+            .iter()
+            .filter(|t| *t != "。" && *t != "队长")
+            .cloned()
+            .collect();
+        let infer_res = net.infer_recursive_closed_loop(&query_prefix, Some(&hippo), 4);
+        let refresh = net.refresh_verified_closure(&infer_res);
+        println!(
+            "[R-T11 Stage4 Loop] query={:?} derived={:?} draft={:?} verified={:?} phi_e={:.3} refresh_accepted={}",
+            query_prefix,
+            infer_res.newly_derived_words,
+            infer_res.drafted_sentence,
+            infer_res.verified_score,
+            infer_res.equation_phi.violation_energy,
+            refresh.accepted
+        );
+        if let Some(ref d) = infer_res.drafted_sentence {
+            assert!(
+                !d.contains("@R"),
+                "internal @R relation token must never leak to hippocampus draft: {}",
+                d
+            );
+        }
+        assert_eq!(infer_res.drafted_sentence.as_deref(), Some("周宁封林青为队长。"));
+        assert!(infer_res.verified_score.unwrap_or(-10.0) > 0.5);
+        assert!(refresh.accepted);
+
+        // 全程硬不变量：海马体 0-bit 未受任何反哺改写
+        assert_eq!(
+            hippo.episodic.prefix_checksum(hippo.episodic.len()),
+            hippo_ck
+        );
     }
 }

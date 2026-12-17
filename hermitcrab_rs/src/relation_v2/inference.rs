@@ -129,6 +129,14 @@ pub enum DescentStep {
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
+pub struct ClosureRefreshReport {
+    pub accepted: bool,
+    pub refreshed_rooms: Vec<usize>,
+    pub rolled_back_rooms: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct RecursiveInferenceResult {
     pub query_words: Vec<String>,
     pub outermost_relations: Vec<usize>,
@@ -650,28 +658,42 @@ impl RelationNetworkV2 {
             );
         }
 
-        // Step ⑤：若接了海马体且推出了新客观词，拿最新活跃客观词让海马体瞬间造句并用关系房验真
+        // Step ⑤：若接了海马体且推出了新客观词，拿叶房里的纯客观词（严禁把内部 @R 关系引用喂给海马体！）造句并验真
         let mut drafted_sentence = None;
         let mut verified_score = None;
         if let Some(h) = hippo {
             if !newly_derived.is_empty() {
-                // 优先取最后一次落叶推导涉及的房间内活跃词交给海马体造句
-                let leaf_keys = trace
+                let leaf_keys: Vec<String> = trace
                     .iter()
                     .rev()
                     .find_map(|st| match st {
                         DescentStep::LeafDerived {
+                            room_id,
                             prefix,
                             derived_word,
                             ..
-                        } => {
-                            let mut ks = prefix.clone();
-                            ks.push(derived_word.clone());
+                        } if self.room_containment_kind(*room_id)
+                            == ContainmentKind::ObjectiveOnly =>
+                        {
+                            let mut ks: Vec<String> = prefix
+                                .iter()
+                                .filter(|w| parse_rel_token(w).is_none())
+                                .cloned()
+                                .collect();
+                            if parse_rel_token(derived_word).is_none() {
+                                ks.push(derived_word.clone());
+                            }
                             Some(ks)
                         }
                         _ => None,
                     })
-                    .unwrap_or_else(|| active_words.clone());
+                    .unwrap_or_else(|| {
+                        active_words
+                            .iter()
+                            .filter(|w| parse_rel_token(w).is_none())
+                            .cloned()
+                            .collect()
+                    });
 
                 let draft = h.realize_sentence(&RealizeRequest {
                     key_words: leaf_keys,
@@ -706,7 +728,12 @@ impl RelationNetworkV2 {
         } else {
             -1.0
         };
-        let g3_margin = verified_score.map(|s| s - 0.35).unwrap_or(1.0);
+        let g3_margin = if drafted_sentence.is_some() {
+            // 若已产出海马体草稿但关系房验真返回 None，严格 fail-closed 拒收！
+            verified_score.map(|s| s - 0.35).unwrap_or(-1.0)
+        } else {
+            1.0
+        };
         let g4_margin = (room_chain.len() as f64) - 1.0;
 
         let guards = vec![
@@ -904,6 +931,66 @@ impl RelationNetworkV2 {
             if room.sentences.iter().any(|s| s.len() == prefix.len()) {
                 break;
             }
+        }
+    }
+
+    /// 主干第 ⑥ 步：闭环验真通过后的关系层局部反哺刷新（严守「只从验证闭环自训练、开环丢弃、无关旧房与海马体 0-bit 不动」）。
+    pub fn refresh_verified_closure(
+        &mut self,
+        res: &RecursiveInferenceResult,
+    ) -> ClosureRefreshReport {
+        // 硬门槛：必须所有守卫通过（violation_energy == 0.0）且确实推出了新客观词；开环/失败直接拦截丢弃！
+        let closed_ok = res.equation_phi.violation_energy == 0.0
+            && res.equation_phi.guards.iter().all(|g| g.passed)
+            && !res.newly_derived_words.is_empty();
+        if !closed_ok {
+            return ClosureRefreshReport {
+                accepted: false,
+                refreshed_rooms: Vec::new(),
+                rolled_back_rooms: Vec::new(),
+            };
+        }
+
+        let mut refreshed_rooms = Vec::new();
+        let mut rolled_back_rooms = Vec::new();
+
+        for step in &res.trace {
+            if let DescentStep::LeafDerived {
+                room_id,
+                prefix,
+                derived_word,
+                ..
+            } = step
+            {
+                let mut seq = prefix.clone();
+                seq.push(derived_word.clone());
+                if *room_id < self.rooms.len() {
+                    let ok = self.rooms[*room_id].reinforce_verified_sequence(&seq, 12);
+                    if ok {
+                        self.sync_room_to_graph(*room_id);
+                        if !refreshed_rooms.contains(room_id) {
+                            refreshed_rooms.push(*room_id);
+                        }
+                    } else if !rolled_back_rooms.contains(room_id) {
+                        rolled_back_rooms.push(*room_id);
+                    }
+                }
+            }
+        }
+
+        // 同步刷新本次参与链上的上层关系词 3D 向量（不触碰任何链外无关旧房！）
+        for &rid in &res.equation_phi.room_chain {
+            if rid < self.rooms.len() && !refreshed_rooms.contains(&rid) {
+                self.rooms[rid].refresh_relation_vec3();
+                self.sync_room_to_graph(rid);
+                refreshed_rooms.push(rid);
+            }
+        }
+
+        ClosureRefreshReport {
+            accepted: true,
+            refreshed_rooms,
+            rolled_back_rooms,
         }
     }
 }

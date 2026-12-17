@@ -862,6 +862,83 @@ impl RelationRoom {
         }
     }
 
+    /// 闭环验真通过后的局部反哺刷新（只微调当前命中的受影响关系房，绝不破坏任何已答对旧句）：
+    /// 拍完整快照 → 用较小学习率联合加固已验路径与房内旧句 → 复验全部旧句零损且排序不退化；
+    /// 一旦出现旧句退化立刻 0-bit 回滚并返回 `false`。
+    pub fn reinforce_verified_sequence(&mut self, seq: &[String], steps: usize) -> bool {
+        if seq.len() < 2 || !seq.iter().all(|t| self.word_vecs.contains_key(t)) {
+            return false;
+        }
+        let snapshot = self.clone();
+        let old_losses: Vec<f64> = self
+            .sentences
+            .iter()
+            .map(|s| self.sentence_pos_loss(s))
+            .collect();
+
+        let mut pos_sents = self.sentences.clone();
+        if !pos_sents.iter().any(|s| s == seq) {
+            pos_sents.push(seq.to_vec());
+        }
+        let negs = Self::build_room_negatives(&pos_sents);
+        let lr = self.cfg.lr * 0.35;
+        let mat_lr = lr * 0.35;
+
+        for _ in 0..steps {
+            let (dq, dk, du) = self.compute_batch_gradients(&pos_sents, &negs);
+            let mut total_sq = 0.0;
+            for r in 0..REL_DIM {
+                for c in 0..self.raw_dim {
+                    total_sq += dq[r][c] * dq[r][c] + dk[r][c] * dk[r][c];
+                }
+            }
+            for g in du.values() {
+                for &x in g {
+                    total_sq += x * x;
+                }
+            }
+            if total_sq < 1e-10 {
+                break;
+            }
+            let scale = if total_sq.sqrt() > 3.0 {
+                3.0 / total_sq.sqrt()
+            } else {
+                1.0
+            };
+
+            for (tok, g) in &du {
+                if self.pinned_words.contains(tok) {
+                    continue;
+                }
+                if let Some(u) = self.word_vecs.get_mut(tok) {
+                    for c in 0..self.raw_dim {
+                        u[c] -= lr * g[c] * scale;
+                    }
+                    normalize_vec(u);
+                }
+            }
+            if !self.lock_qk_for_interface {
+                for r in 0..REL_DIM {
+                    for c in 0..self.raw_dim {
+                        self.wq[r][c] = (self.wq[r][c] - mat_lr * dq[r][c] * scale).clamp(-2.5, 2.5);
+                        self.wk[r][c] = (self.wk[r][c] - mat_lr * dk[r][c] * scale).clamp(-2.5, 2.5);
+                    }
+                }
+            }
+        }
+
+        // 严格旧句保护复验：任何一条旧句受损或排序翻盘 -> 立即 0-bit 回滚！
+        for (i, s) in self.sentences.iter().enumerate() {
+            let new_l = self.sentence_pos_loss(s);
+            if new_l > old_losses[i] + 0.05 || !self.check_sentence_tail_rank(s) {
+                *self = snapshot;
+                return false;
+            }
+        }
+        self.refresh_relation_vec3();
+        true
+    }
+
     /// 结晶本房的恒定 3 维关系词向量（由本房所有正句的 3D Q/K 耦合主方向确定）。
     pub fn refresh_relation_vec3(&mut self) {
         let mut acc = [0.0; REL_DIM];
