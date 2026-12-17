@@ -8,6 +8,8 @@
 //! 5. 推理闭环：接收海马体「造句 + 蒙答案」草稿，用关系房 Q/K 实地验证——匹配留下、不匹配删掉（`forbidden_words`）再让海马体造句。
 
 pub mod cold_matrix;
+#[cfg(test)]
+mod galaxy_exp;
 pub mod inference;
 pub mod network;
 #[cfg(test)]
@@ -78,6 +80,14 @@ pub struct DraftVerifyLoopResult {
     pub rounds: usize,
     pub rejected_guesses: Vec<String>,
     pub history: Vec<(RealizeResult, Option<(usize, f64)>)>,
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct OverlapConsolidationReport {
+    pub inspected_pairs: usize,
+    pub merged_rooms: usize,
+    pub rival_boundaries_sharpened: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -529,6 +539,159 @@ impl RelationNetworkV2 {
                 ow.attach_relation(room_id, coord3);
             }
         }
+    }
+
+    /// 局部高重叠房展开重整（严格零 `O(R²)` 全库扫描，顺着客观词 `parent_relations` 链表局部发现重叠邻房）：
+    /// - 仅对同类型、共享非 `R_0` 实词 `≥ 2` 且重叠密度 `|V_a ∩ V_b| / min(|V_a|, |V_b|) >= min_overlap_ratio` 的局部房对触发；
+    /// - **出路 A（无冲突碎片合并）**：拍快照将 `R_b` 展开并入 `R_a` 联合重算，全部旧句零损且尾词 Top-1 保持则合并成 1 间大房；
+    /// - **出路 B（真 V 型互斥 / 主被动冤家）**：0-bit 回滚保持独立分房，并互把对方投影句序用统一相对排斥力推远，从此互不抢答！
+    /// - 全库其余无关旧房严格 0-bit 不动。
+    pub fn consolidate_overlapping_rooms(
+        &mut self,
+        min_overlap_ratio: f64,
+    ) -> OverlapConsolidationReport {
+        let mut rep = OverlapConsolidationReport::default();
+
+        // 1. 零 O(R²)：仅顺着参与 ≥ 2 间房的非 R_0 客观词链表累计邻房共享词数
+        let mut pair_shared: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+        for (w, ow) in &self.objective_words {
+            if self.is_r0_sponge_word(w) || ow.parent_relations.len() < 2 {
+                continue;
+            }
+            let rids: Vec<usize> = ow
+                .parent_relations
+                .iter()
+                .copied()
+                .filter(|&r| r < self.rooms.len() && !self.rooms[r].sentences.is_empty())
+                .collect();
+            for i in 0..rids.len() {
+                for j in (i + 1)..rids.len() {
+                    let (a, b) = if rids[i] < rids[j] {
+                        (rids[i], rids[j])
+                    } else {
+                        (rids[j], rids[i])
+                    };
+                    if self.room_containment_kind(a) == self.room_containment_kind(b) {
+                        *pair_shared.entry((a, b)).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        // 计算每间活跃房的非 R_0 实词数，筛出高重叠密度局部房对并按共享词数降序处理
+        let mut high_overlap: Vec<(usize, f64, usize, usize)> = Vec::new();
+        for ((ra, rb), sh) in pair_shared {
+            if sh < 2 {
+                continue;
+            }
+            let va = self.rooms[ra]
+                .word_vecs
+                .keys()
+                .filter(|w| inference::parse_rel_token(w).is_none() && !self.is_r0_sponge_word(w))
+                .count();
+            let vb = self.rooms[rb]
+                .word_vecs
+                .keys()
+                .filter(|w| inference::parse_rel_token(w).is_none() && !self.is_r0_sponge_word(w))
+                .count();
+            let min_v = va.min(vb);
+            if min_v == 0 {
+                continue;
+            }
+            let ratio = (sh as f64) / (min_v as f64);
+            if ratio >= min_overlap_ratio {
+                high_overlap.push((sh, ratio, ra, rb));
+            }
+        }
+        high_overlap.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let mut retired: FxHashSet<usize> = FxHashSet::default();
+        for (_, _, ra, rb) in high_overlap {
+            if retired.contains(&ra) || retired.contains(&rb) {
+                continue;
+            }
+            if self.rooms[ra].sentences.is_empty() || self.rooms[rb].sentences.is_empty() {
+                continue;
+            }
+            // 不合并已被其他跨房接口钉住的专属单句后果房
+            if self.rooms[ra].sentences.len() == 1
+                && self.relation_words.get(ra).map(|rw| !rw.parent_relations.is_empty()).unwrap_or(false)
+            {
+                continue;
+            }
+            if self.rooms[rb].sentences.len() == 1
+                && self.relation_words.get(rb).map(|rw| !rw.parent_relations.is_empty()).unwrap_or(false)
+            {
+                continue;
+            }
+            rep.inspected_pairs += 1;
+
+            // 出路 A：拍快照，尝试将 rb 的句子全部展开并入 ra
+            let snap_ra = self.rooms[ra].clone();
+            let rb_sents = self.rooms[rb].sentences.clone();
+            let rb_raws = self.rooms[rb].raw_core_sentences.clone();
+            let mut all_merged = true;
+            for (idx, s) in rb_sents.iter().enumerate() {
+                let raw = rb_raws.get(idx).cloned().unwrap_or_else(|| s.clone());
+                match self.rooms[ra].try_admit_with_context(
+                    s.clone(),
+                    raw,
+                    Some(&self.word_base_b),
+                ) {
+                    AdmitOutcome::Merged { .. } => {}
+                    AdmitOutcome::RejectedVConflict(_) => {
+                        all_merged = false;
+                        break;
+                    }
+                }
+            }
+
+            if all_merged {
+                // 合并成功：退役 rb，把客观词链表里指向 rb 的指针重定向到 ra，无关旧房 0-bit 不动！
+                retired.insert(rb);
+                self.rooms[rb].sentences.clear();
+                self.rooms[rb].raw_core_sentences.clear();
+                self.rooms[rb].word_vecs.clear();
+                for ow in self.objective_words.values_mut() {
+                    ow.parent_relations.retain(|&r| r != rb);
+                    ow.slices.retain(|&(r, _)| r != rb);
+                }
+                if self.room_containment_kind(ra) == inference::ContainmentKind::ObjectiveOnly {
+                    self.sync_room_to_graph(ra);
+                } else {
+                    self.sync_mixed_room_to_graph(ra);
+                }
+                rep.merged_rooms += 1;
+            } else {
+                // 出路 B：真 V 型冲突 / 冤家房 -> 0-bit 回滚 ra，保持分房并互划静默边界！
+                self.rooms[ra] = snap_ra;
+                let ra_sents = self.rooms[ra].sentences.clone();
+                let ok_a = self.rooms[ra].reinforce_against_rival_sentences(&rb_sents, 40);
+                let ok_b = self.rooms[rb].reinforce_against_rival_sentences(&ra_sents, 40);
+                if ok_a {
+                    if self.room_containment_kind(ra) == inference::ContainmentKind::ObjectiveOnly {
+                        self.sync_room_to_graph(ra);
+                    } else {
+                        self.sync_mixed_room_to_graph(ra);
+                    }
+                    rep.rival_boundaries_sharpened += 1;
+                }
+                if ok_b {
+                    if self.room_containment_kind(rb) == inference::ContainmentKind::ObjectiveOnly {
+                        self.sync_room_to_graph(rb);
+                    } else {
+                        self.sync_mixed_room_to_graph(rb);
+                    }
+                    rep.rival_boundaries_sharpened += 1;
+                }
+            }
+        }
+        rep
     }
 
     /// 直接接收已切好词的句子批执行冷启动/增量落位（便于隔离单测与复用）。
@@ -2036,5 +2199,145 @@ mod tests {
             );
             assert_eq!(res.equation_phi.violation_energy, 0.0);
         }
+    }
+
+    /// R-T15：纯相对力 3D 单房容量突破（不再硬逼 >95° 钝角）+ 局部链表高重叠房展开重整（出路 A 合并 & 出路 B 冤家静默边界 + 无关旧房 0-bit 不动）。
+    #[test]
+    fn r_t15_relative_force_3d_capacity_and_local_overlap_consolidation() {
+        // 1. 纯相对力单房容量实测：12 组一对一「刘邦 封 人_i -> 爵位_i」（共 26 词！）
+        let pairs = [
+            ("韩信", "齐王"),
+            ("张耳", "赵王"),
+            ("彭越", "梁王"),
+            ("英布", "九江王"),
+            ("卢绾", "燕王"),
+            ("陈豨", "代王"),
+            ("吴芮", "长沙王"),
+            ("臧荼", "北王"),
+            ("韩王信", "韩王"),
+            ("刘肥", "齐公"),
+            ("刘交", "楚王"),
+            ("刘贾", "荆王"),
+        ];
+        let mut cap_net = RelationNetworkV2::new(RelationV2Config::default());
+        let cap_batch: Vec<(String, Vec<String>)> = pairs
+            .iter()
+            .map(|(p, t)| {
+                (
+                    format!("刘邦封{}为{}。", p, t),
+                    vec!["刘邦".into(), "封".into(), (*p).into(), (*t).into()],
+                )
+            })
+            .collect();
+        let cap_rep = cap_net.ingest_tokenized_batch(&cap_batch);
+        let max_room_sents = cap_net
+            .rooms
+            .iter()
+            .map(|r| r.sentences.len())
+            .max()
+            .unwrap_or(0);
+        let max_room_words = cap_net
+            .rooms
+            .iter()
+            .map(|r| r.word_vecs.len())
+            .max()
+            .unwrap_or(0);
+        let mut recall_ok = 0usize;
+        for (p, t) in &pairs {
+            let pref = vec!["刘邦".to_string(), "封".to_string(), (*p).to_string()];
+            let hit = cap_net.rooms.iter().any(|r| {
+                r.contains_word(p)
+                    && r.query_target(&pref)
+                        .first()
+                        .map(|(w, _)| w == t)
+                        .unwrap_or(false)
+            });
+            if hit {
+                recall_ok += 1;
+            }
+        }
+        println!(
+            "[R-T15A Capacity] pairs=12 rooms={} max_room_sents={} max_room_words={} recall={}/12",
+            cap_rep.total_rooms, max_room_sents, max_room_words, recall_ok
+        );
+        assert_eq!(recall_ok, 12, "all 12 pairs must be recalled 100%");
+        assert!(
+            max_room_sents >= 8,
+            "pure relative force should pack >= 8 1-to-1 pairs into 1 3D room (was capped at 4-6 under obtuse -0.35), got {}",
+            max_room_sents
+        );
+
+        // 2. 局部高重叠房展开重整：
+        //    - 主动房（周宁封林青为队长）与被动冤家房（林青被周宁封为将军）共享 4 词（密度 80%）；
+        //    - 另加一间完全无关的水果房，严格检验重整后水果房 0-bit 不动！
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let r0 = RelationRoom::new(
+            0,
+            vec!["周宁".into(), "封".into(), "林青".into(), "为".into(), "队长".into()],
+            net.cfg.seed,
+            net.cfg.room_cfg.clone(),
+        );
+        let rv0 = r0.relation_vec3;
+        net.rooms.push(r0);
+        net.relation_words.push(RelationWord::new(0, 0, rv0));
+        net.sync_room_to_graph(0);
+
+        let mut r1 = RelationRoom::new(
+            1,
+            vec!["林青".into(), "被".into(), "周宁".into(), "封".into(), "为".into(), "将军".into()],
+            net.cfg.seed,
+            net.cfg.room_cfg.clone(),
+        );
+        let _ = r1.try_admit(vec![
+            "魏平".into(),
+            "被".into(),
+            "小方".into(),
+            "封".into(),
+            "为".into(),
+            "领队".into(),
+        ]);
+        let rv1 = r1.relation_vec3;
+        net.rooms.push(r1);
+        net.relation_words.push(RelationWord::new(1, 1, rv1));
+        net.sync_room_to_graph(1);
+
+        let r2 = RelationRoom::new(
+            2,
+            vec!["苹果".into(), "甜".into(), "水果".into()],
+            net.cfg.seed,
+            net.cfg.room_cfg.clone(),
+        );
+        let rv2 = r2.relation_vec3;
+        net.rooms.push(r2);
+        net.relation_words.push(RelationWord::new(2, 2, rv2));
+        net.sync_room_to_graph(2);
+        let fruit_ck_before = net.rooms[2].exact_checksum();
+
+        let active_pref = vec!["周宁".into(), "封".into(), "林青".into(), "为".into()];
+        let passive_score_before = net.rooms[1].verify_sentence_score(&active_pref);
+        let cons_rep = net.consolidate_overlapping_rooms(0.50);
+        let passive_score_after = if net.rooms[1].sentences.is_empty() {
+            None
+        } else {
+            net.rooms[1].verify_sentence_score(&active_pref)
+        };
+        let active_res = net.infer_recursive_closed_loop(&active_pref, None, 4);
+        println!(
+            "[R-T15B Consolidate] rep={:?} passive_on_active={:?}->{:?} active_derived={:?}",
+            cons_rep, passive_score_before, passive_score_after, active_res.newly_derived_words
+        );
+
+        assert!(cons_rep.inspected_pairs >= 1);
+        assert!(
+            active_res.newly_derived_words.contains(&"队长".to_string()),
+            "active query 周宁封林青为 must cleanly derive 队长, got {:?}",
+            active_res.newly_derived_words
+        );
+        // 无关水果房严格 0-bit 不动！
+        assert_eq!(
+            net.rooms[2].exact_checksum(),
+            fruit_ck_before,
+            "unrelated Fruit room must stay 0-bit untouched during local overlap consolidation!"
+        );
     }
 }

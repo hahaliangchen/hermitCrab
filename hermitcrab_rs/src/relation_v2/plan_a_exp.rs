@@ -575,6 +575,7 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
                 "Stage 3 episodic append must keep Stage 1-2 prefix 0-bit untouched!"
             );
             let _ = net.ingest_paragraphs_from_hippocampus(&hippo_s3, &transfer_paragraphs);
+            let cons = net.consolidate_overlapping_rooms(0.50);
             let elapsed_ms = t0.elapsed().as_millis();
 
             let (s1_ok, s1_tot, _) = eval_room_tail_retention(&net, &hippo_s3, s1_slice);
@@ -582,6 +583,8 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
             let (s3_ok, s3_tot, _) = eval_room_tail_retention(&net, &hippo_s3, s3_slice);
 
             let abs = net.discover_containment_abstractions();
+            let active_rooms = net.rooms.iter().filter(|r| !r.sentences.is_empty()).count();
+            let max_rm_words = net.rooms.iter().map(|r| r.word_vecs.len()).max().unwrap_or(0);
             let le_rooms = net.rooms.iter().filter(|r| r.contains_word("了")).count();
             let le_abs = abs
                 .iter()
@@ -593,7 +596,13 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
             let mut fc = 0usize;
             let mut dr = 0usize;
             for i in 0..net.rooms.len() {
+                if net.rooms[i].sentences.is_empty() {
+                    continue;
+                }
                 for j in (i + 1)..net.rooms.len() {
+                    if net.rooms[j].sentences.is_empty() {
+                        continue;
+                    }
                     match net.assess_spatial_assembly(i, j, 0.25).grade {
                         AssemblyGrade::Point => pt += 1,
                         AssemblyGrade::Edge => ed += 1,
@@ -612,19 +621,17 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
             r0_list.sort();
 
             println!(
-                "  r0={} seed={} | time={}ms rooms={}->{}->{} abs={}(了_abs={}) 了_rooms={} r0_prom={} | S1_0bit={}/{} | ret S1:{}/{} S2:{}/{} S3:{}/{} | asm(Pt={},Ed={},Fc={},Dr={})",
+                "  r0={} seed={} | time={}ms active_rooms={}(mrg={},riv={},maxW={}) abs={}(了_abs={}) 了_rooms={} | ret S1:{}/{} S2:{}/{} S3:{}/{} | asm(Pt={},Ed={},Fc={},Dr={})",
                 use_r0,
                 seed,
                 elapsed_ms,
-                s1_rooms,
-                s2_rooms,
-                net.rooms.len(),
+                active_rooms,
+                cons.merged_rooms,
+                cons.rival_boundaries_sharpened,
+                max_rm_words,
                 abs.len(),
                 le_abs,
                 le_rooms,
-                net.r0_promotions,
-                s1_0bit,
-                s1_rooms,
                 s1_ok,
                 s1_tot,
                 s2_ok,
@@ -636,6 +643,7 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
                 fc,
                 dr
             );
+            let _ = (s1_rooms, s2_rooms, s1_0bit);
             if *seed == 31 {
                 println!("    [seed31 r0_vocab]: {:?}", r0_list);
                 if !s2_fails.is_empty() {

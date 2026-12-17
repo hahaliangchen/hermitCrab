@@ -766,8 +766,8 @@ impl RelationNetworkV2 {
             let cb = room_query_coverage(b);
             let fa = room_prefix_fit(a);
             let fb = room_prefix_fit(b);
-            let fa_ok = fa > 0.35;
-            let fb_ok = fb > 0.35;
+            let fa_ok = fa > 0.70;
+            let fb_ok = fb > 0.70;
             let ma = self.room_containment_kind(a) != ContainmentKind::ObjectiveOnly;
             let mb = self.room_containment_kind(b) != ContainmentKind::ObjectiveOnly;
             let sa = b1_score_map.get(&a).copied().unwrap_or(0.0);
@@ -1055,7 +1055,7 @@ impl RelationNetworkV2 {
                     // 校验通过后再定向推出目标后果关系词 `@R_next` 并立刻实时下潜到后果叶房！
                     let prefix_consistent = self.rooms[room_id]
                         .verify_sentence_score(&parent_prefix)
-                        .map(|s| s > 0.35)
+                        .map(|s| s > 0.70)
                         .unwrap_or(false);
                     if prefix_consistent {
                         let ranked = self.rooms[room_id].query_target(&parent_prefix);
@@ -1137,7 +1137,7 @@ impl RelationNetworkV2 {
         if prefix.len() >= 2
             && !room
                 .verify_sentence_score(&prefix)
-                .map(|s| s > 0.35)
+                .map(|s| s > 0.70)
                 .unwrap_or(false)
         {
             return;

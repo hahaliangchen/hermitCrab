@@ -23,8 +23,11 @@ const ROOM_GAMMA: f64 = 0.72;
 
 #[derive(Debug, Clone)]
 pub struct RoomConfig {
+    /// 正句尺度基准（维持正向共振 > 0，同时被 `R_0` Wave-1 复用为零新增超参阈值）
     pub pos_margin: f64,
-    pub neg_margin: f64,
+    /// 统一相对排斥间隔 `ReLU(sep_margin - (z_pos - z_neg))^2`：
+    /// 不设任何绝对负壁（不硬逼 `> 95°` 钝角，也不区分负例类型设不同距离），纯靠正负相对力自动平衡 3D 球面排布！
+    pub sep_margin: f64,
     pub fit_steps: usize,
     pub lr: f64,
     /// 阀门 1：共享词与 Q/K 梯度负夹角阈值（低于此值判为 V 型反向撕扯）
@@ -44,7 +47,7 @@ impl Default for RoomConfig {
     fn default() -> Self {
         Self {
             pos_margin: 1.4,
-            neg_margin: -0.35,
+            sep_margin: 1.0,
             fit_steps: 90,
             lr: 0.08,
             v_grad_cos_threshold: -0.15,
@@ -432,6 +435,23 @@ impl RelationRoom {
             }
         }
         Some(min_z)
+    }
+
+    /// 计算句子最后一步 `t = m - 1` 的 Q/K 点积分数（供统一相对排斥力使用）。
+    fn sentence_tail_score(&self, tokens: &[String]) -> Option<f64> {
+        let m = tokens.len();
+        if m < 2 || !tokens.iter().all(|t| self.word_vecs.contains_key(t)) {
+            return None;
+        }
+        let mut left = [0.0; REL_DIM];
+        for tok in &tokens[..m - 1] {
+            let q = self.proj_q(&self.word_vecs[tok]);
+            for d in 0..REL_DIM {
+                left[d] = ROOM_GAMMA * left[d] + q[d];
+            }
+        }
+        let k_last = self.proj_k(&self.word_vecs[&tokens[m - 1]]);
+        Some(dot3(&left, &k_last))
     }
 
     /// 构造本房内自动对比负例（零作弊，纯由房内已有句子生成）：
@@ -865,6 +885,9 @@ impl RelationRoom {
         ];
         let mut du: FxHashMap<String, Vec<f64>> = FxHashMap::default();
 
+        // 1. 正句引力 + 缓存每条正句前缀的当前尾步正分 z_pos_tail（供统一相对排斥力使用）
+        let mut prefix_pos_tail: FxHashMap<Vec<String>, (String, f64)> = FxHashMap::default();
+        let mut pos_ref_min = f64::INFINITY;
         for s in pos_sents {
             self.accum_sentence_grad(
                 s,
@@ -876,11 +899,67 @@ impl RelationRoom {
                 &mut dk,
                 &mut du,
             );
+            if let Some(sc) = self.verify_sentence_score(s) {
+                if sc < pos_ref_min {
+                    pos_ref_min = sc;
+                }
+            }
+            if s.len() >= 2 {
+                if let Some(zt) = self.sentence_tail_score(s) {
+                    prefix_pos_tail
+                        .insert(s[..s.len() - 1].to_vec(), (s.last().unwrap().clone(), zt));
+                }
+            }
         }
+        let seq_z_ref = if pos_ref_min.is_finite() {
+            pos_ref_min.max(self.cfg.pos_margin)
+        } else {
+            self.cfg.pos_margin
+        };
+
+        // 2. 统一相对排斥力 `ReLU(sep_margin - (z_pos - z_neg))^2`（不设绝对负壁、不区分负例类型！）：
+        //    只要 z_neg 已经离 z_pos 足够远（差值 >= sep_margin），排斥力立刻自然归零，绝不硬逼 >95° 钝角！
         for (s, tail_only) in neg_sents {
+            if *tail_only && s.len() >= 2 {
+                let pref = &s[..s.len() - 1];
+                if let Some((true_tail, z_pos_tail)) = prefix_pos_tail.get(pref) {
+                    let target_neg = *z_pos_tail - self.cfg.sep_margin;
+                    if let Some(z_neg_tail) = self.sentence_tail_score(s) {
+                        if z_neg_tail > target_neg {
+                            // 同一个前缀的相对力：同时把负尾推低、把真尾拉高（双向弹簧排斥）
+                            self.accum_sentence_grad(
+                                s,
+                                target_neg,
+                                false,
+                                true,
+                                0.85,
+                                &mut dq,
+                                &mut dk,
+                                &mut du,
+                            );
+                            let mut pos_s = pref.to_vec();
+                            pos_s.push(true_tail.clone());
+                            let pos_pull_target = z_neg_tail + self.cfg.sep_margin;
+                            self.accum_sentence_grad(
+                                &pos_s,
+                                pos_pull_target,
+                                true,
+                                true,
+                                0.55,
+                                &mut dq,
+                                &mut dk,
+                                &mut du,
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
+            // 整句逆序 / 对家冤家负例：复用完全相同的相对间隔 `seq_z_ref - sep_margin`
+            let target_neg = seq_z_ref - self.cfg.sep_margin;
             self.accum_sentence_grad(
                 s,
-                self.cfg.neg_margin,
+                target_neg,
                 false,
                 *tail_only,
                 0.85,
@@ -1180,6 +1259,103 @@ impl RelationRoom {
         for (i, s) in self.sentences.iter().enumerate() {
             let new_l = self.sentence_pos_loss(s);
             if new_l > old_losses[i] + 0.05 || !self.check_sentence_tail_rank(s) {
+                *self = snapshot;
+                return false;
+            }
+        }
+        self.refresh_relation_vec3();
+        true
+    }
+
+    /// 局部高重叠冤家房（出路 B）静默边界加固：
+    /// 用完全相同的统一相对排斥力，把对家冤家房的冲突句序在本房内自然推远，使本房面对对家句式保持静默不抢答；
+    /// 拍完整快照，任一旧句退化或尾词排序翻盘立刻 0-bit 无损回滚！
+    pub fn reinforce_against_rival_sentences(
+        &mut self,
+        rival_sents: &[Vec<String>],
+        steps: usize,
+    ) -> bool {
+        // 将对家句序按相对词序投影到本房已收录词表上（例如主动句「周宁封林青为队长」投影到被动房即得「周宁封林青为」），
+        // 若投影后 ≥ 2 词且不是本房任何正句或正句前缀，则作为对家边界负例用统一相对排斥力推远！
+        let mut valid_rivals: Vec<(Vec<String>, bool)> = Vec::new();
+        let mut seen_rivals: FxHashSet<Vec<String>> = FxHashSet::default();
+        for rs in rival_sents {
+            let proj: Vec<String> = rs
+                .iter()
+                .filter(|t| self.word_vecs.contains_key(*t))
+                .cloned()
+                .collect();
+            if proj.len() < 2 {
+                continue;
+            }
+            let is_own_prefix = self
+                .sentences
+                .iter()
+                .any(|s| s.len() >= proj.len() && s[..proj.len()] == proj[..]);
+            if !is_own_prefix && seen_rivals.insert(proj.clone()) {
+                valid_rivals.push((proj, false));
+            }
+        }
+        if valid_rivals.is_empty() {
+            return false;
+        }
+
+        let snapshot = self.clone();
+        let old_losses: Vec<f64> = self
+            .sentences
+            .iter()
+            .map(|s| self.sentence_pos_loss(s))
+            .collect();
+        let mut negs = Self::build_room_negatives(&self.sentences);
+        negs.extend(valid_rivals);
+
+        let lr = self.cfg.lr * 0.55;
+        let mat_lr = lr * 0.35;
+        for _ in 0..steps {
+            let (dq, dk, du) = self.compute_batch_gradients(&self.sentences, &negs);
+            let mut total_sq = 0.0;
+            for r in 0..REL_DIM {
+                for c in 0..self.raw_dim {
+                    total_sq += dq[r][c] * dq[r][c] + dk[r][c] * dk[r][c];
+                }
+            }
+            for g in du.values() {
+                for &x in g {
+                    total_sq += x * x;
+                }
+            }
+            if total_sq < 1e-10 {
+                break;
+            }
+            let scale = if total_sq.sqrt() > 3.5 {
+                3.5 / total_sq.sqrt()
+            } else {
+                1.0
+            };
+            for (tok, g) in &du {
+                if self.pinned_words.contains(tok) {
+                    continue;
+                }
+                if let Some(u) = self.word_vecs.get_mut(tok) {
+                    for c in 0..self.raw_dim {
+                        u[c] -= lr * g[c] * scale;
+                    }
+                    normalize_vec(u);
+                }
+            }
+            if !self.lock_qk_for_interface {
+                for r in 0..REL_DIM {
+                    for c in 0..self.raw_dim {
+                        self.wq[r][c] = (self.wq[r][c] - mat_lr * dq[r][c] * scale).clamp(-2.5, 2.5);
+                        self.wk[r][c] = (self.wk[r][c] - mat_lr * dk[r][c] * scale).clamp(-2.5, 2.5);
+                    }
+                }
+            }
+        }
+
+        for (i, s) in self.sentences.iter().enumerate() {
+            let new_l = self.sentence_pos_loss(s);
+            if new_l > old_losses[i] + 0.08 || !self.check_sentence_tail_rank(s) {
                 *self = snapshot;
                 return false;
             }
