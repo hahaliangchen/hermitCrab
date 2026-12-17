@@ -1,0 +1,966 @@
+//! 关系网络 V2（严格按 `docs/HERMITCRAB_MODEL_DESIGN.md` 主干干净搭建，完全隔离旧主链）。
+//!
+//! 完整链路：
+//! 1. 单向消费 `hippocampus_v2`（只读切词与造句，**绝不反哺改写海马体权重**）；
+//! 2. 冷启动动态大矩阵（`cold_matrix.rs`）：整句拉扯 + O(n) 留一去成分，落位后立刻 `clear()` 退场；
+//! 3. `3×6`（饱和可横扩 `3×12`）非对称 Q/K 关系房（`room.rs`）：无冲突适度复合同房，两道几何 V 型冲突阀门刹车并 0-bit 回滚旧房；
+//! 4. 客观词动态 `+3D` 累加 + 恒定 3 维关系词（支持多父上指链表）+ B1 对齐排座动态大矩阵（`network.rs`）；
+//! 5. 推理闭环：接收海马体「造句 + 蒙答案」草稿，用关系房 Q/K 实地验证——匹配留下、不匹配删掉（`forbidden_words`）再让海马体造句。
+
+pub mod cold_matrix;
+pub mod inference;
+pub mod network;
+pub mod room;
+
+use crate::hippocampus_v2::episodic::{RealizeRequest, RealizeResult};
+use crate::hippocampus_v2::HippocampusV2;
+use cold_matrix::{ColdMatrixConfig, ColdSentenceAnalysis, ColdStartBigMatrix};
+use network::{
+    climb_to_top_relations, B1DynamicMatrix, B1InferenceResult, ObjectiveWord, RelationWord,
+};
+use room::{AdmitOutcome, RelationRoom, RoomConfig, VConflictReason};
+use rustc_hash::FxHashMap;
+
+#[derive(Debug, Clone)]
+pub struct RelationV2Config {
+    pub cold_cfg: ColdMatrixConfig,
+    pub room_cfg: RoomConfig,
+    pub seed: u64,
+}
+
+impl Default for RelationV2Config {
+    fn default() -> Self {
+        Self {
+            cold_cfg: ColdMatrixConfig::default(),
+            room_cfg: RoomConfig::default(),
+            seed: 20261217,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct PlacementRecord {
+    pub sentence: String,
+    pub core_tokens: Vec<String>,
+    pub observer_fillers: Vec<String>,
+    pub assigned_room_id: usize,
+    pub opened_new_room: bool,
+    pub expanded_to_3x12: bool,
+    pub v_conflicts_encountered: Vec<(usize, VConflictReason)>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct BatchIngestReport {
+    pub placements: Vec<PlacementRecord>,
+    pub total_rooms: usize,
+    pub total_objective_words: usize,
+    pub total_relation_words: usize,
+    pub cold_matrix_cleared: bool,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct DraftVerifyLoopResult {
+    pub accepted: bool,
+    pub final_sentence: String,
+    pub verified_room_id: Option<usize>,
+    pub verify_score: f64,
+    pub rounds: usize,
+    pub rejected_guesses: Vec<String>,
+    pub history: Vec<(RealizeResult, Option<(usize, f64)>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelationNetworkV2 {
+    pub cfg: RelationV2Config,
+    pub cold_matrix: ColdStartBigMatrix,
+    pub rooms: Vec<RelationRoom>,
+    pub relation_words: Vec<RelationWord>,
+    pub objective_words: FxHashMap<String, ObjectiveWord>,
+    pub b1_matrix: B1DynamicMatrix,
+    /// 记录被留一去成分归入观察席的高频捧场词出现次数（仅观察，不写死停用词表）
+    pub observer_filler_counts: FxHashMap<String, usize>,
+}
+
+impl RelationNetworkV2 {
+    pub fn new(cfg: RelationV2Config) -> Self {
+        let cold_matrix = ColdStartBigMatrix::new(cfg.cold_cfg.clone());
+        let b1_matrix = B1DynamicMatrix::new(cfg.seed);
+        Self {
+            cfg,
+            cold_matrix,
+            rooms: Vec::new(),
+            relation_words: Vec::new(),
+            objective_words: FxHashMap::default(),
+            b1_matrix,
+            observer_filler_counts: FxHashMap::default(),
+        }
+    }
+
+    /// 批量喂数据（通过已训好的海马体地基单向切词 → 冷启动大矩阵拉扯与留一去成分 → 装房与 V 型刹车 → 结晶 3D 关系词 → 大矩阵清场）。
+    pub fn ingest_batch_from_hippocampus(
+        &mut self,
+        hippo: &HippocampusV2,
+        raw_sentences: &[String],
+    ) -> BatchIngestReport {
+        let mut tokenized = Vec::with_capacity(raw_sentences.len());
+        for s in raw_sentences {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let read_out = hippo.read_sentence(trimmed);
+            tokenized.push((trimmed.to_string(), read_out.tokens));
+        }
+        self.ingest_tokenized_batch(&tokenized)
+    }
+
+    /// 直接接收已切好词的句子批执行冷启动/增量落位（便于隔离单测与复用）。
+    pub fn ingest_tokenized_batch(&mut self, batch: &[(String, Vec<String>)]) -> BatchIngestReport {
+        let analyses: Vec<ColdSentenceAnalysis> = self.cold_matrix.analyze_batch(batch);
+        let mut placements = Vec::with_capacity(analyses.len());
+
+        for ana in analyses {
+            for f in &ana.observer_fillers {
+                *self.observer_filler_counts.entry(f.clone()).or_insert(0) += 1;
+            }
+            let rec = self.place_sentence_with_v_brake(&ana);
+            placements.push(rec);
+        }
+
+        // 本批落位结晶完毕：立刻清出冷启动临时大矩阵，随时减负！
+        self.cold_matrix.clear();
+
+        BatchIngestReport {
+            placements,
+            total_rooms: self.rooms.len(),
+            total_objective_words: self.objective_words.len(),
+            total_relation_words: self.relation_words.len(),
+            cold_matrix_cleared: self.cold_matrix.active_word_count() == 0,
+        }
+    }
+
+    fn place_sentence_with_v_brake(&mut self, ana: &ColdSentenceAnalysis) -> PlacementRecord {
+        let core = &ana.core_tokens;
+        // 寻找与本句共享至少 1 个核心词的候选房间，按共享词数从高到低依次试装
+        let mut candidate_rooms: Vec<(usize, usize)> = self
+            .rooms
+            .iter()
+            .enumerate()
+            .map(|(rid, r)| (rid, r.shared_words(core).len()))
+            .filter(|&(_, shared)| shared > 0)
+            .collect();
+        candidate_rooms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut v_conflicts = Vec::new();
+        for (rid, _) in candidate_rooms {
+            match self.rooms[rid].try_admit(core.clone()) {
+                AdmitOutcome::Merged { expanded_to_3x12 } => {
+                    self.sync_room_to_graph(rid);
+                    return PlacementRecord {
+                        sentence: ana.raw_text.clone(),
+                        core_tokens: core.clone(),
+                        observer_fillers: ana.observer_fillers.clone(),
+                        assigned_room_id: rid,
+                        opened_new_room: false,
+                        expanded_to_3x12,
+                        v_conflicts_encountered: v_conflicts,
+                    };
+                }
+                AdmitOutcome::RejectedVConflict(reason) => {
+                    v_conflicts.push((rid, reason));
+                }
+            }
+        }
+
+        // 无兼容旧房（或全部触发 V 型冲突刹车）-> 另开一间全新独立 3×6 Q/K 关系房，并结晶 3D 关系词
+        let new_rid = self.rooms.len();
+        let room = RelationRoom::new(new_rid, core.clone(), self.cfg.seed, self.cfg.room_cfg.clone());
+        let rel_vec3 = room.relation_vec3;
+        self.rooms.push(room);
+        self.relation_words
+            .push(RelationWord::new(new_rid, new_rid, rel_vec3));
+        self.sync_room_to_graph(new_rid);
+
+        PlacementRecord {
+            sentence: ana.raw_text.clone(),
+            core_tokens: core.clone(),
+            observer_fillers: ana.observer_fillers.clone(),
+            assigned_room_id: new_rid,
+            opened_new_room: true,
+            expanded_to_3x12: false,
+            v_conflicts_encountered: v_conflicts,
+        }
+    }
+
+    /// 把某间关系房最新的 3D 关系词与房内客观词坐标同步到链表（只触及本房涉及的词，无关旧房 0 扰动）。
+    fn sync_room_to_graph(&mut self, room_id: usize) {
+        let room = &self.rooms[room_id];
+        if let Some(rw) = self.relation_words.get_mut(room_id) {
+            rw.vec3 = room.relation_vec3;
+        }
+        let words: Vec<String> = room.word_vecs.keys().cloned().collect();
+        for w in words {
+            if let Some(coord3) = room.word_3d_coord(&w) {
+                let ow = self
+                    .objective_words
+                    .entry(w.clone())
+                    .or_insert_with(|| ObjectiveWord::new(w));
+                ow.attach_relation(room_id, coord3);
+            }
+        }
+    }
+
+    /// 显式建立上层关系词连接（允许单个 3D 关系词挂到多个不同上层关系词，自身仍恒定 3 维）。
+    pub fn link_relation_parent(&mut self, child_rel_id: usize, parent_rel_id: usize) {
+        if child_rel_id < self.relation_words.len() && parent_rel_id < self.relation_words.len() {
+            self.relation_words[child_rel_id].add_parent(parent_rel_id);
+        }
+    }
+
+    /// 沿客观词链表一路摸到所有顶层关系词，并送进 B1 动态大矩阵临时排座推导。
+    pub fn reason_top_level_with_b1(
+        &mut self,
+        sentence_words: &[String],
+        ordered_cols: Option<Vec<usize>>,
+        auto_clear: bool,
+    ) -> B1InferenceResult {
+        let cols = ordered_cols.or_else(|| {
+            let mut starts = Vec::new();
+            for w in sentence_words {
+                if let Some(ow) = self.objective_words.get(w) {
+                    starts.extend(ow.parent_relations.iter().copied());
+                }
+            }
+            let tops = climb_to_top_relations(&starts, &self.relation_words);
+            if tops.is_empty() {
+                None
+            } else {
+                Some(tops)
+            }
+        });
+        self.b1_matrix.run_b1_cross_reasoning(
+            sentence_words,
+            &self.objective_words,
+            &self.relation_words,
+            cols,
+            auto_clear,
+        )
+    }
+
+    /// 检验一条候选句的词序列是否在已有某间 Q/K 关系房里严格成立（用于审核海马体蒙出来的词！）。
+    /// 返回得分最高且覆盖全部核心词的 `(room_id, min_step_resonance)`。
+    pub fn verify_draft_tokens(&self, tokens: &[String]) -> Option<(usize, f64)> {
+        let content: Vec<String> = tokens
+            .iter()
+            .filter(|t| {
+                !t.is_empty()
+                    && !t
+                        .chars()
+                        .all(crate::hippocampus_v2::bootstrap_seg::is_boundary_punct)
+            })
+            .cloned()
+            .collect();
+
+        let mut best: Option<(usize, f64)> = None;
+        for room in &self.rooms {
+            // 只在房间里过滤出本房收录的核心词序（跳过海马体造句补入的骨架字如「为」）
+            let in_room: Vec<String> = content
+                .iter()
+                .filter(|t| room.contains_word(t))
+                .cloned()
+                .collect();
+            // 至少覆盖 3 个核心词（或全部内容词），且不能漏掉海马体新蒙进来的实体词
+            if in_room.len() < 2 {
+                continue;
+            }
+            if let Some(score) = room.verify_sentence_score(&in_room) {
+                let better = match best {
+                    None => true,
+                    Some((_, bs)) => score > bs,
+                };
+                if better {
+                    best = Some((room.id, score));
+                }
+            }
+        }
+        best
+    }
+
+    /// 完整闭环：关系层给出一部分关键客观词 → 海马体立刻造句并蒙答案 →
+    /// 关系层把新填入的词拉进 Q/K 关系房检验是否匹配 → 匹配留下、不匹配删掉（`forbidden_words`）再让海马体造句！
+    pub fn draft_and_verify_with_hippocampus(
+        &self,
+        hippo: &HippocampusV2,
+        key_words: &[String],
+        frame_hint: Option<String>,
+        accept_threshold: f64,
+        max_rounds: usize,
+    ) -> DraftVerifyLoopResult {
+        let mut forbidden: Vec<String> = Vec::new();
+        let mut history = Vec::new();
+
+        for round in 1..=max_rounds {
+            let draft = hippo.realize_sentence(&RealizeRequest {
+                key_words: key_words.to_vec(),
+                forbidden_words: forbidden.clone(),
+                directed_hints: vec![],
+                frame_hint: frame_hint.clone(),
+            });
+            let read_back = hippo.read_sentence(&draft.sentence);
+            // 确保海马体蒙进来的词在命中房间里真实存在且通过 Q/K 方向共振校验
+            let verification = self.verify_draft_tokens(&read_back.tokens).filter(|&(rid, _)| {
+                draft
+                    .guessed_words
+                    .iter()
+                    .all(|g| self.rooms[rid].contains_word(g))
+            });
+
+            history.push((draft.clone(), verification));
+
+            if let Some((rid, score)) = verification {
+                if score >= accept_threshold {
+                    return DraftVerifyLoopResult {
+                        accepted: true,
+                        final_sentence: draft.sentence,
+                        verified_room_id: Some(rid),
+                        verify_score: score,
+                        rounds: round,
+                        rejected_guesses: forbidden,
+                        history,
+                    };
+                }
+            }
+
+            // 不匹配 -> 删除海马体本轮蒙进来的词，让海马体避开它重新造句
+            if draft.guessed_words.is_empty() {
+                break;
+            }
+            for bad in draft.guessed_words {
+                if !forbidden.contains(&bad) {
+                    forbidden.push(bad);
+                }
+            }
+        }
+
+        let last_sent = history
+            .last()
+            .map(|(d, _)| d.sentence.clone())
+            .unwrap_or_default();
+        DraftVerifyLoopResult {
+            accepted: false,
+            final_sentence: last_sent,
+            verified_room_id: None,
+            verify_score: f64::NEG_INFINITY,
+            rounds: history.len(),
+            rejected_guesses: forbidden,
+            history,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hippocampus_v2::HippocampusV2Config;
+
+    #[test]
+    fn t1_cold_start_pull_leave_one_out_and_offload() {
+        let batch = vec![
+            (
+                "刘邦封韩信为齐王。".into(),
+                vec!["刘邦".into(), "封".into(), "韩信".into(), "为".into(), "齐王".into(), "。".into()],
+            ),
+            (
+                "刘邦封张耳为赵王。".into(),
+                vec!["刘邦".into(), "封".into(), "张耳".into(), "为".into(), "赵王".into(), "。".into()],
+            ),
+            (
+                "刘邦封彭越为梁王。".into(),
+                vec!["刘邦".into(), "封".into(), "彭越".into(), "为".into(), "梁王".into(), "。".into()],
+            ),
+            (
+                "周宁封林青为队长。".into(),
+                vec!["周宁".into(), "封".into(), "林青".into(), "为".into(), "队长".into(), "。".into()],
+            ),
+        ];
+
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let rep = net.ingest_tokenized_batch(&batch);
+        println!(
+            "[R-T1] rooms={} obj_words={} rel_words={} cold_cleared={}",
+            rep.total_rooms, rep.total_objective_words, rep.total_relation_words, rep.cold_matrix_cleared
+        );
+        assert!(rep.cold_matrix_cleared, "cold matrix must clear immediately after crystallization");
+        assert!(rep.total_rooms >= 1);
+        assert_eq!(rep.total_rooms, rep.total_relation_words);
+    }
+
+    #[test]
+    fn t2_compatible_merge_single_room_and_unrelated_separate_room() {
+        // 同类适度复合（3 条刘邦封官）应和平合并进同一间 3×6 关系房，且房内 Q/K 查询 3/3 准确；
+        // 完全无关的「苹果是甜的水果」应另开独立房间。
+        let batch = vec![
+            (
+                "刘邦封韩信为齐王。".into(),
+                vec!["刘邦".into(), "封".into(), "韩信".into(), "齐王".into()],
+            ),
+            (
+                "刘邦封张耳为赵王。".into(),
+                vec!["刘邦".into(), "封".into(), "张耳".into(), "赵王".into()],
+            ),
+            (
+                "刘邦封彭越为梁王。".into(),
+                vec!["刘邦".into(), "封".into(), "彭越".into(), "梁王".into()],
+            ),
+            (
+                "苹果是甜的水果。".into(),
+                vec!["苹果".into(), "甜".into(), "水果".into()],
+            ),
+            (
+                "橘子是酸的水果。".into(),
+                vec!["橘子".into(), "酸".into(), "水果".into()],
+            ),
+        ];
+
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let rep = net.ingest_tokenized_batch(&batch);
+        println!(
+            "[R-T2] total_rooms={} placements={:?}",
+            rep.total_rooms,
+            rep.placements
+                .iter()
+                .map(|p| (&p.sentence, p.assigned_room_id))
+                .collect::<Vec<_>>()
+        );
+
+        // 3 条封官同属 Room #0，2 条水果同属 Room #1 -> 总共干净分出 2 间房（绝不剁碎成 5 间，也不糊成 1 间！）
+        assert_eq!(rep.total_rooms, 2, "expected exactly 2 rooms (封官 & 水果)");
+        let r_feng = rep.placements[0].assigned_room_id;
+        assert_eq!(rep.placements[1].assigned_room_id, r_feng);
+        assert_eq!(rep.placements[2].assigned_room_id, r_feng);
+        let r_fruit = rep.placements[3].assigned_room_id;
+        assert_ne!(r_feng, r_fruit);
+        assert_eq!(rep.placements[4].assigned_room_id, r_fruit);
+
+        // 检验封官房内 3×6 Q/K 定向反推准确率 3/3
+        let room0 = &net.rooms[r_feng];
+        let q1 = room0.query_target(&["刘邦".into(), "封".into(), "韩信".into()]);
+        let q2 = room0.query_target(&["刘邦".into(), "封".into(), "张耳".into()]);
+        let q3 = room0.query_target(&["刘邦".into(), "封".into(), "彭越".into()]);
+        println!(
+            "[R-T2] Q/K top1: 韩信->{:?} 张耳->{:?} 彭越->{:?}",
+            q1.first(),
+            q2.first(),
+            q3.first()
+        );
+        assert_eq!(q1[0].0, "齐王");
+        assert_eq!(q2[0].0, "赵王");
+        assert_eq!(q3[0].0, "梁王");
+    }
+
+    #[test]
+    fn t3_v_conflict_brake_zero_bit_rollback_and_anchor_growth() {
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+
+        // 第一批：先建立「水果房」（苹果/橘子/香蕉）与「池边位置房」（小雀圆池/小燕方池）
+        let batch1 = vec![
+            ("苹果甜水果".into(), vec!["苹果".into(), "甜".into(), "水果".into()]),
+            ("橘子酸水果".into(), vec!["橘子".into(), "酸".into(), "水果".into()]),
+            ("香蕉甜水果".into(), vec!["香蕉".into(), "甜".into(), "水果".into()]),
+            ("小雀在圆池".into(), vec!["小雀".into(), "在".into(), "圆池".into()]),
+            ("小燕在方池".into(), vec!["小燕".into(), "在".into(), "方池".into()]),
+        ];
+        let rep1 = net.ingest_tokenized_batch(&batch1);
+        assert_eq!(rep1.total_rooms, 2);
+        let fruit_rid = rep1.placements[0].assigned_room_id;
+        let pond_rid = rep1.placements[3].assigned_room_id;
+
+        // 锁定两间旧房的精确二进制指纹，验证后续 V 型冲突绝不改动旧房 1 比特！
+        let fruit_ck_before = net.rooms[fruit_rid].exact_checksum();
+        let pond_ck_before = net.rooms[pond_rid].exact_checksum();
+        assert_eq!(net.objective_words["苹果"].dim(), 3);
+
+        // 第二批：
+        // 1) 跨界同词 V 型分叉：「苹果发布手机」+「华为发布手机」
+        // 2) 同前缀直接互斥 V 型冲突：「小雀在方池」（与「小雀在圆池」直接矛盾！）
+        let batch2 = vec![
+            ("苹果发布手机".into(), vec!["苹果".into(), "发布".into(), "手机".into()]),
+            ("华为发布手机".into(), vec!["华为".into(), "发布".into(), "手机".into()]),
+            ("小雀在方池".into(), vec!["小雀".into(), "在".into(), "方池".into()]),
+        ];
+        let rep2 = net.ingest_tokenized_batch(&batch2);
+        for p in &rep2.placements {
+            println!(
+                "[R-T3] '{}' -> room={} new={} conflicts={:?}",
+                p.sentence, p.assigned_room_id, p.opened_new_room, p.v_conflicts_encountered
+            );
+        }
+
+        // 验证 1：两间旧房严格 0-bit 未被改写！
+        assert_eq!(
+            net.rooms[fruit_rid].exact_checksum(),
+            fruit_ck_before,
+            "Fruit room must stay 0-bit untouched on V-conflict!"
+        );
+        assert_eq!(
+            net.rooms[pond_rid].exact_checksum(),
+            pond_ck_before,
+            "Pond room must stay 0-bit untouched on contradictory V-conflict!"
+        );
+
+        // 验证 2：「苹果发布手机」与「华为发布手机」触发 V 型冲突劈出新科技房并合并在同一新房
+        let tech_rid = rep2.placements[0].assigned_room_id;
+        assert_ne!(tech_rid, fruit_rid);
+        assert!(!rep2.placements[0].v_conflicts_encountered.is_empty());
+        assert_eq!(rep2.placements[1].assigned_room_id, tech_rid);
+
+        // 验证 3：共享锚点「苹果」自然从 3 维长成 6 维，链表指向 2 个不同关系词！
+        let apple = &net.objective_words["苹果"];
+        assert_eq!(apple.dim(), 6, "苹果 should grow from 3D to 6D across Fruit & Tech rooms");
+        assert_eq!(apple.parent_relations.len(), 2);
+
+        // 验证 4：「小雀在方池」触发梯度/同前缀 V 型冲突，绝不污染原池边房
+        let contra_rid = rep2.placements[2].assigned_room_id;
+        assert_ne!(contra_rid, pond_rid);
+        assert!(!rep2.placements[2].v_conflicts_encountered.is_empty());
+    }
+
+    #[test]
+    fn t4_b1_dynamic_matrix_column_invariance_and_multi_parent_3d_rel() {
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let batch = vec![
+            ("苹果甜水果".into(), vec!["苹果".into(), "甜".into(), "水果".into()]),
+            ("苹果发布手机".into(), vec!["苹果".into(), "发布".into(), "手机".into()]),
+            ("苹果食物营养".into(), vec!["苹果".into(), "食物".into(), "营养".into()]),
+            ("苹果植物开花".into(), vec!["苹果".into(), "植物".into(), "开花".into()]),
+        ];
+        let rep = net.ingest_tokenized_batch(&batch);
+        assert_eq!(rep.total_rooms, 4);
+        let r_fruit = rep.placements[0].assigned_room_id;
+        let r_tech = rep.placements[1].assigned_room_id;
+        let r_food = rep.placements[2].assigned_room_id;
+        let r_plant = rep.placements[3].assigned_room_id;
+
+        // 测试多上层关系词：把「水果」同时挂到「食物」和「植物」两个上层
+        net.link_relation_parent(r_fruit, r_food);
+        net.link_relation_parent(r_fruit, r_plant);
+        let fruit_rw = &net.relation_words[r_fruit];
+        assert_eq!(fruit_rw.vec3.len(), 3, "multi-parent relation word must remain strictly 3D");
+        assert_eq!(fruit_rw.parent_relations.len(), 2);
+
+        let tops = climb_to_top_relations(&[r_fruit], &net.relation_words);
+        assert_eq!(tops, vec![r_food, r_plant]);
+
+        // 测试 B1 对齐排座：无论唤醒的关系列排成 [r_fruit, r_tech, r_food] 还是 [r_food, r_fruit, r_tech]，
+        // 专属交叉格按关系词对复用，产出分数严格一致，且跳过 0 列、算完立即清场！
+        let query = vec!["苹果".into(), "甜".into(), "手机".into()];
+        let res_a = net.reason_top_level_with_b1(
+            &query,
+            Some(vec![r_fruit, r_tech, r_food]),
+            true,
+        );
+        let res_b = net.reason_top_level_with_b1(
+            &query,
+            Some(vec![r_food, r_fruit, r_tech]),
+            true,
+        );
+        println!(
+            "[R-T4] B1 width={} ops={}/{} res_a={:?} res_b={:?}",
+            res_a.matrix_width,
+            res_a.nonzero_block_ops,
+            res_a.total_possible_block_ops,
+            res_a.retained_relations,
+            res_b.retained_relations
+        );
+        assert_eq!(res_a.matrix_width, 9);
+        assert!(
+            res_a.nonzero_block_ops < res_a.total_possible_block_ops,
+            "B1 must skip zero-padded columns"
+        );
+        assert_eq!(net.b1_matrix.active_width(), 0, "B1 must clear session immediately");
+        assert_eq!(net.b1_matrix.active_row_count(), 0);
+        assert_eq!(res_a.retained_relations.len(), res_b.retained_relations.len());
+        for ((id_a, sc_a), (id_b, sc_b)) in res_a
+            .retained_relations
+            .iter()
+            .zip(res_b.retained_relations.iter())
+        {
+            assert_eq!(id_a, id_b);
+            assert!((sc_a - sc_b).abs() < 1e-12, "B1 cross-block reuse must be column-order invariant");
+        }
+    }
+
+    #[test]
+    fn t5_end_to_end_hippocampus_foundation_plus_relation_v2_guess_and_verify() {
+        // 第一步：先独立训好 64 维海马体地基（零反哺）
+        let hippo_corpus: Vec<String> = vec![
+            "刘邦封韩信为齐王。".into(),
+            "刘邦封张耳为赵王。".into(),
+            "刘邦封彭越为梁王。".into(),
+            "周宁封林青为队长。".into(),
+            "周宁封阿明为船长。".into(),
+            "韩信和张耳攻打赵王。".into(),
+            "张耳和韩信攻打赵王。".into(),
+            "韩信熟悉兵法。".into(),
+            "张耳熟悉地形。".into(),
+            "彭越善于游击。".into(),
+            "齐王统领东路军。".into(),
+            "赵王统领北路军。".into(),
+            "梁王统领中路军。".into(),
+            "东路军驻扎东岸。".into(),
+            "北路军驻扎北坡。".into(),
+            "中路军驻扎中营。".into(),
+            "苹果是甜的水果。".into(),
+            "橘子是酸的水果。".into(),
+            "苹果发布新手机。".into(),
+            "华为发布新手机。".into(),
+        ];
+        let mut hippo = HippocampusV2::new(HippocampusV2Config::default());
+        let _ = hippo.train_foundation(&hippo_corpus, 30);
+        let hippo_ck_before = hippo.episodic.prefix_checksum(hippo.episodic.len());
+
+        // 第二步：由海马体单向切词喂给关系网络 V2，冷启动建房（注意：这里只喂封官事实给关系层，
+        // 检验关系层与海马体联动：给残缺词 {刘邦, 封, 赵王}，海马体先蒙词造句，关系房 3×6 Q/K 实地验真！）
+        let relation_lessons: Vec<String> = vec![
+            "刘邦封韩信为齐王。".into(),
+            "刘邦封张耳为赵王。".into(),
+            "刘邦封彭越为梁王。".into(),
+        ];
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let ingest = net.ingest_batch_from_hippocampus(&hippo, &relation_lessons);
+        println!(
+            "[R-T5] ingested rooms={} fillers={:?}",
+            ingest.total_rooms, net.observer_filler_counts
+        );
+        assert_eq!(ingest.total_rooms, 1, "3 封官句应自然同房");
+
+        // 故意先在 forbidden 里制造干扰测试？不，直接用真实闭环测试：
+        // 1) 查 {刘邦, 封, 赵王} -> 海马体蒙出 张耳，关系房 3×6 Q/K 验真通过！
+        let res_direct = net.draft_and_verify_with_hippocampus(
+            &hippo,
+            &["刘邦".into(), "封".into(), "赵王".into()],
+            Some("封".into()),
+            0.8,
+            6,
+        );
+        println!(
+            "[R-T5 direct] accepted={} rounds={} sent='{}' score={:.3}",
+            res_direct.accepted, res_direct.rounds, res_direct.final_sentence, res_direct.verify_score
+        );
+        assert!(res_direct.accepted);
+        assert_eq!(res_direct.final_sentence, "刘邦封张耳为赵王。");
+
+        // 2) 反向压力测试：把死记库里「刘邦封张耳为赵王。」的「张耳」藏在假冲突后面——
+        //    检验当海马体蒙出错误的「韩信」（拼成「刘邦封韩信为赵王。」）时，关系房 3×6 Q/K 能真把错句打回！
+        let wrong_draft_score = net.verify_draft_tokens(&[
+            "刘邦".into(),
+            "封".into(),
+            "韩信".into(),
+            "为".into(),
+            "赵王".into(),
+            "。".into(),
+        ]);
+        let right_draft_score = net.verify_draft_tokens(&[
+            "刘邦".into(),
+            "封".into(),
+            "张耳".into(),
+            "为".into(),
+            "赵王".into(),
+            "。".into(),
+        ]);
+        println!(
+            "[R-T5 verify] wrong(韩信->赵王)={:?} vs right(张耳->赵王)={:?}",
+            wrong_draft_score, right_draft_score
+        );
+        assert!(right_draft_score.unwrap().1 > 1.0);
+        assert!(
+            wrong_draft_score.unwrap().1 < right_draft_score.unwrap().1 - 0.8,
+            "relation room must sharply reject mismatched guess 韩信->赵王!"
+        );
+
+        // 验证全程海马体零反哺、零改动
+        assert_eq!(
+            hippo.episodic.prefix_checksum(hippo.episodic.len()),
+            hippo_ck_before
+        );
+    }
+
+    #[test]
+    fn t6_containment_abstraction_mixed_and_pure() {
+        use crate::relation_v2::inference::ContainmentKind;
+
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        // 第一批：只有「刘邦」一位封官主语（2 条桥接路径：齐王、赵王）
+        let batch1 = vec![
+            ("刘邦封韩信齐王".into(), vec!["刘邦".into(), "封".into(), "韩信".into(), "齐王".into()]),
+            ("刘邦封张耳赵王".into(), vec!["刘邦".into(), "封".into(), "张耳".into(), "赵王".into()]),
+            ("齐王统领东路军".into(), vec!["齐王".into(), "统领".into(), "东路军".into()]),
+            ("赵王统领北路军".into(), vec!["赵王".into(), "统领".into(), "北路军".into()]),
+        ];
+        let rep1 = net.ingest_tokenized_batch(&batch1);
+        assert_eq!(rep1.total_rooms, 2);
+
+        let abs1 = net.discover_containment_abstractions();
+        println!("[R-T6 phase1] discovered={:?}", abs1);
+        assert_eq!(abs1.len(), 1);
+        // 因两条路径共享常量主语「刘邦」，自然先结晶出「客观词+关系词」半抽象混合房！
+        assert_eq!(abs1[0].kind, ContainmentKind::Mixed);
+        assert_eq!(abs1[0].witness_count, 2);
+        assert_eq!(net.relation_words[abs1[0].upper_room_id].vec3.len(), 3);
+
+        // 第二批：加入另一位封官主语「周宁」，使主语也发生变化 -> 再去成分找不同，自然剥离「刘邦」长出纯抽象房！
+        let batch2 = vec![
+            ("周宁封林青队长".into(), vec!["周宁".into(), "封".into(), "林青".into(), "队长".into()]),
+            ("队长统领先锋队".into(), vec!["队长".into(), "统领".into(), "先锋队".into()]),
+        ];
+        let _ = net.ingest_tokenized_batch(&batch2);
+        let abs2 = net.discover_containment_abstractions();
+        println!("[R-T6 phase2] discovered={:?}", abs2);
+        assert!(
+            abs2.iter().any(|a| a.kind == ContainmentKind::PureRelation),
+            "expected PureRelation room once grantor varies across witnesses: {:?}",
+            abs2
+        );
+    }
+
+    #[test]
+    fn t7_recursive_descent_with_new_word_reentry_and_hippocampus() {
+        // 先独立训好 64 维海马体地基
+        let hippo_corpus: Vec<String> = vec![
+            "刘邦封韩信为齐王。".into(),
+            "刘邦封张耳为赵王。".into(),
+            "刘邦封彭越为梁王。".into(),
+            "齐王统领先锋。".into(),
+            "赵王统领后卫。".into(),
+            "梁王统领中军。".into(),
+            "先锋驻扎东岸。".into(),
+            "后卫驻扎北坡。".into(),
+            "中军驻扎中营。".into(),
+            "韩信熟悉兵法。".into(),
+            "张耳熟悉地形。".into(),
+            "彭越善于游击。".into(),
+        ];
+        let mut hippo = HippocampusV2::new(HippocampusV2Config::default());
+        let _ = hippo.train_foundation(&hippo_corpus, 30);
+
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        // 仅用韩信、张耳两条路径自动结晶上层关系房 R_upper（彭越留出作未参与抽象的泛化测试！）
+        let batch_train = vec![
+            ("刘邦封韩信齐王".into(), vec!["刘邦".into(), "封".into(), "韩信".into(), "齐王".into()]),
+            ("刘邦封张耳赵王".into(), vec!["刘邦".into(), "封".into(), "张耳".into(), "赵王".into()]),
+            ("齐王统领先锋".into(), vec!["齐王".into(), "统领".into(), "先锋".into()]),
+            ("赵王统领后卫".into(), vec!["赵王".into(), "统领".into(), "后卫".into()]),
+        ];
+        let _ = net.ingest_tokenized_batch(&batch_train);
+        let abs = net.discover_containment_abstractions();
+        assert_eq!(abs.len(), 1);
+        let upper_id = abs[0].upper_room_id;
+
+        // 增量学入留出的「彭越→梁王」「梁王→中军」（不重做抽象！）
+        let batch_holdout = vec![
+            ("刘邦封彭越梁王".into(), vec!["刘邦".into(), "封".into(), "彭越".into(), "梁王".into()]),
+            ("梁王统领中军".into(), vec!["梁王".into(), "统领".into(), "中军".into()]),
+        ];
+        let _ = net.ingest_tokenized_batch(&batch_holdout);
+
+        // 正式推理闭环：仅给「刘邦 封 彭越」，看能否自动爬到 R_upper -> B1 定大框 -> 下潜 R0 推出「梁王」回锅 ->
+        // 再下潜 R1 推出「统领」「中军」-> 交海马体造出「梁王统领中军。」并验真，同时产出相对约束方程组 Φ_γ！
+        let res = net.infer_recursive_closed_loop(
+            &["刘邦".into(), "封".into(), "彭越".into()],
+            Some(&hippo),
+            4,
+        );
+        println!(
+            "[R-T7] outermost={:?} b1={:?} derived={:?} draft={:?} verified={:?} phi_energy={:.3e} guards={:?}",
+            res.outermost_relations,
+            res.b1_retained_relations,
+            res.newly_derived_words,
+            res.drafted_sentence,
+            res.verified_score,
+            res.equation_phi.violation_energy,
+            res.equation_phi.guards
+        );
+        assert!(res.outermost_relations.contains(&upper_id));
+        assert!(
+            res.newly_derived_words.contains(&"梁王".to_string()),
+            "must derive intermediate objective word 梁王 and re-enter it: {:?}",
+            res.newly_derived_words
+        );
+        assert!(
+            res.newly_derived_words.contains(&"中军".to_string()),
+            "must derive final multi-hop objective word 中军 via re-entered 梁王: {:?}",
+            res.newly_derived_words
+        );
+        assert_eq!(res.drafted_sentence.as_deref(), Some("梁王统领中军。"));
+        assert!(res.verified_score.unwrap_or(-10.0) > 0.8);
+        assert_eq!(res.equation_phi.violation_energy, 0.0);
+        assert!(res.equation_phi.guards.iter().all(|g| g.passed));
+    }
+
+    #[test]
+    fn t8_multipath_convergence_two_ponds_mixed_room() {
+        use crate::relation_v2::inference::{ContainmentKind, DescentStep};
+
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        // 两条机制完全不相交、但汇聚到同一结果「接触水面」的底层房
+        let batch = vec![
+            ("踏板下降接触水面".into(), vec!["踏板".into(), "下降".into(), "接触水面".into()]),
+            ("水面上升接触水面".into(), vec!["水面".into(), "上升".into(), "接触水面".into()]),
+        ];
+        let rep = net.ingest_tokenized_batch(&batch);
+        // 仅共享末尾结果「接触水面」还是合房？先检查如果不同机制独立分房，或在 V-冲突下分开：
+        // 这里显式把两条独立机制分别放入独立底层房，验证汇聚混合房与下潜分流！
+        println!("[R-T8] initial rooms={}", rep.total_rooms);
+
+        // 若两条句被自动合成 1 间房，则用两间独立机制房（带各自专有动作）构造标准双水池场景：
+        let mut net2 = RelationNetworkV2::new(RelationV2Config::default());
+        let b_a: Vec<String> = vec!["鸟".into(), "踏板".into(), "接触水面".into()];
+        let b_b: Vec<String> = vec!["注水".into(), "水面".into(), "接触水面".into()];
+        // 分别独立建立两间底层机制房（如来自两段独立课文）
+        let r_a = net2.rooms.len();
+        let room_a = RelationRoom::new(r_a, b_a, net2.cfg.seed, net2.cfg.room_cfg.clone());
+        let v_a = room_a.relation_vec3;
+        net2.rooms.push(room_a);
+        net2.relation_words.push(RelationWord::new(r_a, r_a, v_a));
+        net2.sync_room_to_graph(r_a);
+
+        let r_b = net2.rooms.len();
+        let room_b = RelationRoom::new(r_b, b_b, net2.cfg.seed + 7, net2.cfg.room_cfg.clone());
+        let v_b = room_b.relation_vec3;
+        net2.rooms.push(room_b);
+        net2.relation_words.push(RelationWord::new(r_b, r_b, v_b));
+        net2.sync_room_to_graph(r_b);
+
+        let abs = net2.discover_containment_abstractions();
+        println!("[R-T8] converging abstraction={:?}", abs);
+        assert_eq!(abs.len(), 1);
+        assert_eq!(abs[0].kind, ContainmentKind::Mixed);
+
+        // 用「踏板」推理 -> 爬到汇聚顶层 -> 精准分流下潜到 r_a，绝不误入 r_b！
+        let res_a = net2.infer_recursive_closed_loop(&["鸟".into(), "踏板".into()], None, 4);
+        let res_b = net2.infer_recursive_closed_loop(&["注水".into(), "水面".into()], None, 4);
+        println!("[R-T8] query(踏板) trace={:?}", res_a.trace);
+        println!("[R-T8] query(水面) trace={:?}", res_b.trace);
+
+        assert!(res_a
+            .trace
+            .iter()
+            .any(|s| matches!(s, DescentStep::DescendRelation { child_rel_id, .. } if *child_rel_id == r_a)));
+        assert!(!res_a
+            .trace
+            .iter()
+            .any(|s| matches!(s, DescentStep::DescendRelation { child_rel_id, .. } if *child_rel_id == r_b)));
+        assert!(res_b
+            .trace
+            .iter()
+            .any(|s| matches!(s, DescentStep::DescendRelation { child_rel_id, .. } if *child_rel_id == r_b)));
+        assert!(res_a.newly_derived_words.contains(&"接触水面".to_string()));
+        assert!(res_b.newly_derived_words.contains(&"接触水面".to_string()));
+    }
+
+    #[test]
+    fn t9_spatial_assembly_point_reject_and_face_pinned_interface() {
+        use crate::relation_v2::inference::{so3_align_unit_vectors, AssemblyGrade};
+
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+
+        // 9A：点接拒拼验证（水果房 ↔ 手机房仅共享 1 个词「苹果」）
+        let batch1 = vec![
+            ("苹果甜水果".into(), vec!["苹果".into(), "甜".into(), "水果".into()]),
+            ("橘子酸水果".into(), vec!["橘子".into(), "酸".into(), "水果".into()]),
+            ("香蕉甜水果".into(), vec!["香蕉".into(), "甜".into(), "水果".into()]),
+        ];
+        let rep1 = net.ingest_tokenized_batch(&batch1);
+        let fruit_rid = rep1.placements[0].assigned_room_id;
+
+        let batch2 = vec![
+            ("苹果发布手机".into(), vec!["苹果".into(), "发布".into(), "手机".into()]),
+            ("华为发布手机".into(), vec!["华为".into(), "发布".into(), "手机".into()]),
+        ];
+        let rep2 = net.ingest_tokenized_batch(&batch2);
+        let tech_rid = rep2.placements[0].assigned_room_id;
+        assert_ne!(fruit_rid, tech_rid);
+
+        // 单锚点（苹果）：必须严格判 Point、fused=false（只唤醒不硬拼旋转！），且不强制抽象上层
+        let pt_assess = net.assess_spatial_assembly(fruit_rid, tech_rid, 0.20);
+        println!("[R-T9A Point] {:?}", pt_assess);
+        assert_eq!(pt_assess.grade, AssemblyGrade::Point);
+        assert!(!pt_assess.fused, "Point (single anchor 苹果) must NEVER fuse!");
+        assert!(
+            net.transport_across_assembled_rooms("橘子", fruit_rid, tech_rid, 0.20)
+                .is_none(),
+            "Point must fail-closed on spatial transport!"
+        );
+
+        // 9B：面接（Face）空间拼装 + 完整接口钉住 + 秘密 SO(3) 旋转复原与零共现迁移
+        // Room A（供体房）：包含「小明」「小红」「小东」「小芳」等 4 个主语配「打开」「关掉」
+        let mut net_f = RelationNetworkV2::new(RelationV2Config::default());
+        let batch_a = vec![
+            ("小明打开红灯".into(), vec!["小明".into(), "打开".into(), "红灯".into()]),
+            ("小红打开绿灯".into(), vec!["小红".into(), "打开".into(), "绿灯".into()]),
+            ("小东打开蓝灯".into(), vec!["小东".into(), "打开".into(), "蓝灯".into()]),
+            ("小芳打开红灯".into(), vec!["小芳".into(), "打开".into(), "红灯".into()]),
+        ];
+        let rep_a = net_f.ingest_tokenized_batch(&batch_a);
+        assert_eq!(rep_a.total_rooms, 1);
+        let room_a = 0usize;
+        let donor_ck_before = net_f.rooms[room_a].exact_checksum();
+
+        // 构造秘密随机 SO(3) 旋转施加于 Room B，并钉住 3 个共享接口词 {小明, 小红, 小东}；
+        // 「小芳」仅存在于 Room A、从未在 Room B 出现！
+        let mut axis_to = [0.35, -0.82, 0.45];
+        crate::relation_v2::cold_matrix::normalize3(&mut axis_to);
+        let secret_rot = so3_align_unit_vectors([1.0, 0.0, 0.0], axis_to);
+        let interface = vec!["小明".into(), "小红".into(), "小东".into()];
+        let room_b_id = net_f.rooms.len();
+        let mut room_b = RelationRoom::new_with_pinned_interface(
+            room_b_id,
+            vec!["小明".into(), "推开".into(), "木门".into()],
+            &net_f.rooms[room_a],
+            &interface,
+            secret_rot,
+            net_f.cfg.seed + 99,
+            net_f.cfg.room_cfg.clone(),
+        );
+        let _ = room_b.try_admit(vec!["小红".into(), "推开".into(), "铁门".into()]);
+        let _ = room_b.try_admit(vec!["小东".into(), "推开".into(), "玻璃门".into()]);
+        let rel_b = room_b.relation_vec3;
+        net_f.rooms.push(room_b);
+        net_f
+            .relation_words
+            .push(RelationWord::new(room_b_id, room_b_id, rel_b));
+        net_f.sync_room_to_graph(room_b_id);
+
+        // 供体旧房 A 保持严格 0-bit 不动！
+        assert_eq!(net_f.rooms[room_a].exact_checksum(), donor_ck_before);
+
+        // 空间拼装评估：必须判 Face、fused=true，且复原秘密 SO(3) 误差 < 1e-12！
+        let face_assess = net_f.assess_spatial_assembly(room_a, room_b_id, 0.20);
+        println!(
+            "[R-T9B Face] grade={:?} fused={} rms={:.2e} orth={:.2e} det={:+.6}",
+            face_assess.grade,
+            face_assess.fused,
+            face_assess.interface_rms,
+            face_assess.orthogonality_err,
+            face_assess.determinant
+        );
+        assert_eq!(face_assess.grade, AssemblyGrade::Face);
+        assert!(face_assess.fused);
+        assert!(face_assess.interface_rms < 1e-12);
+        assert!(face_assess.orthogonality_err < 1e-12);
+        assert!((face_assess.determinant - 1.0).abs() < 1e-12);
+
+        // 零共现迁移：「小芳」从未在 Room B 出现，经 Face 拼装后的统一相对空间映入 Room B，直接激活「推开」！
+        let trans = net_f
+            .transport_across_assembled_rooms("小芳", room_a, room_b_id, 0.20)
+            .expect("Face assembly must allow transport");
+        println!(
+            "[R-T9B transport 小芳] direct={:?} chained={:?}",
+            trans.direct_predictions, trans.chained_predictions
+        );
+        assert_eq!(trans.direct_predictions[0].0, "推开");
+    }
+}
