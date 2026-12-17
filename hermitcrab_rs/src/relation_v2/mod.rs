@@ -353,6 +353,184 @@ impl RelationNetworkV2 {
         self.ingest_tokenized_batch(&tokenized)
     }
 
+    /// 段落级多句因果喂入（缺口 ③）：保留同一段/同一故事内的相邻句时序关系，不再按句号 `。` 拆成孤立碎片。
+    /// - 单句段落：按单句喂入；
+    /// - 短多句因果段（如「学徒改任掌柜。职级提高了。」，总有效词数 ≤ 10）：作为整段复合因果序一次喂入，
+    ///   由现有 V 型冲突刹车自然按结果分房（提高房 / 降低房 / 不变房）；
+    /// - 较长多句段（> 10 词）：保留各单句并线性串联 `O(k)` 相邻短句对（严禁 `O(k²)` 两两组合）。
+    pub fn ingest_paragraphs_from_hippocampus(
+        &mut self,
+        hippo: &HippocampusV2,
+        raw_paragraphs: &[String],
+    ) -> BatchIngestReport {
+        let mut parsed_paras: Vec<Vec<(String, Vec<String>)>> = Vec::with_capacity(raw_paragraphs.len());
+        for para in raw_paragraphs {
+            let mut clauses = Vec::new();
+            for part in para.split('。') {
+                let t = part.trim();
+                if t.chars().count() < 2 {
+                    continue;
+                }
+                let full = format!("{}。", t);
+                let read_out = hippo.read_sentence(&full);
+                clauses.push((full, read_out.tokens));
+            }
+            if !clauses.is_empty() {
+                parsed_paras.push(clauses);
+            }
+        }
+        self.ingest_tokenized_paragraphs(&parsed_paras)
+    }
+
+    /// 接收已按段落分组、且切好词的句子批执行跨句因果落位（纯包含关系混合房架构，零硬编码、零 `O(k²)` 组合）：
+    /// 1. 先将每条子句按原有链路落位到干净的纯客观词叶房（如 `学徒改任掌柜`、`职级提高了` -> `@R_up`、`职级降低了` -> `@R_down`）；
+    /// 2. 对多句段落中的每对相邻因果句 `(C_i, C_{i+1})`（严格 `O(k)`），直接用后句落位后的 3D 关系词 `@R_{next}`
+    ///    构造混合包含因果序列 `[C_i核心词..., @R_{next}]` 落位到上层混合房（由现有 V 型冲突刹车与逆序负例自动区分正反因果方向），
+    ///    并挂好 `@R_{next} -> 混合因果房` 的无环上指包含链！
+    pub fn ingest_tokenized_paragraphs(
+        &mut self,
+        paragraphs: &[Vec<(String, Vec<String>)>],
+    ) -> BatchIngestReport {
+        // 阶段 1：收集全部独立子句并落位到纯客观词叶房，记录每条子句对应的落位房间与有效核心词
+        let mut clause_batch: Vec<(String, Vec<String>)> = Vec::new();
+        let mut para_spans: Vec<(usize, usize)> = Vec::with_capacity(paragraphs.len());
+        for clauses in paragraphs {
+            let start = clause_batch.len();
+            for cl in clauses {
+                clause_batch.push(cl.clone());
+            }
+            para_spans.push((start, clause_batch.len()));
+        }
+
+        let mut report = self.ingest_tokenized_batch(&clause_batch);
+
+        // 阶段 2：整段整枝跨句因果（绝不做 C(k,2) 两两组合，也不把长段拆成两句碎片！）：
+        // 每段 `[C_0, C_1, ..., C_{k-1}]`（k >= 2）直接构成一条完整包含链 `[C_0核心词..., @R_1, @R_2, ...]`
+        let mut causal_patterns: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
+        for (start, end) in para_spans {
+            if end <= start + 1 {
+                continue;
+            }
+            let prem_core = report.placements[start].core_tokens.clone();
+            let prem_rid = report.placements[start].assigned_room_id;
+            if prem_core.len() < 2 {
+                continue;
+            }
+            let mut pat = prem_core;
+            let mut cons_rids: Vec<usize> = Vec::new();
+            for idx in (start + 1)..end {
+                let cons_core = report.placements[idx].core_tokens.clone();
+                let mut cons_rid = report.placements[idx].assigned_room_id;
+                if cons_core.len() < 2 || cons_rid == prem_rid {
+                    continue;
+                }
+                // 若后果子句（如「职级没有变」）恰好并入了一间多句杂房（如含 Stage-1 其他句），
+                // 则为该独立后果事实分配/复用专属单句叶房，确保 `@R_cons` 语义唯一无混叠！
+                if self.rooms[cons_rid].sentences.len() > 1 {
+                    if let Some(existing_exact) = self.rooms.iter().position(|r| {
+                        r.sentences.len() == 1 && r.sentences[0] == cons_core
+                    }) {
+                        cons_rid = existing_exact;
+                    } else {
+                        let new_cons_rid = self.rooms.len();
+                        let cons_room = RelationRoom::new_with_context(
+                            new_cons_rid,
+                            cons_core.clone(),
+                            cons_core.clone(),
+                            FxHashSet::default(),
+                            self.cfg.seed,
+                            self.cfg.room_cfg.clone(),
+                            Some(&self.word_base_b),
+                        );
+                        let rel_v = cons_room.relation_vec3;
+                        self.rooms.push(cons_room);
+                        self.relation_words
+                            .push(RelationWord::new(new_cons_rid, new_cons_rid, rel_v));
+                        self.sync_room_to_graph(new_cons_rid);
+                        cons_rid = new_cons_rid;
+                    }
+                }
+                if cons_rids.last() != Some(&cons_rid) {
+                    pat.push(inference::rel_token(cons_rid));
+                    cons_rids.push(cons_rid);
+                }
+            }
+            if !cons_rids.is_empty() {
+                causal_patterns.push((pat, cons_rids));
+            }
+        }
+
+        for (pat, cons_rids) in causal_patterns {
+            self.admit_mixed_causal_pattern(pat, &cons_rids);
+        }
+
+        report.total_rooms = self.rooms.len();
+        report.total_objective_words = self.objective_words.len();
+        report.total_relation_words = self.relation_words.len();
+        report
+    }
+
+    /// 将一条整段跨句因果混合包含序列 `[前提核心词..., @R_1, ...]` 装入兼容的 `Mixed` 因果房（绝不污染纯客观词叶房），
+    /// 遇 V 型冲突自动 0-bit 回滚并另开新混合房，同步挂好所有 `@R_i -> causal_rid` 的无环包含链。
+    fn admit_mixed_causal_pattern(&mut self, pattern: Vec<String>, child_rel_ids: &[usize]) -> usize {
+        let mut cand_mixed: Vec<(usize, usize)> = self
+            .rooms
+            .iter()
+            .enumerate()
+            .filter(|(rid, _)| self.room_containment_kind(*rid) == inference::ContainmentKind::Mixed)
+            .map(|(rid, r)| (rid, r.shared_words(&pattern).len()))
+            .filter(|&(_, sh)| sh > 0)
+            .collect();
+        cand_mixed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for (rid, _) in cand_mixed {
+            if let AdmitOutcome::Merged { .. } =
+                self.rooms[rid].try_admit_with_context(pattern.clone(), pattern.clone(), None)
+            {
+                for &cid in child_rel_ids {
+                    self.link_relation_parent(cid, rid);
+                }
+                self.sync_mixed_room_to_graph(rid);
+                return rid;
+            }
+        }
+
+        let new_rid = self.rooms.len();
+        let room = RelationRoom::new(new_rid, pattern, self.cfg.seed, self.cfg.room_cfg.clone());
+        let rel_vec3 = room.relation_vec3;
+        self.rooms.push(room);
+        self.relation_words
+            .push(RelationWord::new(new_rid, new_rid, rel_vec3));
+        for &cid in child_rel_ids {
+            self.link_relation_parent(cid, new_rid);
+        }
+        self.sync_mixed_room_to_graph(new_rid);
+        new_rid
+    }
+
+    /// 同步混合包含房内的具体客观词（跳过 `@R` 内部符号）与本房 3D 关系词到链表。
+    fn sync_mixed_room_to_graph(&mut self, room_id: usize) {
+        let room = &self.rooms[room_id];
+        if let Some(rw) = self.relation_words.get_mut(room_id) {
+            rw.vec3 = room.relation_vec3;
+        }
+        let obj_words: Vec<String> = room
+            .word_vecs
+            .keys()
+            .filter(|w| inference::parse_rel_token(w).is_none())
+            .cloned()
+            .collect();
+        for w in obj_words {
+            if let Some(coord3) = self.rooms[room_id].word_3d_coord(&w) {
+                let ow = self
+                    .objective_words
+                    .entry(w.clone())
+                    .or_insert_with(|| ObjectiveWord::new(w));
+                ow.attach_relation(room_id, coord3);
+            }
+        }
+    }
+
     /// 直接接收已切好词的句子批执行冷启动/增量落位（便于隔离单测与复用）。
     pub fn ingest_tokenized_batch(&mut self, batch: &[(String, Vec<String>)]) -> BatchIngestReport {
         // 先用本批增量更新 Wave-1 无参熟悉度 b_w 与 R_0 公共虚词收容房词池（零人工词表、绝不偷看未来批）
@@ -1210,7 +1388,7 @@ mod tests {
 
     #[test]
     fn t8_multipath_convergence_two_ponds_mixed_room() {
-        use crate::relation_v2::inference::{ContainmentKind, DescentStep};
+        use crate::relation_v2::inference::DescentStep;
 
         let mut net = RelationNetworkV2::new(RelationV2Config::default());
         // 两条机制完全不相交、但汇聚到同一结果「接触水面」的底层房
@@ -1245,7 +1423,7 @@ mod tests {
         let abs = net2.discover_containment_abstractions();
         println!("[R-T8] converging abstraction={:?}", abs);
         assert_eq!(abs.len(), 1);
-        assert_eq!(abs[0].kind, ContainmentKind::Mixed);
+        assert_eq!(abs[0].kind, inference::ContainmentKind::Mixed);
 
         // 用「踏板」推理 -> 爬到汇聚顶层 -> 精准分流下潜到 r_a，绝不误入 r_b！
         let res_a = net2.infer_recursive_closed_loop(&["鸟".into(), "踏板".into()], None, 4);
@@ -1706,5 +1884,157 @@ mod tests {
         // keep batch referenced cleanly
         assert!(!batch.is_empty());
         batch.clear();
+    }
+
+    /// R-T13：缺口 ③ 段落级跨句因果衔接（`学徒改任掌柜。职级提高了。` vs `掌柜改任学徒。职级降低了。` vs `职级没有变。`）。
+    /// 验证：多句因果不再被句号 `。` 拆断，正反方向自动分房隔离，问前句能连贯推到后句后果并由海马体造句闭环验真！
+    #[test]
+    fn r_t13_cross_clause_paragraph_causal_linkage_and_consequence_drafting() {
+        let raw_paragraphs: Vec<String> = vec![
+            "学徒改任掌柜。职级提高了。".into(),
+            "水手改任船长。职级提高了。".into(),
+            "船长改任水手。职级降低了。".into(),
+            "掌柜改任学徒。职级降低了。".into(),
+            "见习工改任普通员工。职级没有变。".into(),
+            "厂长改任技术总监。职级没有变。".into(),
+        ];
+
+        // 1. 先训独立 64 维海马体地基（纯单句形式，与真实流程一致）
+        let mut hippo_clauses = Vec::new();
+        for p in &raw_paragraphs {
+            for part in p.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 2 {
+                    hippo_clauses.push(format!("{}。", t));
+                }
+            }
+        }
+        let mut hcfg = crate::hippocampus_v2::HippocampusV2Config::default();
+        hcfg.encoder_cfg.seed = 20261217;
+        let mut hippo = HippocampusV2::new(hcfg);
+        let _ = hippo.train_foundation(&hippo_clauses, 25);
+        let hippo_ck = hippo.episodic.prefix_checksum(hippo.episodic.len());
+
+        // 2. 用段落级因果接口喂入关系网络 V2
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let rep = net.ingest_paragraphs_from_hippocampus(&hippo, &raw_paragraphs);
+        let _ = net.discover_containment_abstractions();
+        println!(
+            "[R-T13] rooms={} obj_words={} r0_vocab={:?}",
+            rep.total_rooms, rep.total_objective_words, net.r0_sponge_vocab
+        );
+        for r in &net.rooms {
+            println!("  room#{}: {:?}", r.id, r.sentences);
+        }
+
+        // 3. 问前句、闭环推后句：提升 / 降低 / 不变 三个方向必须全部精确区分并通过海马体造句验真！
+        let cases = [
+            ("学徒改任掌柜", "职级提高了。", "提高"),
+            ("掌柜改任学徒", "职级降低了。", "降低"),
+            ("见习工改任普通员工", "职级没有变。", "变"),
+        ];
+        for (q_text, expected_draft, expected_kw) in cases {
+            let q_read = hippo.read_sentence(q_text);
+            let q_words: Vec<String> = q_read
+                .tokens
+                .iter()
+                .filter(|t| !t.is_empty() && *t != "。" && *t != "，")
+                .cloned()
+                .collect();
+            let res = net.infer_recursive_closed_loop(&q_words, Some(&hippo), 4);
+            let refresh = net.refresh_verified_closure(&res);
+            println!(
+                "[R-T13 query '{}'] q={:?} derived={:?} draft={:?} ver={:?} phi={:.2} ref={}",
+                q_text,
+                q_words,
+                res.newly_derived_words,
+                res.drafted_sentence,
+                res.verified_score,
+                res.equation_phi.violation_energy,
+                refresh.accepted
+            );
+            assert!(
+                res.newly_derived_words
+                    .iter()
+                    .any(|w| w.contains(expected_kw)),
+                "query '{}' should derive '{}', got {:?}",
+                q_text,
+                expected_kw,
+                res.newly_derived_words
+            );
+            assert_eq!(
+                res.drafted_sentence.as_deref(),
+                Some(expected_draft),
+                "query '{}' should draft '{}'",
+                q_text,
+                expected_draft
+            );
+            assert!(
+                res.verified_score.unwrap_or(-10.0) > 0.35,
+                "query '{}' must pass relation verification: {:?}",
+                q_text,
+                res.verified_score
+            );
+            assert_eq!(res.equation_phi.violation_energy, 0.0);
+            assert!(refresh.accepted);
+        }
+
+        // 海马体全程 0-bit 未受任何反哺改写
+        assert_eq!(
+            hippo.episodic.prefix_checksum(hippo.episodic.len()),
+            hippo_ck
+        );
+    }
+
+    /// R-T14：验证「整组聚合（零 `C(m,2)` 两两相交爆炸）」：
+    /// 4 间机制完全不相交的底层房共同指向同一结果词「接触水面」时，
+    /// 必须整组凝结为**唯一 1 间** 4 支汇聚混合房（绝不能两两相交炸出 `C(4,2) = 6` 间碎片房！），
+    /// 且任意一支查询都能经这唯一上层房精准下潜分流！
+    #[test]
+    fn r_t14_whole_group_convergence_zero_pairwise_explosion() {
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        // 显式构造 4 间机制完全不相交、但共尾「接触水面」的底层叶房
+        let mechanisms = vec![
+            vec!["鸟".into(), "踏板".into(), "接触水面".into()],
+            vec!["注水".into(), "水面".into(), "接触水面".into()],
+            vec!["重物".into(), "滑轮".into(), "接触水面".into()],
+            vec!["浮球".into(), "阀门".into(), "接触水面".into()],
+        ];
+        for (i, sent) in mechanisms.iter().enumerate() {
+            let r = RelationRoom::new(i, sent.clone(), net.cfg.seed, net.cfg.room_cfg.clone());
+            let rv = r.relation_vec3;
+            net.rooms.push(r);
+            net.relation_words.push(RelationWord::new(i, i, rv));
+            net.sync_room_to_graph(i);
+        }
+
+        let abs = net.discover_containment_abstractions();
+        println!(
+            "[R-T14] discovered_count={} first={:?}",
+            abs.len(),
+            abs.first()
+        );
+        // 铁律断言：4 间殊途同归底层房必须整组聚为 1 间 4 支汇聚房（绝非 C(4,2)=6 间！）
+        assert_eq!(
+            abs.len(),
+            1,
+            "4 disjoint converging rooms must aggregate into 1 whole-group room, not C(4,2)=6!"
+        );
+        assert_eq!(abs[0].child_rel_ids, vec![0, 1, 2, 3]);
+        assert_eq!(abs[0].witness_count, 4);
+        assert_eq!(abs[0].kind, inference::ContainmentKind::Mixed);
+
+        // 4 条支路各自查询都经这唯一上层房精准分流并推出「接触水面」
+        for (idx, sent) in mechanisms.iter().enumerate() {
+            let res = net.infer_recursive_closed_loop(&sent[..2], None, 4);
+            assert_eq!(res.outermost_relations, vec![4]);
+            assert!(
+                res.newly_derived_words.contains(&"接触水面".to_string()),
+                "branch {} failed to derive 接触水面: {:?}",
+                idx,
+                res.newly_derived_words
+            );
+            assert_eq!(res.equation_phi.violation_energy, 0.0);
+        }
     }
 }

@@ -235,9 +235,11 @@ impl RelationNetworkV2 {
         self.relation_words
             .push(RelationWord::new(new_rid, new_rid, rel_vec3));
 
-        // 挂上指包含链：下层关系词指向新上层关系词（自身恒定 3 维）；若房内混有具体客观词也一并挂链
+        // 挂上指包含链：仅对实际成功装入本上层房的子关系词挂链（自身恒定 3 维）；若房内混有具体客观词也一并挂链
         for &cid in child_rel_ids {
-            self.link_relation_parent(cid, new_rid);
+            if self.rooms[new_rid].contains_word(&rel_token(cid)) {
+                self.link_relation_parent(cid, new_rid);
+            }
         }
         let obj_members: Vec<String> = self.rooms[new_rid]
             .word_vecs
@@ -257,63 +259,83 @@ impl RelationNetworkV2 {
         Some(new_rid)
     }
 
-    /// 纯「去成分找不同」自动发现两类纵向包含关系（零手写规则）：
-    /// 1. **链式组合抽象（`≥ 2` 条独立桥接路径）**：
-    ///    - 若 `R_a` 与 `R_b` 之间有 ≥ 2 个不同桥接词（如 `齐王/赵王`）把 `R_a` 的尾连到 `R_b` 的头：
-    ///      - 若所有见证句在 `R_a` 中共享同一个不变主语（如全都是 `刘邦`），则先长出**半抽象混合房** `[刘邦, @Ra, @Rb]`；
-    ///      - 若见证句连主语都不同（如既有 `刘邦` 又有 `周宁`），则剥离具体主语，长出**纯抽象房** `[@Ra, @Rb]`。
-    /// 2. **多路径「殊途同归」汇聚抽象**：
-    ///    - 若两间底层房 `R_a` 与 `R_b` 起点/机制完全不相交（如 `踏板下降` vs `水面上升`），却共同指向同一个终极结果客观词 `outcome`（如 `接触水面`），
-    ///      长出汇聚混合房 `{[@Ra, outcome], [@Rb, outcome]}`。
+    /// 纯「去成分找不同」自动发现两类纵向包含关系（零手写规则、零全库 `O(R²)` 两两相交、零 `C(m,2)` 碎片爆炸）：
+    /// 1. **链式组合抽象（按桥接词倒排索引，仅扫描真实共享桥词的链，要求 ≥ 2 条独立桥接路径）**：
+    ///    - 若 `R_a` 与 `R_b` 之间有 ≥ 2 个不同非 `R_0` 桥接词（如 `齐王/赵王`）把 `R_a` 的尾连到 `R_b` 的头：
+    ///      - 若所有见证句在 `R_a` 中共享同一个不变主语（如全都是 `刘邦`），长出**半抽象混合房** `[刘邦, @Ra, @Rb]`；
+    ///      - 若见证句连主语都不同（如既有 `刘邦` 又有 `周宁`），剥离具体主语，长出**纯抽象房** `[@Ra, @Rb]`。
+    /// 2. **多路径「殊途同归」整组汇聚抽象（`O(R)` 按结果词整组聚合，绝不两两配对拆成 `C(m,2)` 间碎片房！）**：
+    ///    - 单遍扫过全部底层房，按非 `R_0` 结果尾词 `outcome` 归组；
+    ///    - 凡是同指 `outcome` 且非尾机制词集合彼此不相交的 `m ≥ 2` 间底层房，**整组凝结为唯一 1 间汇聚混合房**
+    ///      `{[@R_1, outcome], [@R_2, outcome], ..., [@R_m, outcome]}`。
     pub fn discover_containment_abstractions(&mut self) -> Vec<DiscoveredAbstraction> {
         let mut created = Vec::new();
         let base_room_count = self.rooms.len();
 
-        // 1. 链式组合抽象（Ra -> Rb）
-        let mut chain_candidates: Vec<(Vec<Vec<String>>, Vec<usize>, usize)> = Vec::new();
-        for ra in 0..base_room_count {
-            if self.room_containment_kind(ra) != ContainmentKind::ObjectiveOnly {
+        // 1. 链式组合抽象：先用 O(R) 建「尾词 -> 源房」与「头词 -> 目标房」倒排索引，绝不做全库 R×R 两两相交
+        let mut tail_index: rustc_hash::FxHashMap<String, Vec<(usize, String)>> =
+            rustc_hash::FxHashMap::default();
+        let mut head_index: rustc_hash::FxHashMap<String, Vec<usize>> =
+            rustc_hash::FxHashMap::default();
+        let mut head_seen_per_room: rustc_hash::FxHashSet<(String, usize)> = FxHashSet::default();
+
+        for rid in 0..base_room_count {
+            if self.room_containment_kind(rid) != ContainmentKind::ObjectiveOnly {
                 continue;
             }
-            for rb in 0..base_room_count {
-                if ra == rb || self.room_containment_kind(rb) != ContainmentKind::ObjectiveOnly {
+            for s in &self.rooms[rid].sentences {
+                if s.len() < 2 {
                     continue;
                 }
-                let mut distinct_bridges: FxHashSet<String> = FxHashSet::default();
-                let mut head_words_a: FxHashSet<String> = FxHashSet::default();
+                let head = &s[0];
+                let tail = s.last().unwrap();
+                if !self.is_r0_sponge_word(tail) {
+                    tail_index
+                        .entry(tail.clone())
+                        .or_default()
+                        .push((rid, head.clone()));
+                }
+                if !self.is_r0_sponge_word(head)
+                    && head_seen_per_room.insert((head.clone(), rid))
+                {
+                    head_index.entry(head.clone()).or_default().push(rid);
+                }
+            }
+        }
 
-                for sa in &self.rooms[ra].sentences {
-                    if sa.len() < 2 {
+        // 仅沿真实共享桥接词累加 (ra -> rb) 的独立桥词集与主语集
+        let mut chain_map: rustc_hash::FxHashMap<(usize, usize), (FxHashSet<String>, FxHashSet<String>)> =
+            rustc_hash::FxHashMap::default();
+        for (bridge, src_entries) in &tail_index {
+            let Some(dst_rooms) = head_index.get(bridge) else {
+                continue;
+            };
+            for &(ra, ref head_a) in src_entries {
+                for &rb in dst_rooms {
+                    if ra == rb {
                         continue;
                     }
-                    let tail_a = sa.last().unwrap();
-                    // R_0 公共虚词收容房成员严禁充当跨房链式抽象桥接词！
-                    if self.is_r0_sponge_word(tail_a) {
-                        continue;
-                    }
-                    for sb in &self.rooms[rb].sentences {
-                        if sb.len() < 2 {
-                            continue;
-                        }
-                        if &sb[0] == tail_a {
-                            distinct_bridges.insert(tail_a.clone());
-                            head_words_a.insert(sa[0].clone());
-                        }
-                    }
+                    let entry = chain_map.entry((ra, rb)).or_default();
+                    entry.0.insert(bridge.clone());
+                    entry.1.insert(head_a.clone());
                 }
+            }
+        }
 
-                // 铁律：至少 ≥ 2 条独立桥接路径才抽象为上层，单锚点不强行抽象
-                if distinct_bridges.len() >= 2 {
-                    let pat = if head_words_a.len() == 1 {
-                        // 所有路径共享同一常量主体 -> 半抽象混合房（既有客观词、又有关系词！）
-                        let const_head = head_words_a.into_iter().next().unwrap();
-                        vec![const_head, rel_token(ra), rel_token(rb)]
-                    } else {
-                        // 连主体也在变化 -> 完全去成分的纯抽象房
-                        vec![rel_token(ra), rel_token(rb)]
-                    };
-                    chain_candidates.push((vec![pat], vec![ra, rb], distinct_bridges.len()));
-                }
+        let mut chain_keys: Vec<(usize, usize)> = chain_map.keys().copied().collect();
+        chain_keys.sort();
+        let mut chain_candidates: Vec<(Vec<Vec<String>>, Vec<usize>, usize)> = Vec::new();
+        for (ra, rb) in chain_keys {
+            let (distinct_bridges, head_words_a) = &chain_map[&(ra, rb)];
+            // 铁律：至少 ≥ 2 条独立桥接路径才抽象为上层，单锚点不强行抽象
+            if distinct_bridges.len() >= 2 {
+                let pat = if head_words_a.len() == 1 {
+                    let const_head = head_words_a.iter().next().unwrap().clone();
+                    vec![const_head, rel_token(ra), rel_token(rb)]
+                } else {
+                    vec![rel_token(ra), rel_token(rb)]
+                };
+                chain_candidates.push((vec![pat], vec![ra, rb], distinct_bridges.len()));
             }
         }
 
@@ -330,53 +352,64 @@ impl RelationNetworkV2 {
             }
         }
 
-        // 2. 多路径「殊途同归」汇聚抽象（Ra 与 Rb 机制不相交但共享同一结果尾词 outcome）
-        let mut conv_candidates: Vec<(Vec<Vec<String>>, Vec<usize>, usize)> = Vec::new();
-        for ra in 0..base_room_count {
-            if self.room_containment_kind(ra) != ContainmentKind::ObjectiveOnly {
+        // 2. 多路径「殊途同归」整组汇聚抽象（严格 O(R) 按 outcome 归组，m 间不相交底层房只凝结为 1 间整组汇聚房，零 C(m,2)！）
+        let mut outcome_groups: rustc_hash::FxHashMap<String, Vec<(usize, FxHashSet<String>)>> =
+            rustc_hash::FxHashMap::default();
+        for rid in 0..base_room_count {
+            if self.room_containment_kind(rid) != ContainmentKind::ObjectiveOnly {
                 continue;
             }
-            for rb in (ra + 1)..base_room_count {
-                if self.room_containment_kind(rb) != ContainmentKind::ObjectiveOnly {
+            let mut per_tail_mech: rustc_hash::FxHashMap<&String, FxHashSet<String>> =
+                rustc_hash::FxHashMap::default();
+            for s in &self.rooms[rid].sentences {
+                if s.len() < 2 {
                     continue;
                 }
-                let tails_a: FxHashSet<&String> = self.rooms[ra]
-                    .sentences
-                    .iter()
-                    .filter_map(|s| s.last())
-                    .collect();
-                let tails_b: FxHashSet<&String> = self.rooms[rb]
-                    .sentences
-                    .iter()
-                    .filter_map(|s| s.last())
-                    .collect();
+                let tail = s.last().unwrap();
+                if self.is_r0_sponge_word(tail) {
+                    continue;
+                }
+                let mech = per_tail_mech.entry(tail).or_default();
+                for w in &s[..s.len() - 1] {
+                    mech.insert(w.clone());
+                }
+            }
+            for (tail, mech) in per_tail_mech {
+                if !mech.is_empty() {
+                    outcome_groups
+                        .entry(tail.clone())
+                        .or_default()
+                        .push((rid, mech));
+                }
+            }
+        }
 
-                for shared_tail in tails_a.intersection(&tails_b) {
-                    // R_0 公共虚词收容房成员严禁充当跨房「殊途同归」伪汇聚尾词！
-                    if self.is_r0_sponge_word(shared_tail) {
-                        continue;
-                    }
-                    // 确认两间房的非尾机制词集合互不相交（真·殊途同归，不是同房复读）
-                    let mech_a: FxHashSet<&String> = self.rooms[ra]
-                        .sentences
-                        .iter()
-                        .filter(|s| s.last() == Some(*shared_tail))
-                        .flat_map(|s| s[..s.len() - 1].iter())
-                        .collect();
-                    let mech_b: FxHashSet<&String> = self.rooms[rb]
-                        .sentences
-                        .iter()
-                        .filter(|s| s.last() == Some(*shared_tail))
-                        .flat_map(|s| s[..s.len() - 1].iter())
-                        .collect();
-                    if !mech_a.is_empty() && !mech_b.is_empty() && mech_a.is_disjoint(&mech_b) {
-                        let pats = vec![
-                            vec![rel_token(ra), (*shared_tail).clone()],
-                            vec![rel_token(rb), (*shared_tail).clone()],
-                        ];
-                        conv_candidates.push((pats, vec![ra, rb], 2));
+        let mut outcomes: Vec<String> = outcome_groups.keys().cloned().collect();
+        outcomes.sort();
+        let mut conv_candidates: Vec<(Vec<Vec<String>>, Vec<usize>, usize)> = Vec::new();
+        for outcome in outcomes {
+            let members = &outcome_groups[&outcome];
+            if members.len() < 2 {
+                continue;
+            }
+            // 整组选出机制词集合彼此互不相交的全部支路，统一装进同一间汇聚混合房（绝不两两拆碎！）
+            let mut chosen_rooms: Vec<usize> = Vec::new();
+            let mut used_mechs: FxHashSet<&str> = FxHashSet::default();
+            for (rid, mech) in members {
+                if mech.iter().all(|m| !used_mechs.contains(m.as_str())) {
+                    chosen_rooms.push(*rid);
+                    for m in mech {
+                        used_mechs.insert(m.as_str());
                     }
                 }
+            }
+            if chosen_rooms.len() >= 2 {
+                let pats: Vec<Vec<String>> = chosen_rooms
+                    .iter()
+                    .map(|&r| vec![rel_token(r), outcome.clone()])
+                    .collect();
+                let w_cnt = chosen_rooms.len();
+                conv_candidates.push((pats, chosen_rooms, w_cnt));
             }
         }
 
@@ -652,14 +685,106 @@ impl RelationNetworkV2 {
         let mut trace: Vec<DescentStep> = Vec::new();
         let mut visited_rooms: FxHashSet<usize> = FxHashSet::default();
 
-        // Step ④：按 B1 保留关系顺序实时双向确认递归下潜
-        let candidate_roots: Vec<usize> = if !retained.is_empty() {
+        // Step ④：双向确认排序——优先进入覆盖问句非 R_0 实词最多、且 B1 共振最强的候选根房；
+        // 避免仅匹配 1~2 个泛词的无关叶房抢跑截胡完整前提的因果混合房或诱导 OOV 幻觉！
+        let query_content_cnt = query_words
+            .iter()
+            .filter(|w| !self.is_r0_sponge_word(w))
+            .count()
+            .max(1);
+        let b1_score_map: rustc_hash::FxHashMap<usize, f64> =
+            retained.iter().copied().collect();
+        let mut candidate_roots: Vec<usize> = if !retained.is_empty() {
             retained.iter().map(|(id, _)| *id).collect()
         } else {
             outermost.clone()
         };
+        // 相干覆盖度：取「本房自身直接覆盖」与「单个子房覆盖」的最大值（严禁把分散在两个无关子房的零散词硬拼成假高覆盖！）
+        let room_query_coverage = |rid: usize| -> usize {
+            let Some(r) = self.rooms.get(rid) else {
+                return 0;
+            };
+            let direct = query_words
+                .iter()
+                .filter(|w| !self.is_r0_sponge_word(w) && r.contains_word(w))
+                .collect::<FxHashSet<_>>()
+                .len();
+            let mut best = direct;
+            for tok in r.word_vecs.keys() {
+                if let Some(cid) = parse_rel_token(tok) {
+                    if let Some(cr) = self.rooms.get(cid) {
+                        let c_cov = query_words
+                            .iter()
+                            .filter(|w| !self.is_r0_sponge_word(w) && cr.contains_word(w))
+                            .collect::<FxHashSet<_>>()
+                            .len();
+                        if c_cov > best {
+                            best = c_cov;
+                        }
+                    }
+                }
+            }
+            best
+        };
+        let room_prefix_fit = |rid: usize| -> f64 {
+            let Some(r) = self.rooms.get(rid) else {
+                return f64::NEG_INFINITY;
+            };
+            let pref: Vec<String> = query_words
+                .iter()
+                .filter(|w| r.contains_word(w))
+                .cloned()
+                .collect();
+            if pref.len() >= 2 {
+                r.verify_sentence_score(&pref).unwrap_or(f64::NEG_INFINITY)
+            } else {
+                // 对纯抽象/子房包裹型混合房（如 `[刘邦, @R0, @R1]`），取被命中子房的最高有序拟合分
+                let mut best = f64::NEG_INFINITY;
+                for tok in r.word_vecs.keys() {
+                    if let Some(cid) = parse_rel_token(tok) {
+                        if let Some(cr) = self.rooms.get(cid) {
+                            let cpref: Vec<String> = query_words
+                                .iter()
+                                .filter(|w| cr.contains_word(w))
+                                .cloned()
+                                .collect();
+                            if cpref.len() >= 2 {
+                                if let Some(sc) = cr.verify_sentence_score(&cpref) {
+                                    if sc > best {
+                                        best = sc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                best
+            }
+        };
+        candidate_roots.sort_by(|&a, &b| {
+            let ca = room_query_coverage(a);
+            let cb = room_query_coverage(b);
+            let fa = room_prefix_fit(a);
+            let fb = room_prefix_fit(b);
+            let fa_ok = fa > 0.35;
+            let fb_ok = fb > 0.35;
+            let ma = self.room_containment_kind(a) != ContainmentKind::ObjectiveOnly;
+            let mb = self.room_containment_kind(b) != ContainmentKind::ObjectiveOnly;
+            let sa = b1_score_map.get(&a).copied().unwrap_or(0.0);
+            let sb = b1_score_map.get(&b).copied().unwrap_or(0.0);
+            cb.cmp(&ca)
+                .then_with(|| fb_ok.cmp(&fa_ok))
+                .then_with(|| mb.cmp(&ma))
+                .then_with(|| fb.total_cmp(&fa))
+                .then_with(|| sb.total_cmp(&sa))
+                .then_with(|| a.cmp(&b))
+        });
 
-        if let Some(&top_rid) = candidate_roots.first() {
+        for &top_rid in &candidate_roots {
+            // 双向确认底线：若问句含 ≥ 3 个非 R_0 词，候选顶层房必须覆盖过半问句核心词（防 OOV 主语被 2 个动词凑数幻觉！）
+            if query_content_cnt >= 3 && room_query_coverage(top_rid) * 2 <= query_content_cnt {
+                continue;
+            }
             self.descend_room(
                 top_rid,
                 0,
@@ -669,6 +794,9 @@ impl RelationNetworkV2 {
                 &mut trace,
                 &mut visited_rooms,
             );
+            if !newly_derived.is_empty() {
+                break;
+            }
         }
 
         // Step ⑤：若接了海马体且推出了新客观词，拿叶房里的纯客观词（严禁把内部 @R 关系引用喂给海马体！）造句并验真
@@ -715,8 +843,36 @@ impl RelationNetworkV2 {
                     frame_hint: None,
                 });
                 let read_back = h.read_sentence(&draft.sentence);
-                verified_score = self.verify_draft_tokens(&read_back.tokens).map(|(_, s)| s);
-                drafted_sentence = Some(draft.sentence);
+                let mut ver_score = self.verify_draft_tokens(&read_back.tokens).map(|(_, s)| s);
+                let mut chosen_sentence = draft.sentence;
+
+                // 跨句因果补救：若本轮推导出了完整后果子句（≥ 2 个新客观词，如 `["职级", "提高"]`）
+                // 且整句混拼造句未过关系房验真，则让海马体专门为后果子句造句，再将「前提问句 + 后果草稿」整体送关系房验真！
+                let derived_obj: Vec<String> = newly_derived
+                    .iter()
+                    .filter(|w| parse_rel_token(w).is_none())
+                    .cloned()
+                    .collect();
+                if ver_score.map(|s| s < 0.35).unwrap_or(true) && derived_obj.len() >= 2 {
+                    let cons_draft = h.realize_sentence(&RealizeRequest {
+                        key_words: derived_obj,
+                        forbidden_words: vec![],
+                        directed_hints: vec![],
+                        frame_hint: None,
+                    });
+                    let cons_read = h.read_sentence(&cons_draft.sentence);
+                    let mut combined_toks = query_words.to_vec();
+                    combined_toks.extend(cons_read.tokens.iter().cloned());
+                    if let Some((_, cs)) = self.verify_draft_tokens(&combined_toks) {
+                        if cs > ver_score.unwrap_or(f64::NEG_INFINITY) {
+                            ver_score = Some(cs);
+                            chosen_sentence = cons_draft.sentence;
+                        }
+                    }
+                }
+
+                verified_score = ver_score;
+                drafted_sentence = Some(chosen_sentence);
             }
         }
 
@@ -818,7 +974,7 @@ impl RelationNetworkV2 {
 
         match kind {
             ContainmentKind::ObjectiveOnly => {
-                self.descend_leaf_room(room_id, active_words, newly_derived, trace);
+                self.descend_leaf_room(room_id, depth, active_words, newly_derived, trace);
             }
             ContainmentKind::Mixed | ContainmentKind::PureRelation => {
                 // 1. 找出当前房间里包含的、且与 active_words 有证据咬合的子关系词（双向确认！）
@@ -893,6 +1049,36 @@ impl RelationNetworkV2 {
                             }
                         }
                     }
+                } else if parent_prefix.len() >= 2 {
+                    // 混合包含因果房（如 `[学徒, 改任, 掌柜, @R_up]`）：
+                    // 双向确认：前提词序本身必须先通过本房 Q/K 有向自洽校验（防反序 `掌柜改任学徒` 误撞进正序房！），
+                    // 校验通过后再定向推出目标后果关系词 `@R_next` 并立刻实时下潜到后果叶房！
+                    let prefix_consistent = self.rooms[room_id]
+                        .verify_sentence_score(&parent_prefix)
+                        .map(|s| s > 0.35)
+                        .unwrap_or(false);
+                    if prefix_consistent {
+                        let ranked = self.rooms[room_id].query_target(&parent_prefix);
+                        if let Some((next_tok, next_score)) = ranked.first() {
+                            if *next_score > 0.35 {
+                                if let Some(next_child_id) = parse_rel_token(next_tok) {
+                                    trace.push(DescentStep::DescendRelation {
+                                        from_room: room_id,
+                                        child_rel_id: next_child_id,
+                                    });
+                                    self.descend_room(
+                                        next_child_id,
+                                        depth + 1,
+                                        max_depth,
+                                        active_words,
+                                        newly_derived,
+                                        trace,
+                                        visited_rooms,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -901,6 +1087,7 @@ impl RelationNetworkV2 {
     fn descend_leaf_room(
         &self,
         room_id: usize,
+        depth: usize,
         active_words: &mut Vec<String>,
         newly_derived: &mut Vec<String>,
         trace: &mut Vec<DescentStep>,
@@ -914,16 +1101,65 @@ impl RelationNetworkV2 {
             .cloned()
             .collect();
         if prefix.is_empty() {
+            // 若是由上层因果混合房经 `@R_consequence` 精准下潜进来的纯后果叶房（与前提问句零共词，如「职级提高了」），
+            // 直接展开该后果房结晶出的规范事实序列回锅，供海马体造句与关系房闭环验真！
+            if depth > 0 {
+                if let Some(first_sent) = room.sentences.first() {
+                    if first_sent.len() >= 2 {
+                        let base_score = room.verify_sentence_score(first_sent).unwrap_or(0.0);
+                        if base_score > 0.35 {
+                            let cons_prefix = first_sent[..first_sent.len() - 1].to_vec();
+                            let cons_tail = first_sent.last().unwrap().clone();
+                            for w in first_sent {
+                                if !active_words.contains(w) {
+                                    active_words.push(w.clone());
+                                    newly_derived.push(w.clone());
+                                }
+                            }
+                            trace.push(DescentStep::LeafDerived {
+                                room_id,
+                                prefix: cons_prefix,
+                                derived_word: cons_tail,
+                                score: base_score,
+                            });
+                        }
+                    }
+                }
+            }
             return;
         }
 
-        // 最多连续展开 2 步（例如 梁王 -> 统领 -> 中路军），每推出一个新客观词立刻回锅！
-        for _ in 0..2 {
+        // 若当前问句词序本身已完整命中本叶房某条已存句，则本叶房无新尾词可推，直接交由上层因果混合房继续下潜！
+        if room.sentences.iter().any(|s| s == &prefix) {
+            return;
+        }
+        // 双向确认：当叶房前缀 ≥ 2 词时，前缀自身必须先通过本房 Q/K 有向自洽校验（防反序前提误撞叶房！）
+        if prefix.len() >= 2
+            && !room
+                .verify_sentence_score(&prefix)
+                .map(|s| s > 0.35)
+                .unwrap_or(false)
+        {
+            return;
+        }
+
+        // 最多连续展开 4 步（覆盖 2 步实体链 `梁王->统领->中军` 与 2~3 步跨句因果后果 `学徒改任掌柜->职级->没有->变`），
+        // 每推出一个新客观词立刻回锅，达到房内完整句长或分值不足即停！
+        let max_room_len = room
+            .sentences
+            .iter()
+            .map(|s| s.len())
+            .max()
+            .unwrap_or(0);
+        for _ in 0..4 {
+            if max_room_len > 0 && prefix.len() >= max_room_len {
+                break;
+            }
             let ranked = room.query_target(&prefix);
             let Some((best_w, best_s)) = ranked.first() else {
                 break;
             };
-            if *best_s < 0.35 {
+            if *best_s < 0.35 || prefix.contains(best_w) {
                 break;
             }
             let used_prefix = prefix.clone();

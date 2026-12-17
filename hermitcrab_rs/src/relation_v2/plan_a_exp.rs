@@ -479,6 +479,12 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
     let stage1_unique = dedup_preserve_order(&load_clauses("../data/event_stories.txt", None));
     let stage2_unique = dedup_preserve_order(&load_clauses("../data/self_explanation.txt", None));
     let transfer_unique = dedup_preserve_order(&load_clauses("../data/transfer_stories.txt", None));
+    let transfer_paragraphs: Vec<String> = std::fs::read_to_string("../data/transfer_stories.txt")
+        .expect("read transfer_stories.txt")
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
 
     let mut hippo_train = Vec::new();
     hippo_train.extend(stage1_unique.iter().cloned());
@@ -517,7 +523,7 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
     let s2_full = &stage2_unique;
     let s3_slice = &transfer_unique;
 
-    let mut seed31_nets: Vec<(bool, RelationNetworkV2)> = Vec::new();
+    let mut seed31_nets: Vec<(bool, RelationNetworkV2, HippocampusV2)> = Vec::new();
 
     println!("\n[BLOCK 2-R2] Full-Corpus 3-Stage Growth: use_r0_sponge=false vs true (3 seeds)");
     for use_r0 in [false, true] {
@@ -557,12 +563,23 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
                 .filter(|(i, &ck)| net.rooms[*i].exact_checksum() == ck)
                 .count();
 
-            let _ = net.ingest_batch_from_hippocampus(hippo, s3_slice);
+            // Stage 3：段落级跨句因果喂入 transfer_stories.txt（同时用 0-bit 零遗忘追加进海马体死记库供后果造句，严格校验 Stage1-2 前缀 0-bit 不变！）
+            let pre_epi_len = hippo.episodic.len();
+            let mut hippo_s3 = hippo.clone();
+            for cl in s3_slice {
+                hippo_s3.memorize_new_sentence(cl);
+            }
+            assert_eq!(
+                hippo_s3.episodic.prefix_checksum(pre_epi_len),
+                hippo_ck,
+                "Stage 3 episodic append must keep Stage 1-2 prefix 0-bit untouched!"
+            );
+            let _ = net.ingest_paragraphs_from_hippocampus(&hippo_s3, &transfer_paragraphs);
             let elapsed_ms = t0.elapsed().as_millis();
 
-            let (s1_ok, s1_tot, _) = eval_room_tail_retention(&net, hippo, s1_slice);
-            let (s2_ok, s2_tot, s2_fails) = eval_room_tail_retention(&net, hippo, s2_full);
-            let (s3_ok, s3_tot, _) = eval_room_tail_retention(&net, hippo, s3_slice);
+            let (s1_ok, s1_tot, _) = eval_room_tail_retention(&net, &hippo_s3, s1_slice);
+            let (s2_ok, s2_tot, s2_fails) = eval_room_tail_retention(&net, &hippo_s3, s2_full);
+            let (s3_ok, s3_tot, _) = eval_room_tail_retention(&net, &hippo_s3, s3_slice);
 
             let abs = net.discover_containment_abstractions();
             let le_rooms = net.rooms.iter().filter(|r| r.contains_word("了")).count();
@@ -624,7 +641,7 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
                 if !s2_fails.is_empty() {
                     println!("    [seed31 S2 misses]: {:?}", s2_fails);
                 }
-                seed31_nets.push((use_r0, net));
+                seed31_nets.push((use_r0, net, hippo_s3));
             }
 
             sum_s1 += s1_ok as f64 / s1_tot.max(1) as f64;
@@ -656,19 +673,19 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
     }
 
     println!("\n[BLOCK 3-R2] Seed=31 Closed-Loop Probes Side-by-Side (r0=false vs r0=true)");
-    let (_, hippo31) = &hippos[0];
     let probe_queries: Vec<(&str, &str)> = vec![
         ("Event-Seen-1", "周宁封林青为"),
         ("Event-Seen-2", "老赵封阿明为"),
         ("Causal-Up", "当一个人的职位上升，他手里的权力往往会"),
         ("Causal-Down", "当一个人的职位下降，他手里的权力往往会"),
-        ("Causal-Hop2", "权力扩大之后，往往会带来"),
         ("Physics-Warm", "如果气温升高，湖面的冰层"),
         ("Physics-Cold", "如果气温降低，湖面的冰层"),
         ("Transfer-Up", "学徒改任掌柜"),
+        ("Transfer-Down", "掌柜改任学徒"),
+        ("Transfer-Same", "见习工改任普通员工"),
         ("Holdout-Unseen", "刘邦封韩信为"),
     ];
-    for (use_r0, mut net) in seed31_nets {
+    for (use_r0, mut net, hippo31) in seed31_nets {
         println!("  --- Arm: use_r0_sponge={} ---", use_r0);
         for (tag, q_text) in &probe_queries {
             let q_read = hippo31.read_sentence(q_text);
@@ -678,7 +695,7 @@ fn plan_a_r0_sponge_full_corpus_ablation() {
                 .filter(|t| !t.is_empty() && *t != "。" && *t != "，")
                 .cloned()
                 .collect();
-            let res = net.infer_recursive_closed_loop(&q_words, Some(hippo31), 4);
+            let res = net.infer_recursive_closed_loop(&q_words, Some(&hippo31), 4);
             let refresh = net.refresh_verified_closure(&res);
             println!(
                 "    [{}] outer_cnt={} derived={:?} draft={:?} ver={:?} phi={:.2} ref={}",

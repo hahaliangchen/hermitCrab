@@ -616,14 +616,16 @@ impl RelationRoom {
             return AdmitOutcome::RejectedVConflict(reason);
         }
 
-        // 阀门 1a：同前缀互斥后果直接 V 型冲突（如旧房有 `小雀 在 圆池`，新句来 `小雀 在 方池`）
-        let same_prefix_diff_tail = self.sentences.iter().any(|s| {
-            s.len() == cand.len()
-                && s.len() >= 2
-                && s[..s.len() - 1] == cand[..cand.len() - 1]
-                && s.last() != cand.last()
+        // 阀门 1a：同主语单槽互斥 V 型冲突（统一覆盖「同前缀异尾词」如 `小雀 在 圆池` vs `小雀 在 方池`
+        // 与「同首尾单中槽互斥」如 `职级 提高 了` vs `职级 降低 了`；不同主语收敛如 `苹果甜水果` vs `香蕉甜水果` 放行同房！）
+        let same_subject_single_slot_conflict = self.sentences.iter().any(|s| {
+            if s.len() != cand.len() || s.len() < 2 || s[0] != cand[0] {
+                return false;
+            }
+            let diff_cnt = (1..s.len()).filter(|&i| s[i] != cand[i]).count();
+            diff_cnt == 1
         });
-        if same_prefix_diff_tail {
+        if same_subject_single_slot_conflict {
             return AdmitOutcome::RejectedVConflict(VConflictReason::NegativeGradientConflict {
                 cos_bits: -1000,
             });
