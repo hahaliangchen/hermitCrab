@@ -10,6 +10,8 @@
 pub mod cold_matrix;
 pub mod inference;
 pub mod network;
+#[cfg(test)]
+mod plan_a_exp;
 pub mod room;
 
 use crate::hippocampus_v2::episodic::{RealizeRequest, RealizeResult};
@@ -19,13 +21,17 @@ use network::{
     climb_to_top_relations, B1DynamicMatrix, B1InferenceResult, ObjectiveWord, RelationWord,
 };
 use room::{AdmitOutcome, RelationRoom, RoomConfig, VConflictReason};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone)]
 pub struct RelationV2Config {
     pub cold_cfg: ColdMatrixConfig,
     pub room_cfg: RoomConfig,
     pub seed: u64,
+    /// 是否在新建房共享 ≥ 2 个非共线接口词时启用双侧接口钉住（默认 true；保留开关供单因素对照）
+    pub enable_bilateral_pin: bool,
+    /// 是否启用 Round 19 验证通过的 `R_0` 公共虚词收容房（零停用词表，复用 `pos_margin` 无参边界 + 按需提拔）
+    pub use_r0_sponge: bool,
 }
 
 impl Default for RelationV2Config {
@@ -34,6 +40,8 @@ impl Default for RelationV2Config {
             cold_cfg: ColdMatrixConfig::default(),
             room_cfg: RoomConfig::default(),
             seed: 20261217,
+            enable_bilateral_pin: true,
+            use_r0_sponge: true,
         }
     }
 }
@@ -80,8 +88,20 @@ pub struct RelationNetworkV2 {
     pub relation_words: Vec<RelationWord>,
     pub objective_words: FxHashMap<String, ObjectiveWord>,
     pub b1_matrix: B1DynamicMatrix,
-    /// 记录被留一去成分归入观察席的高频捧场词出现次数（仅观察，不写死停用词表）
+    /// 记录被留一去成分或 R_0 收容房归入观察席的高频捧场词出现次数（仅观察，不写死停用词表）
     pub observer_filler_counts: FxHashMap<String, usize>,
+    /// Wave-1 增量句频统计（只从已喂入批次累计，永不偷看未来阶段）
+    pub word_df: FxHashMap<String, usize>,
+    /// 增量共现邻居频次表（用于计算跨语境有效邻居广度 `E_w = exp(H_w)`，零硬编码词表区分「到处捧场的虚词」与「领域高频主角」）
+    pub word_cooccur: FxHashMap<String, FxHashMap<String, usize>>,
+    /// 无参熟悉度 `b_w = max(0, ln(df_w / mean_df))`
+    pub word_base_b: FxHashMap<String, f64>,
+    /// 无参跨语境广度 `d_w = max(0, ln(exp(H_w) / mean_exp_H))`
+    pub word_dispersion_d: FxHashMap<String, f64>,
+    /// `R_0` 公共虚词收容房词池（同时跨过 `b_w >= pos_margin` 且 `d_w >= pos_margin` 的跨主题遍在词；严禁参与主题路由、跨房架桥与汇聚抽象）
+    pub r0_sponge_vocab: FxHashSet<String>,
+    /// 统计 `R_0` 按需提拔（缺词保底或冲突对称差提拔）发生次数
+    pub r0_promotions: usize,
 }
 
 impl RelationNetworkV2 {
@@ -96,7 +116,223 @@ impl RelationNetworkV2 {
             objective_words: FxHashMap::default(),
             b1_matrix,
             observer_filler_counts: FxHashMap::default(),
+            word_df: FxHashMap::default(),
+            word_cooccur: FxHashMap::default(),
+            word_base_b: FxHashMap::default(),
+            word_dispersion_d: FxHashMap::default(),
+            r0_sponge_vocab: FxHashSet::default(),
+            r0_promotions: 0,
         }
+    }
+
+    #[inline]
+    pub fn is_r0_sponge_word(&self, w: &str) -> bool {
+        self.cfg.use_r0_sponge && self.r0_sponge_vocab.contains(w)
+    }
+
+    /// 增量更新 Wave-1 双条件无参指标并维护 `R_0` 公共虚词收容房（零人工停用词表、零新增超参）：
+    /// 1. 词频熟悉度 `b_w = max(0, ln(df_w / mean_df))`（出现多不多）；
+    /// 2. 跨语境有效邻居广度 `d_w = max(0, ln(exp(H_w) / mean_exp_H))`（共现伙伴散不散）。
+    /// 只有双维度同时跨过房内零剩余惊奇线 `pos_margin` 的词才默认收入 `R_0`，从而保住高频但语境集中的领域主角（如「职位/权力/船长」）。
+    fn update_wave1_familiarity(&mut self, batch: &[(String, Vec<String>)]) {
+        for (_, toks) in batch {
+            let mut uniq: Vec<&str> = Vec::new();
+            let mut seen: FxHashSet<&str> = FxHashSet::default();
+            for t in toks {
+                let s = t.trim();
+                if s.is_empty()
+                    || s.chars()
+                        .all(crate::hippocampus_v2::bootstrap_seg::is_boundary_punct)
+                {
+                    continue;
+                }
+                if seen.insert(s) {
+                    uniq.push(s);
+                }
+            }
+            for &w in &uniq {
+                *self.word_df.entry(w.to_string()).or_insert(0) += 1;
+            }
+            for i in 0..uniq.len() {
+                let wi = uniq[i];
+                let nb_map = self.word_cooccur.entry(wi.to_string()).or_default();
+                for (j, &wj) in uniq.iter().enumerate() {
+                    if i != j {
+                        *nb_map.entry(wj.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let seen_cnt = self.word_df.len().max(1);
+        let sum_df: usize = self.word_df.values().sum();
+        let mean_df = (sum_df as f64) / (seen_cnt as f64);
+
+        // 计算每个词的跨语境有效邻居数 E_w = exp(H_w) 及其全词表均值 mean_eff
+        let mut eff_map: FxHashMap<String, f64> = FxHashMap::default();
+        let mut sum_eff = 0.0f64;
+        for w in self.word_df.keys() {
+            let eff = if let Some(nbs) = self.word_cooccur.get(w) {
+                let tot: usize = nbs.values().sum();
+                if tot == 0 {
+                    1.0
+                } else {
+                    let tot_f = tot as f64;
+                    let mut h = 0.0f64;
+                    for &c in nbs.values() {
+                        if c > 0 {
+                            let p = (c as f64) / tot_f;
+                            h -= p * p.ln();
+                        }
+                    }
+                    h.exp()
+                }
+            } else {
+                1.0
+            };
+            sum_eff += eff;
+            eff_map.insert(w.clone(), eff);
+        }
+        let mean_eff = sum_eff / (seen_cnt as f64);
+
+        let r0_threshold = self.cfg.room_cfg.pos_margin;
+        self.r0_sponge_vocab.clear();
+        for (w, &df) in &self.word_df {
+            let bw = if df > 0 && mean_df > 1e-9 {
+                ((df as f64) / mean_df).ln().max(0.0)
+            } else {
+                0.0
+            };
+            let eff = eff_map.get(w).copied().unwrap_or(1.0);
+            let dw = if mean_eff > 1e-9 {
+                (eff / mean_eff).ln().max(0.0)
+            } else {
+                0.0
+            };
+            self.word_base_b.insert(w.clone(), bw);
+            self.word_dispersion_d.insert(w.clone(), dw);
+            if self.cfg.use_r0_sponge && bw >= r0_threshold && dw >= r0_threshold {
+                self.r0_sponge_vocab.insert(w.clone());
+            }
+        }
+    }
+
+    /// 按 `R_0` 收容房与单房提拔列表过滤句子核心词序，保留相对词序；
+    /// 若剥离 `R_0` 后剩余词 `< 2`，自动按最低熟悉度 `b_w` 保底提拔，返回 `(filtered, parked, deficit_promoted)`。
+    fn filter_core_with_r0(
+        &self,
+        raw_core: &[String],
+        room_promoted: &FxHashSet<String>,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        if !self.cfg.use_r0_sponge || self.r0_sponge_vocab.is_empty() {
+            return (raw_core.to_vec(), Vec::new(), Vec::new());
+        }
+        let mut keep_flags: Vec<bool> = raw_core
+            .iter()
+            .map(|t| !self.r0_sponge_vocab.contains(t) || room_promoted.contains(t))
+            .collect();
+        let mut deficit_promoted = Vec::new();
+        while keep_flags.iter().filter(|&&k| k).count() < 2 {
+            // 找尚未保留的 R_0 词里熟悉度 b_w 最低的一个做缺词保底提拔
+            let next_idx = raw_core
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !keep_flags[*i])
+                .min_by(|(_, a), (_, b)| {
+                    let ba = self.word_base_b.get(*a).copied().unwrap_or(0.0);
+                    let bb = self.word_base_b.get(*b).copied().unwrap_or(0.0);
+                    ba.total_cmp(&bb).then_with(|| a.cmp(b))
+                })
+                .map(|(i, _)| i);
+            let Some(idx) = next_idx else {
+                break;
+            };
+            let w = raw_core[idx].clone();
+            for (i, t) in raw_core.iter().enumerate() {
+                if *t == w {
+                    keep_flags[i] = true;
+                }
+            }
+            deficit_promoted.push(w);
+        }
+        let mut filtered = Vec::new();
+        let mut parked = Vec::new();
+        for (i, t) in raw_core.iter().enumerate() {
+            if keep_flags[i] {
+                filtered.push(t.clone());
+            } else {
+                parked.push(t.clone());
+            }
+        }
+        (filtered, parked, deficit_promoted)
+    }
+
+    /// 冲突按需提拔：找房内与当前句冲突最大的竞争旧句，提取两句 `R_0` 词集合的**对称差**（共同都有的遍在捧场词如「了」严格不提拔！），
+    /// 返回其中熟悉度 `b_w` 最低的区分性开关词（如「不/没」）。
+    fn pick_r0_diff_promos(&self, rid: usize, cand_raw: &[String], cand_filtered: &[String]) -> Vec<String> {
+        let room = &self.rooms[rid];
+        if room.raw_core_sentences.is_empty() {
+            return Vec::new();
+        }
+        let cand_set: FxHashSet<&str> = cand_filtered.iter().map(|s| s.as_str()).collect();
+        // 优先找同剥离前缀互斥的竞争旧句，其次找内容词重叠最多的旧句
+        let mut best_rival: Option<usize> = None;
+        let mut best_key: (u8, usize) = (0, 0);
+        for (idx, rs) in room.sentences.iter().enumerate() {
+            let same_prefix = rs.len() == cand_filtered.len()
+                && rs.len() >= 2
+                && rs[..rs.len() - 1] == cand_filtered[..cand_filtered.len() - 1]
+                && rs.last() != cand_filtered.last();
+            let ov = rs.iter().filter(|t| cand_set.contains(t.as_str())).count();
+            let key = (if same_prefix { 2 } else { 1 }, ov);
+            if best_rival.is_none() || key > best_key {
+                best_key = key;
+                best_rival = Some(idx);
+            }
+        }
+        let Some(rival_idx) = best_rival else {
+            return Vec::new();
+        };
+        let rival_raw = &room.raw_core_sentences[rival_idx];
+        let set_a: FxHashSet<&str> = cand_raw.iter().map(|s| s.as_str()).collect();
+        let set_b: FxHashSet<&str> = rival_raw.iter().map(|s| s.as_str()).collect();
+
+        // 计算在房间全部句子里是否“句句都有”（若每句都有则是纯捧场词，绝不提拔）
+        let total_with_cand = room.raw_core_sentences.len() + 1;
+        let count_in_all = |w: &str| -> usize {
+            let old_c = room
+                .raw_core_sentences
+                .iter()
+                .filter(|s| s.iter().any(|t| t == w))
+                .count();
+            old_c + usize::from(set_a.contains(w))
+        };
+
+        let pick_side = |src: &FxHashSet<&str>, other: &FxHashSet<&str>| -> Option<String> {
+            src.difference(other)
+                .copied()
+                .filter(|&w| {
+                    self.r0_sponge_vocab.contains(w)
+                        && !room.promoted_r0_words.contains(w)
+                        && count_in_all(w) < total_with_cand
+                })
+                .min_by(|&x, &y| {
+                    let bx = self.word_base_b.get(x).copied().unwrap_or(0.0);
+                    let by = self.word_base_b.get(y).copied().unwrap_or(0.0);
+                    bx.total_cmp(&by).then_with(|| x.cmp(y))
+                })
+                .map(|s| s.to_string())
+        };
+
+        let mut out = Vec::new();
+        if let Some(w) = pick_side(&set_a, &set_b) {
+            out.push(w);
+        }
+        if let Some(w) = pick_side(&set_b, &set_a) {
+            if !out.contains(&w) {
+                out.push(w);
+            }
+        }
+        out
     }
 
     /// 批量喂数据（通过已训好的海马体地基单向切词 → 冷启动大矩阵拉扯与留一去成分 → 装房与 V 型刹车 → 结晶 3D 关系词 → 大矩阵清场）。
@@ -119,6 +355,8 @@ impl RelationNetworkV2 {
 
     /// 直接接收已切好词的句子批执行冷启动/增量落位（便于隔离单测与复用）。
     pub fn ingest_tokenized_batch(&mut self, batch: &[(String, Vec<String>)]) -> BatchIngestReport {
+        // 先用本批增量更新 Wave-1 无参熟悉度 b_w 与 R_0 公共虚词收容房词池（零人工词表、绝不偷看未来批）
+        self.update_wave1_familiarity(batch);
         let analyses: Vec<ColdSentenceAnalysis> = self.cold_matrix.analyze_batch(batch);
         let mut placements = Vec::with_capacity(analyses.len());
 
@@ -143,26 +381,57 @@ impl RelationNetworkV2 {
     }
 
     fn place_sentence_with_v_brake(&mut self, ana: &ColdSentenceAnalysis) -> PlacementRecord {
-        let core = &ana.core_tokens;
-        // 寻找与本句共享至少 1 个核心词的候选房间，按共享词数从高到低依次试装
+        let raw_core = &ana.core_tokens;
+        let empty_prom = FxHashSet::default();
+        let (default_core, default_parked, default_deficit) =
+            self.filter_core_with_r0(raw_core, &empty_prom);
+        for f in &default_parked {
+            *self.observer_filler_counts.entry(f.clone()).or_insert(0) += 1;
+        }
+        let mut all_fillers = ana.observer_fillers.clone();
+        for f in &default_parked {
+            if !all_fillers.contains(f) {
+                all_fillers.push(f.clone());
+            }
+        }
+
+        // 寻找与本句共享至少 1 个非 R_0 核心内容词的候选房间（R_0 收容词严禁参与主题路由！）
         let mut candidate_rooms: Vec<(usize, usize)> = self
             .rooms
             .iter()
             .enumerate()
-            .map(|(rid, r)| (rid, r.shared_words(core).len()))
+            .map(|(rid, r)| {
+                let shared = r
+                    .shared_words(&default_core)
+                    .into_iter()
+                    .filter(|w| !self.is_r0_sponge_word(w) || r.promoted_r0_words.contains(w))
+                    .count();
+                (rid, shared)
+            })
             .filter(|&(_, shared)| shared > 0)
             .collect();
         candidate_rooms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut v_conflicts = Vec::new();
         for (rid, _) in candidate_rooms {
-            match self.rooms[rid].try_admit(core.clone()) {
+            let room_prom = self.rooms[rid].promoted_r0_words.clone();
+            let (cand_for_room, _, def_prom) = self.filter_core_with_r0(raw_core, &room_prom);
+            let outcome = self.rooms[rid].try_admit_with_context(
+                cand_for_room.clone(),
+                raw_core.clone(),
+                Some(&self.word_base_b),
+            );
+            match outcome {
                 AdmitOutcome::Merged { expanded_to_3x12 } => {
+                    for w in &def_prom {
+                        self.rooms[rid].promoted_r0_words.insert(w.clone());
+                    }
+                    self.r0_promotions += def_prom.len();
                     self.sync_room_to_graph(rid);
                     return PlacementRecord {
                         sentence: ana.raw_text.clone(),
-                        core_tokens: core.clone(),
-                        observer_fillers: ana.observer_fillers.clone(),
+                        core_tokens: cand_for_room,
+                        observer_fillers: all_fillers,
                         assigned_room_id: rid,
                         opened_new_room: false,
                         expanded_to_3x12,
@@ -170,6 +439,44 @@ impl RelationNetworkV2 {
                     };
                 }
                 AdmitOutcome::RejectedVConflict(reason) => {
+                    // 冲突按需提拔：若因剥离 R_0 导致极性/角色对立冲突，仅提拔两句对称差中的区分词（如「不/没」，绝不提拔共有捧场词「了」）重试！
+                    let can_try_r0_promo = self.cfg.use_r0_sponge
+                        && matches!(
+                            reason,
+                            VConflictReason::NegativeGradientConflict { .. }
+                                | VConflictReason::OldMemoryDegraded
+                                | VConflictReason::NewSentenceUnfittable
+                        );
+                    if can_try_r0_promo {
+                        let diff_promos = self.pick_r0_diff_promos(rid, raw_core, &cand_for_room);
+                        if !diff_promos.is_empty() {
+                            if let AdmitOutcome::Merged { expanded_to_3x12 } =
+                                self.rooms[rid].try_admit_with_promoted_r0(
+                                    raw_core,
+                                    &diff_promos,
+                                    &self.r0_sponge_vocab,
+                                    &self.word_base_b,
+                                )
+                            {
+                                self.r0_promotions += diff_promos.len();
+                                self.sync_room_to_graph(rid);
+                                let final_core = self.rooms[rid]
+                                    .sentences
+                                    .last()
+                                    .cloned()
+                                    .unwrap_or(cand_for_room);
+                                return PlacementRecord {
+                                    sentence: ana.raw_text.clone(),
+                                    core_tokens: final_core,
+                                    observer_fillers: all_fillers,
+                                    assigned_room_id: rid,
+                                    opened_new_room: false,
+                                    expanded_to_3x12,
+                                    v_conflicts_encountered: v_conflicts,
+                                };
+                            }
+                        }
+                    }
                     v_conflicts.push((rid, reason));
                 }
             }
@@ -179,24 +486,33 @@ impl RelationNetworkV2 {
         // 若与某供体底层旧房共享 ≥ 2 个非共线客观词（边/面接条件）且并非直接负梯度互斥冲突，
         // 自动执行**双侧接口钉住**（新房继承并钉住，同时在供体旧房同步钉住这批公共接口词，防止后续微调把接口拉漂；单点 Point 绝不钉住）
         let new_rid = self.rooms.len();
-        let neg_conflicted_rooms: rustc_hash::FxHashSet<usize> = v_conflicts
+        let neg_conflicted_rooms: FxHashSet<usize> = v_conflicts
             .iter()
             .filter_map(|(rid, reason)| match reason {
                 VConflictReason::NegativeGradientConflict { .. } => Some(*rid),
                 _ => None,
             })
             .collect();
-        let donor_iface = self.find_pinned_interface_donor(core, &neg_conflicted_rooms);
+        let new_promoted: FxHashSet<String> = default_deficit.iter().cloned().collect();
+        self.r0_promotions += default_deficit.len();
+        let donor_iface = if self.cfg.enable_bilateral_pin {
+            self.find_pinned_interface_donor(&default_core, &neg_conflicted_rooms)
+        } else {
+            None
+        };
         let room = if let Some((donor_id, iface_words)) = donor_iface {
             let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-            let new_room = RelationRoom::new_with_pinned_interface(
+            let new_room = RelationRoom::new_with_pinned_interface_and_context(
                 new_rid,
-                core.clone(),
+                default_core.clone(),
+                raw_core.clone(),
+                new_promoted,
                 &self.rooms[donor_id],
                 &iface_words,
                 eye,
                 self.cfg.seed,
                 self.cfg.room_cfg.clone(),
+                Some(&self.word_base_b),
             );
             // 双侧钉住：同步钉住供体旧房对应的公共接口词（不改供体已有数值 1 比特，仅防止未来微调挪歪公共榫头）
             let donor = &mut self.rooms[donor_id];
@@ -208,7 +524,15 @@ impl RelationNetworkV2 {
             }
             new_room
         } else {
-            RelationRoom::new(new_rid, core.clone(), self.cfg.seed, self.cfg.room_cfg.clone())
+            RelationRoom::new_with_context(
+                new_rid,
+                default_core.clone(),
+                raw_core.clone(),
+                new_promoted,
+                self.cfg.seed,
+                self.cfg.room_cfg.clone(),
+                Some(&self.word_base_b),
+            )
         };
         let rel_vec3 = room.relation_vec3;
         self.rooms.push(room);
@@ -218,8 +542,8 @@ impl RelationNetworkV2 {
 
         PlacementRecord {
             sentence: ana.raw_text.clone(),
-            core_tokens: core.clone(),
-            observer_fillers: ana.observer_fillers.clone(),
+            core_tokens: default_core,
+            observer_fillers: all_fillers,
             assigned_room_id: new_rid,
             opened_new_room: true,
             expanded_to_3x12: false,
@@ -240,7 +564,11 @@ impl RelationNetworkV2 {
             {
                 continue;
             }
-            let shared = room.shared_words(core);
+            let shared: Vec<String> = room
+                .shared_words(core)
+                .into_iter()
+                .filter(|w| !self.is_r0_sponge_word(w) || room.promoted_r0_words.contains(w))
+                .collect();
             // 必须共享 ≥ 2 词，且新句本身至少带来 1 个新词（真跨房扩展，而非同词互斥翻盘）
             if shared.len() < 2 || shared.len() >= core.len() {
                 continue;
@@ -1253,5 +1581,130 @@ mod tests {
             hippo.episodic.prefix_checksum(hippo.episodic.len()),
             hippo_ck
         );
+    }
+
+    /// R-T12：R_0 公共虚词收容房（零停用词表）+ 冲突按需提拔（保「不」隔「了」）+ 句内重复词不再误杀验证。
+    #[test]
+    fn r_t12_r0_sponge_isolation_polarity_promotion_and_duplicate_word_query() {
+        let mut batch: Vec<(String, Vec<String>)> = vec![
+            // 多主题句子都以高频捧场词「了」结尾，令「了」自然跨过 Wave-1 零剩余惊奇边界进入 R_0
+            ("甲队 赢 决赛 了".into(), vec!["甲队".into(), "赢".into(), "决赛".into(), "了".into()]),
+            ("乙队 输 比赛 了".into(), vec!["乙队".into(), "输".into(), "比赛".into(), "了".into()]),
+            ("丙船 靠 港口 了".into(), vec!["丙船".into(), "靠".into(), "港口".into(), "了".into()]),
+            ("丁车 过 大桥 了".into(), vec!["丁车".into(), "过".into(), "大桥".into(), "了".into()]),
+            ("戊鸟 落 枝头 了".into(), vec!["戊鸟".into(), "落".into(), "枝头".into(), "了".into()]),
+            ("己鱼 跃 水面 了".into(), vec!["己鱼".into(), "跃".into(), "水面".into(), "了".into()]),
+            ("庚花 开 满园 了".into(), vec!["庚花".into(), "开".into(), "满园".into(), "了".into()]),
+            ("辛雨 润 农田 了".into(), vec!["辛雨".into(), "润".into(), "农田".into(), "了".into()]),
+            ("壬雪 盖 山顶 了".into(), vec!["壬雪".into(), "盖".into(), "山顶".into(), "了".into()]),
+            ("癸风 吹 麦浪 了".into(), vec!["癸风".into(), "吹".into(), "麦浪".into(), "了".into()]),
+            // 极性最小对压力：刻意让「不」跨多语境同时冲破 b_w 与 d_w 进 R_0，测对称差按需提拔！
+            ("小华 开心 笑 了".into(), vec!["小华".into(), "开心".into(), "笑".into(), "了".into()]),
+            ("小华 不 开心 哭 了".into(), vec!["小华".into(), "不".into(), "开心".into(), "哭".into(), "了".into()]),
+            ("小兰 不 喜欢 雨 了".into(), vec!["小兰".into(), "不".into(), "喜欢".into(), "雨".into(), "了".into()]),
+            ("小刚 不 害怕 黑 了".into(), vec!["小刚".into(), "不".into(), "害怕".into(), "黑".into(), "了".into()]),
+            ("小明 不 忘记 书 了".into(), vec!["小明".into(), "不".into(), "忘记".into(), "书".into(), "了".into()]),
+            ("小红 不 放弃 梦 了".into(), vec!["小红".into(), "不".into(), "放弃".into(), "梦".into(), "了".into()]),
+            ("小强 不 抱怨 苦 了".into(), vec!["小强".into(), "不".into(), "抱怨".into(), "苦".into(), "了".into()]),
+            ("小芳 不 耽误 课 了".into(), vec!["小芳".into(), "不".into(), "耽误".into(), "课".into(), "了".into()]),
+            ("老陈 不 拒绝 茶 了".into(), vec!["老陈".into(), "不".into(), "拒绝".into(), "茶".into(), "了".into()]),
+            ("老王 不 错过 车 了".into(), vec!["老王".into(), "不".into(), "错过".into(), "车".into(), "了".into()]),
+            // 高频但窄语境的领域主角（「职位」高频出现但共现伙伴集中在窄圈子，b_w 高而 d_w 低 -> 必须保住不被误扫进 R_0！）
+            ("职位 提高 带来 权力 了".into(), vec!["职位".into(), "提高".into(), "带来".into(), "权力".into(), "了".into()]),
+            ("职位 降低 减少 权力 了".into(), vec!["职位".into(), "降低".into(), "减少".into(), "权力".into(), "了".into()]),
+            ("职位 提高 提升 待遇 了".into(), vec!["职位".into(), "提高".into(), "提升".into(), "待遇".into(), "了".into()]),
+            ("职位 降低 缩减 待遇 了".into(), vec!["职位".into(), "降低".into(), "缩减".into(), "待遇".into(), "了".into()]),
+            ("职位 提高 扩大 权力 了".into(), vec!["职位".into(), "提高".into(), "扩大".into(), "权力".into(), "了".into()]),
+            ("职位 降低 削弱 权力 了".into(), vec!["职位".into(), "降低".into(), "削弱".into(), "权力".into(), "了".into()]),
+            ("职位 提高 增加 收入 了".into(), vec!["职位".into(), "提高".into(), "增加".into(), "收入".into(), "了".into()]),
+            // 句内重复词：「位」同时出现在前缀和句尾
+            (
+                "每 位 员工 有 座 位 了".into(),
+                vec![
+                    "每".into(),
+                    "位".into(),
+                    "员工".into(),
+                    "有".into(),
+                    "座".into(),
+                    "位".into(),
+                    "了".into(),
+                ],
+            ),
+        ];
+
+        let mut net = RelationNetworkV2::new(RelationV2Config::default());
+        let _ = net.ingest_tokenized_batch(&batch);
+        let abs = net.discover_containment_abstractions();
+
+        println!(
+            "[R-T12] r0_vocab={:?} b/d(了)=({:.2},{:.2}) b/d(不)=({:.2},{:.2}) b/d(职位)=({:.2},{:.2}) promotions={} rooms={} abs={}",
+            net.r0_sponge_vocab,
+            net.word_base_b.get("了").copied().unwrap_or(0.0),
+            net.word_dispersion_d.get("了").copied().unwrap_or(0.0),
+            net.word_base_b.get("不").copied().unwrap_or(0.0),
+            net.word_dispersion_d.get("不").copied().unwrap_or(0.0),
+            net.word_base_b.get("职位").copied().unwrap_or(0.0),
+            net.word_dispersion_d.get("职位").copied().unwrap_or(0.0),
+            net.r0_promotions,
+            net.rooms.len(),
+            abs.len()
+        );
+
+        // 1. 「了」双指标超阈自动进入 R_0（零硬编码停用词表）且在所有实词房中物理缺席；
+        //    高频但窄语境的领域主角「职位」虽 b_w 高但 d_w 低，绝不能被误扫进 R_0！
+        assert!(net.is_r0_sponge_word("了"), "「了」应自然跨过双条件边界进入 R_0");
+        assert!(
+            !net.is_r0_sponge_word("职位"),
+            "高频窄语境领域主角「职位」绝不能被误扫进 R_0（b={:.2}, d={:.2}）",
+            net.word_base_b.get("职位").copied().unwrap_or(0.0),
+            net.word_dispersion_d.get("职位").copied().unwrap_or(0.0)
+        );
+        let rooms_with_le = net.rooms.iter().filter(|r| r.contains_word("了")).count();
+        assert_eq!(rooms_with_le, 0, "未提拔的「了」应在所有实词房物理缺席！");
+
+        // 2. 绝不允许因共尾「了」产生伪汇聚上层房
+        for a in &abs {
+            assert!(
+                !a.patterns.iter().any(|p| p.iter().any(|t| t == "了")),
+                "R_0 虚词「了」绝不能引发伪汇聚抽象: {:?}",
+                a.patterns
+            );
+        }
+
+        // 3. 极性对立房必须准确区分「小华 开心 -> 笑」与「小华 不 开心 -> 哭」（即便「不」进了 R_0 也应被对称差按需提拔！）
+        let mood_room = net
+            .rooms
+            .iter()
+            .find(|r| r.contains_word("小华") && r.contains_word("笑") && r.contains_word("哭"))
+            .expect("极性最小对通过按需提拔「不」应能无冲突同房共存");
+        assert!(mood_room.contains_word("不"), "极性开关「不」必须被按需提拔进情绪房");
+        assert!(!mood_room.contains_word("了"), "共有捧场词「了」绝不应被顺带提拔进情绪房");
+        let q_pos = mood_room.query_target(&["小华".into(), "开心".into()]);
+        let q_neg = mood_room.query_target(&["小华".into(), "不".into(), "开心".into()]);
+        assert_eq!(q_pos[0].0, "笑");
+        assert_eq!(q_neg[0].0, "哭");
+
+        // 4. 句内重复词（「每 位 员工 有 座 位」）不再被前缀屏蔽误杀为 <NONE>
+        let dup_room = net
+            .rooms
+            .iter()
+            .find(|r| r.contains_word("员工") && r.contains_word("座"))
+            .expect("应存在包含重复词「位」的房间");
+        let q_dup = dup_room.query_target(&[
+            "每".into(),
+            "位".into(),
+            "员工".into(),
+            "有".into(),
+            "座".into(),
+        ]);
+        assert_eq!(
+            q_dup.first().map(|(w, _)| w.as_str()),
+            Some("位"),
+            "句内重复词「位」应准确召回而非被前缀屏蔽误杀: {:?}",
+            q_dup
+        );
+        // keep batch referenced cleanly
+        assert!(!batch.is_empty());
+        batch.clear();
     }
 }

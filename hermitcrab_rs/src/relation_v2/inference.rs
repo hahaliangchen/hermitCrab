@@ -287,6 +287,10 @@ impl RelationNetworkV2 {
                         continue;
                     }
                     let tail_a = sa.last().unwrap();
+                    // R_0 公共虚词收容房成员严禁充当跨房链式抽象桥接词！
+                    if self.is_r0_sponge_word(tail_a) {
+                        continue;
+                    }
                     for sb in &self.rooms[rb].sentences {
                         if sb.len() < 2 {
                             continue;
@@ -348,6 +352,10 @@ impl RelationNetworkV2 {
                     .collect();
 
                 for shared_tail in tails_a.intersection(&tails_b) {
+                    // R_0 公共虚词收容房成员严禁充当跨房「殊途同归」伪汇聚尾词！
+                    if self.is_r0_sponge_word(shared_tail) {
+                        continue;
+                    }
                     // 确认两间房的非尾机制词集合互不相交（真·殊途同归，不是同房复读）
                     let mech_a: FxHashSet<&String> = self.rooms[ra]
                         .sentences
@@ -417,7 +425,12 @@ impl RelationNetworkV2 {
         let mut anchors: Vec<String> = ra
             .word_vecs
             .keys()
-            .filter(|w| parse_rel_token(w).is_none() && rb.contains_word(w))
+            .filter(|w| {
+                parse_rel_token(w).is_none()
+                    && rb.contains_word(w)
+                    && (!self.is_r0_sponge_word(w)
+                        || (ra.promoted_r0_words.contains(*w) && rb.promoted_r0_words.contains(*w)))
+            })
             .cloned()
             .collect();
         anchors.sort();

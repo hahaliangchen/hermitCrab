@@ -35,6 +35,9 @@ pub struct RoomConfig {
     pub max_accept_loss: f64,
     /// 触发纯容量扩容 `3×6 -> 3×12` 的最少词数门槛
     pub expand_min_words: usize,
+    /// 可选房内广度加权 `+z` 抗偏置系数（默认 `0.0`：在 V-冲突已分房的纯单主题有向 Q/K 房内，
+    /// 房内共享谓词/类目如「封/水果」的 `q_out/k_out` 正是真实主轴而非对立抵消后的 `+z` 拐杖，跨主题遍在虚词改由 `R_0` 收容房精确隔离）
+    pub z_anti: f64,
 }
 
 impl Default for RoomConfig {
@@ -48,6 +51,7 @@ impl Default for RoomConfig {
             old_loss_tol: 0.12,
             max_accept_loss: 0.18,
             expand_min_words: 8,
+            z_anti: 0.0,
         }
     }
 }
@@ -80,8 +84,12 @@ pub struct RelationRoom {
     pub raw_dim: usize, // 6（默认 3×6）或 12（容量饱和横扩 3×12）
     pub cfg: RoomConfig,
     rng: Rng,
-    /// 房内已落位句子的核心词序（保留词序与相对位置）
+    /// 房内已落位句子的核心词序（保留词序与相对位置，已剥离未提拔的 R_0 收容词）
     pub sentences: Vec<Vec<String>>,
+    /// 与 `sentences` 逐条对应的未剥离 R_0 前原始核心词序（供冲突按需提拔做对称差检查）
+    pub raw_core_sentences: Vec<Vec<String>>,
+    /// 仅针对本房按需提拔进来的 R_0 虚词/开关词（如「不/没」；未提拔的 R_0 词在本房物理缺席）
+    pub promoted_r0_words: FxHashSet<String>,
     /// 每个词在当前房内的局部原生存储向量（长度 = raw_dim，单位球约束）
     pub word_vecs: FxHashMap<String, Vec<f64>>,
     /// 边/面空间拼装时从供体旧房继承并钉住的共享接口词集合（单锚点 Point 绝不钉住！）
@@ -97,6 +105,18 @@ pub struct RelationRoom {
 
 impl RelationRoom {
     pub fn new(id: usize, first_sentence: Vec<String>, seed: u64, cfg: RoomConfig) -> Self {
+        Self::new_with_context(id, first_sentence.clone(), first_sentence, FxHashSet::default(), seed, cfg, None)
+    }
+
+    pub fn new_with_context(
+        id: usize,
+        first_sentence: Vec<String>,
+        first_raw_core: Vec<String>,
+        promoted_r0_words: FxHashSet<String>,
+        seed: u64,
+        cfg: RoomConfig,
+        word_base_b: Option<&FxHashMap<String, f64>>,
+    ) -> Self {
         let mut rng = Rng::new(seed.wrapping_add((id as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         let raw_dim = INITIAL_RAW_DIM;
         let mut wq = [vec![0.0; raw_dim], vec![0.0; raw_dim], vec![0.0; raw_dim]];
@@ -113,6 +133,8 @@ impl RelationRoom {
             cfg,
             rng,
             sentences: Vec::new(),
+            raw_core_sentences: Vec::new(),
+            promoted_r0_words,
             word_vecs: FxHashMap::default(),
             pinned_words: FxHashSet::default(),
             lock_qk_for_interface: false,
@@ -124,8 +146,9 @@ impl RelationRoom {
             room.ensure_word(tok);
         }
         room.sentences.push(first_sentence);
+        room.raw_core_sentences.push(first_raw_core);
         let steps = room.cfg.fit_steps;
-        room.fit_internal(steps);
+        room.fit_internal_with_bias(steps, word_base_b);
         room.refresh_relation_vec3();
         room
     }
@@ -140,6 +163,33 @@ impl RelationRoom {
         secret_rot: [[f64; 3]; 3],
         seed: u64,
         cfg: RoomConfig,
+    ) -> Self {
+        Self::new_with_pinned_interface_and_context(
+            id,
+            first_sentence.clone(),
+            first_sentence,
+            FxHashSet::default(),
+            donor,
+            interface_words,
+            secret_rot,
+            seed,
+            cfg,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_pinned_interface_and_context(
+        id: usize,
+        first_sentence: Vec<String>,
+        first_raw_core: Vec<String>,
+        promoted_r0_words: FxHashSet<String>,
+        donor: &RelationRoom,
+        interface_words: &[String],
+        secret_rot: [[f64; 3]; 3],
+        seed: u64,
+        cfg: RoomConfig,
+        word_base_b: Option<&FxHashMap<String, f64>>,
     ) -> Self {
         let rng = Rng::new(seed.wrapping_add((id as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         let raw_dim = donor.raw_dim;
@@ -173,6 +223,8 @@ impl RelationRoom {
             cfg,
             rng,
             sentences: Vec::new(),
+            raw_core_sentences: Vec::new(),
+            promoted_r0_words,
             word_vecs,
             pinned_words,
             lock_qk_for_interface: lock_qk,
@@ -184,8 +236,9 @@ impl RelationRoom {
             room.ensure_word(tok);
         }
         room.sentences.push(first_sentence);
+        room.raw_core_sentences.push(first_raw_core);
         let steps = room.cfg.fit_steps;
-        room.fit_internal(steps);
+        room.fit_internal_with_bias(steps, word_base_b);
         room.refresh_relation_vec3();
         room
     }
@@ -317,6 +370,8 @@ impl RelationRoom {
     }
 
     /// 给定前缀词序列（如 `["刘邦", "封", "韩信"]`），用本房的 Q/K 投影对所有候选目标词打分排序。
+    /// 允许在房内确实担任过尾词角色的词（如句内重复词「每位...座位」中的「位」）突破前缀去重，
+    /// 同时继续屏蔽纯前缀词（不占用 3D 容量去反推非尾词），仅排除紧邻前词重复。
     pub fn query_target(&self, prefix: &[String]) -> Vec<(String, f64)> {
         let mut left = [0.0; REL_DIM];
         let mut seen_prefix = FxHashSet::default();
@@ -333,10 +388,19 @@ impl RelationRoom {
                 }
             }
         }
+        let tail_vocab: FxHashSet<&str> = self
+            .sentences
+            .iter()
+            .filter_map(|s| s.last().map(|w| w.as_str()))
+            .collect();
+        let last_tok = prefix.last().map(|s| s.as_str());
         let mut scored: Vec<(String, f64)> = self
             .word_vecs
             .iter()
-            .filter(|(w, _)| !seen_prefix.contains(w.as_str()))
+            .filter(|(w, _)| {
+                let ws = w.as_str();
+                Some(ws) != last_tok && (!seen_prefix.contains(ws) || tail_vocab.contains(ws))
+            })
             .map(|(w, u)| {
                 let k = self.proj_k(u);
                 (w.clone(), dot3(&left, &k))
@@ -399,15 +463,20 @@ impl RelationRoom {
             }
         }
 
-        // 房内错配尾词：对每条正句的合法前缀，把房内任意其他非前缀词作错配尾词 -> 仅压低最后一步 t = m - 1！
+        // 房内错配尾词：对每条正句的合法前缀，把房内任意其他非前缀词（或担任过尾词的词）作错配尾词 -> 仅压低最后一步 t = m - 1！
+        let tail_vocab: FxHashSet<&String> = sents.iter().filter_map(|s| s.last()).collect();
         for si in sents {
             if si.len() < 2 {
                 continue;
             }
             let prefix = &si[..si.len() - 1];
+            let last_prefix = prefix.last();
             let true_tail = si.last().unwrap();
             for cand_tail in &all_words {
-                if cand_tail == true_tail || prefix.contains(cand_tail) {
+                if cand_tail == true_tail || Some(cand_tail) == last_prefix {
+                    continue;
+                }
+                if prefix.contains(cand_tail) && !tail_vocab.contains(cand_tail) {
                     continue;
                 }
                 let mut mix = si.clone();
@@ -527,6 +596,15 @@ impl RelationRoom {
 
     /// 尝试将一条新句纳入本房（完整走完 阀门 0 → 同前缀互斥检查 → 阀门 2 快照试探、拔河梯度与零损回滚）。
     pub fn try_admit(&mut self, cand: Vec<String>) -> AdmitOutcome {
+        self.try_admit_with_context(cand.clone(), cand, None)
+    }
+
+    pub fn try_admit_with_context(
+        &mut self,
+        cand: Vec<String>,
+        cand_raw_core: Vec<String>,
+        word_base_b: Option<&FxHashMap<String, f64>>,
+    ) -> AdmitOutcome {
         if self.sentences.iter().any(|s| s == &cand) {
             return AdmitOutcome::Merged {
                 expanded_to_3x12: false,
@@ -567,8 +645,9 @@ impl RelationRoom {
         }
         self.warm_align_new_words(&cand, &old_words, 30);
         self.sentences.push(cand.clone());
+        self.raw_core_sentences.push(cand_raw_core.clone());
         let steps = self.cfg.fit_steps;
-        self.fit_internal(steps);
+        self.fit_internal_with_bias(steps, word_base_b);
 
         let tug_cos = self.residual_gradient_cosine(old_cnt, &shared);
         let verify_ok = self.verify_admit_health(&old_losses, tug_cos);
@@ -592,7 +671,8 @@ impl RelationRoom {
             }
             self.warm_align_new_words(&cand, &old_words, 30);
             self.sentences.push(cand);
-            self.fit_internal(steps + 30);
+            self.raw_core_sentences.push(cand_raw_core);
+            self.fit_internal_with_bias(steps + 30, word_base_b);
             let tug_cos2 = self.residual_gradient_cosine(old_cnt, &shared);
             if self.verify_admit_health(&old_losses, tug_cos2).is_ok() {
                 self.refresh_relation_vec3();
@@ -606,6 +686,89 @@ impl RelationRoom {
         let reason = verify_ok.unwrap_err();
         *self = snapshot;
         AdmitOutcome::RejectedVConflict(reason)
+    }
+
+    /// 冲突按需提拔试探：将 `newly_promoted`（如对称差极性词「不/没」）仅提拔进本房，
+    /// 按 `r0_vocab` 重建本房已有句与新句的词序后重拟合；任一旧句退化或新句不收敛则 0-bit 回滚。
+    pub fn try_admit_with_promoted_r0(
+        &mut self,
+        cand_raw_core: &[String],
+        newly_promoted: &[String],
+        r0_vocab: &FxHashSet<String>,
+        word_base_b: &FxHashMap<String, f64>,
+    ) -> AdmitOutcome {
+        if newly_promoted.is_empty() {
+            return AdmitOutcome::RejectedVConflict(VConflictReason::NewSentenceUnfittable);
+        }
+        let snapshot = self.clone();
+        for w in newly_promoted {
+            self.promoted_r0_words.insert(w.clone());
+        }
+        let filter_one = |raw: &[String], promoted: &FxHashSet<String>| -> Vec<String> {
+            let mut kept: Vec<String> = raw
+                .iter()
+                .filter(|t| !r0_vocab.contains(*t) || promoted.contains(*t))
+                .cloned()
+                .collect();
+            if kept.len() < 2 {
+                kept = raw.to_vec();
+            }
+            kept
+        };
+
+        let mut rebuilt_old = Vec::with_capacity(self.raw_core_sentences.len());
+        for raw in &self.raw_core_sentences {
+            rebuilt_old.push(filter_one(raw, &self.promoted_r0_words));
+        }
+        let rebuilt_cand = filter_one(cand_raw_core, &self.promoted_r0_words);
+
+        // 若提拔后仍存在同前缀互斥后果，直接回滚
+        let still_same_prefix_conflict = rebuilt_old.iter().any(|s| {
+            s.len() == rebuilt_cand.len()
+                && s.len() >= 2
+                && s[..s.len() - 1] == rebuilt_cand[..rebuilt_cand.len() - 1]
+                && s.last() != rebuilt_cand.last()
+        });
+        if still_same_prefix_conflict {
+            *self = snapshot;
+            return AdmitOutcome::RejectedVConflict(VConflictReason::NegativeGradientConflict {
+                cos_bits: -1000,
+            });
+        }
+
+        self.sentences = rebuilt_old;
+        self.sentences.push(rebuilt_cand);
+        self.raw_core_sentences.push(cand_raw_core.to_vec());
+        let all_tokens: Vec<String> = self
+            .sentences
+            .iter()
+            .flat_map(|s| s.iter().cloned())
+            .collect();
+        for tok in all_tokens {
+            self.ensure_word(&tok);
+        }
+        let steps = self.cfg.fit_steps + 30;
+        self.fit_internal_with_bias(steps, Some(word_base_b));
+
+        // 复验全部句（含原有旧句与新句）：误差收敛且每一句都能准确排序其尾词
+        let mut all_ok = true;
+        for s in &self.sentences {
+            if self.sentence_pos_loss(s) > self.cfg.max_accept_loss
+                || !self.check_sentence_tail_rank(s)
+            {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            self.refresh_relation_vec3();
+            AdmitOutcome::Merged {
+                expanded_to_3x12: false,
+            }
+        } else {
+            *self = snapshot;
+            AdmitOutcome::RejectedVConflict(VConflictReason::NewSentenceUnfittable)
+        }
     }
 
     fn verify_admit_health(
@@ -679,6 +842,15 @@ impl RelationRoom {
         pos_sents: &[Vec<String>],
         neg_sents: &[(Vec<String>, bool)],
     ) -> ([Vec<f64>; REL_DIM], [Vec<f64>; REL_DIM], FxHashMap<String, Vec<f64>>) {
+        self.compute_batch_gradients_with_bias(pos_sents, neg_sents, None)
+    }
+
+    fn compute_batch_gradients_with_bias(
+        &self,
+        pos_sents: &[Vec<String>],
+        neg_sents: &[(Vec<String>, bool)],
+        word_base_b: Option<&FxHashMap<String, f64>>,
+    ) -> ([Vec<f64>; REL_DIM], [Vec<f64>; REL_DIM], FxHashMap<String, Vec<f64>>) {
         let mut dq = [
             vec![0.0; self.raw_dim],
             vec![0.0; self.raw_dim],
@@ -714,6 +886,80 @@ impl RelationRoom {
                 &mut dk,
                 &mut du,
             );
+        }
+
+        // Round 19 广度加权房内 +z 抗偏置（零平均、零 Softmax、只更新 w 且不扰动 r\S 稀词）：
+        // 房内其他对立词在直接叠加 Q_out / K_out 中彼此抵消，唯一暴露的就是偷懒的公共 +z 轴；
+        // 仅对 b_w > 0 的遍在词施加 0.5 * z_anti * b_w * (ReLU(q_w·K_out)^2 + ReLU(k_w·Q_out)^2)。
+        if self.cfg.z_anti > 0.0 {
+            if let Some(base_b) = word_base_b {
+                if self.word_vecs.len() >= 3 {
+                    let mut all_q = [0.0; REL_DIM];
+                    let mut all_k = [0.0; REL_DIM];
+                    let mut proj_cache: FxHashMap<&str, ([f64; REL_DIM], [f64; REL_DIM])> =
+                        FxHashMap::default();
+                    for (w, u) in &self.word_vecs {
+                        let q = self.proj_q(u);
+                        let k = self.proj_k(u);
+                        for d in 0..REL_DIM {
+                            all_q[d] += q[d];
+                            all_k[d] += k[d];
+                        }
+                        proj_cache.insert(w.as_str(), (q, k));
+                    }
+                    for s in pos_sents {
+                        let in_s: FxHashSet<&str> = s.iter().map(|t| t.as_str()).collect();
+                        if in_s.len() >= self.word_vecs.len() {
+                            continue;
+                        }
+                        let mut q_out = all_q;
+                        let mut k_out = all_k;
+                        for &w in &in_s {
+                            if let Some(&(qw, kw)) = proj_cache.get(w) {
+                                for d in 0..REL_DIM {
+                                    q_out[d] -= qw[d];
+                                    k_out[d] -= kw[d];
+                                }
+                            }
+                        }
+                        for &w in &in_s {
+                            let bw = base_b.get(w).copied().unwrap_or(0.0);
+                            if bw <= 0.0 {
+                                continue;
+                            }
+                            let Some(&(qw, kw)) = proj_cache.get(w) else {
+                                continue;
+                            };
+                            let z_w = self.cfg.z_anti * bw;
+                            let dq_s = dot3(&qw, &k_out);
+                            let dk_s = dot3(&kw, &q_out);
+                            if dq_s > 0.0 || dk_s > 0.0 {
+                                let entry = du
+                                    .entry(w.to_string())
+                                    .or_insert_with(|| vec![0.0; self.raw_dim]);
+                                if dq_s > 0.0 {
+                                    let c = z_w * dq_s;
+                                    for r in 0..REL_DIM {
+                                        let gq_r = c * k_out[r];
+                                        for col in 0..self.raw_dim {
+                                            entry[col] += self.wq[r][col] * gq_r;
+                                        }
+                                    }
+                                }
+                                if dk_s > 0.0 {
+                                    let c = z_w * dk_s;
+                                    for r in 0..REL_DIM {
+                                        let gk_r = c * q_out[r];
+                                        for col in 0..self.raw_dim {
+                                            entry[col] += self.wk[r][col] * gk_r;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         (dq, dk, du)
     }
@@ -813,13 +1059,14 @@ impl RelationRoom {
         }
     }
 
-    fn fit_internal(&mut self, steps: usize) {
+    fn fit_internal_with_bias(&mut self, steps: usize, word_base_b: Option<&FxHashMap<String, f64>>) {
         let negs = Self::build_room_negatives(&self.sentences);
         let lr = self.cfg.lr;
         let mat_lr = lr * 0.35;
 
         for _ in 0..steps {
-            let (dq, dk, du) = self.compute_batch_gradients(&self.sentences, &negs);
+            let (dq, dk, du) =
+                self.compute_batch_gradients_with_bias(&self.sentences, &negs, word_base_b);
             let mut total_sq = 0.0;
             for r in 0..REL_DIM {
                 for c in 0..self.raw_dim {
