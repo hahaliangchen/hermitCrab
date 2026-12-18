@@ -121,6 +121,9 @@ pub struct GalaxyRoom3D {
     pub id_of: FxHashMap<String, usize>,
     pub pos: Vec<[f64; 3]>,
     pub vel: Vec<[f64; 3]>,
+    /// 接口双侧钉住标记（与供体房共享 >= 2 颗锚点星时锁定局部 3D 坐标，防 SE(3) 拼装漂移）
+    pub pinned: Vec<bool>,
+    pub pinned_anchors: FxHashMap<String, [f64; 3]>,
     pub frozen: bool,
     /// 剥离 `R_0` 前的原始切词序列（用于 `R_0` 冲突对称差按需提拔与精确复核）
     pub raw_sents: Vec<Vec<String>>,
@@ -146,6 +149,8 @@ impl GalaxyRoom3D {
             id_of: FxHashMap::default(),
             pos: Vec::new(),
             vel: Vec::new(),
+            pinned: Vec::new(),
+            pinned_anchors: FxHashMap::default(),
             frozen: false,
             raw_sents: Vec::new(),
             sents: Vec::new(),
@@ -189,6 +194,32 @@ impl GalaxyRoom3D {
         h
     }
 
+    /// 为新房继承并钉住来自供体旧房的共享接口星坐标（支持 SE(3) 零误差边/面拼装）。
+    pub fn set_pinned_anchors(&mut self, anchors: &[(String, [f64; 3])]) {
+        self.pinned_anchors.clear();
+        for (w, p) in anchors {
+            self.pinned_anchors.insert(w.clone(), *p);
+        }
+    }
+
+    /// 清空接口钉住（若几何冲突导致无法满召回，可退回自由演化）。
+    pub fn clear_pinned_anchors(&mut self) {
+        self.pinned_anchors.clear();
+        for p in &mut self.pinned {
+            *p = false;
+        }
+    }
+
+    /// 双侧钉住：对尚未冻结的供体房，把已分享出去的接口星当前 3D 坐标钉住，防止后续合入新句时把接口拉漂。
+    pub fn pin_existing_stars(&mut self, words: &[String]) {
+        for w in words {
+            if let Some(&id) = self.id_of.get(w) {
+                self.pinned[id] = true;
+                self.pinned_anchors.insert(w.clone(), self.pos[id]);
+            }
+        }
+    }
+
     fn ensure_star(&mut self, w: &str) -> usize {
         if let Some(&id) = self.id_of.get(w) {
             return id;
@@ -196,11 +227,17 @@ impl GalaxyRoom3D {
         let id = self.names.len();
         self.names.push(w.to_string());
         self.id_of.insert(w.to_string(), id);
-        self.pos.push([
-            self.rng.uniform(-2.0, 2.0),
-            self.rng.uniform(-2.0, 2.0),
-            self.rng.uniform(-2.0, 2.0),
-        ]);
+        if let Some(&p) = self.pinned_anchors.get(w) {
+            self.pos.push(p);
+            self.pinned.push(true);
+        } else {
+            self.pos.push([
+                self.rng.uniform(-2.0, 2.0),
+                self.rng.uniform(-2.0, 2.0),
+                self.rng.uniform(-2.0, 2.0),
+            ]);
+            self.pinned.push(false);
+        }
         self.vel.push([
             self.rng.uniform(-0.35, 0.35),
             self.rng.uniform(-0.35, 0.35),
@@ -327,6 +364,7 @@ impl GalaxyRoom3D {
         self.id_of.clear();
         self.pos.clear();
         self.vel.clear();
+        self.pinned.clear();
         self.child_rooms.clear();
 
         let sents_snap = self.sents.clone();
@@ -562,9 +600,11 @@ impl GalaxyRoom3D {
             for u in 0..n {
                 let g_p = clip3(gp[u], 4.0);
                 let g_v = clip3(gv[u], 4.0);
-                self.pos[u][0] -= lr * g_p[0];
-                self.pos[u][1] -= lr * g_p[1];
-                self.pos[u][2] -= lr * g_p[2];
+                if !self.pinned[u] {
+                    self.pos[u][0] -= lr * g_p[0];
+                    self.pos[u][1] -= lr * g_p[1];
+                    self.pos[u][2] -= lr * g_p[2];
+                }
                 self.vel[u][0] -= lr * g_v[0];
                 self.vel[u][1] -= lr * g_v[1];
                 self.vel[u][2] -= lr * g_v[2];
@@ -665,7 +705,7 @@ impl GalaxyRoom3D {
                     }
                     self.vel[lw] = clip3(self.vel[lw], 2.2);
                 }
-                if in_set[tw].len() <= 1 && out_set[tw].len() == 0 {
+                if in_set[tw].len() <= 1 && out_set[tw].len() == 0 && !self.pinned[tw] {
                     for d in 0..3 {
                         self.pos[tw][d] += 0.25 * lr * g[d];
                     }

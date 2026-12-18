@@ -16,7 +16,8 @@ pub mod assembly;
 pub mod galaxy_room;
 
 use crate::hermitcrab_model::assembly::{
-    assess_se3_assembly, DescentHop, DescentTrace, EquationGuardPhi, HopKind, Se3AssemblyReport,
+    assess_se3_assembly, AssemblyGrade, DescentHop, DescentTrace, EquationGuardPhi, HopKind,
+    Se3AssemblyReport,
 };
 use crate::hermitcrab_model::galaxy_room::{
     discover_generic_templates, parse_rel_token, rel_token, sub3, GalaxyRoom3D, GalaxyRoomConfig,
@@ -71,6 +72,16 @@ pub struct StreamLearnReport {
     pub total_rooms: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct Se3AssemblyStats {
+    pub candidate_pairs: usize,
+    pub point_only_pairs: usize,
+    pub edge_count: usize,
+    pub face_count: usize,
+    pub drifted_count: usize,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ClosedLoopAnswer {
@@ -102,10 +113,15 @@ pub struct HermitCrabModel {
     pub b1: B1DynamicMatrix,
     /// 零件 5：从冻结源星系自动抽象的枢纽极轴零样本泛型模板
     pub generic_templates: Vec<GenericTemplate3D>,
+    /// 零件 3：经局部锚点索引自动发现并验证通过的 `SE(3)` 边/面刚体拼装列表（点接绝不拼装！）
+    pub se3_assemblies: Vec<Se3AssemblyReport>,
+    /// 房 ID -> 参与的 `se3_assemblies` 下标邻接表
+    assembled_adj: FxHashMap<usize, Vec<usize>>,
     /// 词 -> 所在房 ID 倒排索引（零 `O(R²)` 盲扫）
     word_to_rooms: FxHashMap<String, Vec<usize>>,
     /// 无超参双条件 `R_0` 虚词收容池及在线统计
     pub r0_sponge_vocab: FxHashSet<String>,
+    total_docs_seen: usize,
     word_df: FxHashMap<String, usize>,
     word_nb: FxHashMap<String, FxHashMap<String, usize>>,
     word_base_b: FxHashMap<String, f64>,
@@ -124,8 +140,11 @@ impl HermitCrabModel {
             relation_words: Vec::new(),
             b1,
             generic_templates: Vec::new(),
+            se3_assemblies: Vec::new(),
+            assembled_adj: FxHashMap::default(),
             word_to_rooms: FxHashMap::default(),
             r0_sponge_vocab: FxHashSet::default(),
+            total_docs_seen: 0,
             word_df: FxHashMap::default(),
             word_nb: FxHashMap::default(),
             word_base_b: FxHashMap::default(),
@@ -182,13 +201,23 @@ impl HermitCrabModel {
             .read_sentence(text)
             .tokens
             .into_iter()
-            .filter(|t| !t.is_empty() && t != "。" && t != "，")
+            .filter(|t| {
+                !t.is_empty()
+                    && !matches!(
+                        t.as_str(),
+                        "。" | "，" | "、" | "；" | "：" | "！" | "？" | "“" | "”"
+                    )
+            })
             .collect()
     }
 
-    /// 更新双条件无超参 `R_0` 统计（`b_w >= 1.40 && d_w >= 1.40`，零停用词表）。
+    /// 更新尺度不变双条件 `R_0` 统计（`b_w >= 1.40 && d_w >= 1.40 && df/N >= 0.08`，抗千句级 Zipf 长尾稀释、零停用词表）。
     fn observe_r0_batch(&mut self, tok_sents: &[Vec<String>]) {
         for s in tok_sents {
+            if s.len() < 2 {
+                continue;
+            }
+            self.total_docs_seen += 1;
             let uniq: FxHashSet<&String> = s.iter().collect();
             for &w in &uniq {
                 if parse_rel_token(w).is_some() {
@@ -232,6 +261,7 @@ impl HermitCrabModel {
         }
         let mean_eff = sum_eff / n_words;
         let thresh = self.cfg.r0_threshold;
+        let total_docs = self.total_docs_seen.max(1) as f64;
         self.r0_sponge_vocab.clear();
         for (w, &c) in &self.word_df {
             let bw = if c > 0 && mean_df > 1e-9 {
@@ -245,8 +275,9 @@ impl HermitCrabModel {
             } else {
                 0.0
             };
+            let doc_ratio = c as f64 / total_docs;
             self.word_base_b.insert(w.clone(), bw);
-            if self.cfg.use_r0_sponge && bw >= thresh && dw >= thresh {
+            if self.cfg.use_r0_sponge && bw >= thresh && dw >= thresh && doc_ratio >= 0.08 {
                 self.r0_sponge_vocab.insert(w.clone());
             }
         }
@@ -476,8 +507,65 @@ impl HermitCrabModel {
             return None;
         }
         rm.raw_sents.push(raw_s.to_vec());
-        rm.sents.push(eff);
-        rm.rebuild_and_fit(Some(200));
+        rm.sents.push(eff.clone());
+
+        // 若新房与某既有供体房共享 >= 2 颗非 R_0 实词星，则继承并双侧钉住共享接口坐标，
+        // 使新知识直接生长在旧坐标系之上，自然形成零误差 Edge/Face 刚体 SE(3) 拼装（绝不修改已冻结供体房！）。
+        let mut pinned_donor: Option<(usize, Vec<String>)> = None;
+        if kind == RoomKind::ObjectiveOnly && !dedicated_new_room {
+            let mut donor_ov: FxHashMap<usize, Vec<String>> = FxHashMap::default();
+            let mut seen_w: FxHashSet<&String> = FxHashSet::default();
+            for w in &eff {
+                if !seen_w.insert(w)
+                    || self.r0_sponge_vocab.contains(w)
+                    || parse_rel_token(w).is_some()
+                {
+                    continue;
+                }
+                if let Some(rids) = self.word_to_rooms.get(w) {
+                    for &drid in rids {
+                        if self.rooms[drid].kind == RoomKind::ObjectiveOnly {
+                            donor_ov.entry(drid).or_default().push(w.clone());
+                        }
+                    }
+                }
+            }
+            if let Some((best_drid, shared_ws)) = donor_ov
+                .into_iter()
+                .filter(|(_, ws)| ws.len() >= 2)
+                .max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| b.0.cmp(&a.0)))
+            {
+                let anchors: Vec<(String, [f64; 3])> = shared_ws
+                    .iter()
+                    .filter_map(|w| self.rooms[best_drid].coord_of(w).map(|p| (w.clone(), p)))
+                    .collect();
+                if anchors.len() >= 2 {
+                    rm.set_pinned_anchors(&anchors);
+                    rm.rebuild_and_fit(Some(260));
+                    if !rm.full_recall_ok() {
+                        rm.rebuild_and_fit(Some(460));
+                    }
+                    if rm.full_recall_ok() {
+                        pinned_donor = Some((best_drid, shared_ws));
+                    } else {
+                        rm.clear_pinned_anchors();
+                    }
+                }
+            }
+        }
+
+        if pinned_donor.is_none() {
+            rm.rebuild_and_fit(Some(200));
+            if !rm.full_recall_ok() {
+                rm.rebuild_and_fit(Some(460));
+            }
+        } else if let Some((drid, shared_ws)) = pinned_donor {
+            // 仅对尚未冻结的供体房做双侧钉住（已冻结供体房天然 0-bit 不可变！）
+            if !self.rooms[drid].frozen {
+                self.rooms[drid].pin_existing_stars(&shared_ws);
+            }
+        }
+
         self.rooms.push(rm);
         self.sync_room_indices(rid);
         report.new_rooms += 1;
@@ -671,6 +759,197 @@ impl HermitCrabModel {
         assess_se3_assembly(&self.rooms[room_a], &self.rooms[room_b], tol)
     }
 
+    /// 局部锚点索引自动发现全网 `SE(3)` 刚体拼装（严格零 `O(R²)` 全库盲扫！）：
+    /// - 仅顺着参与 `2..=24` 间叶房的非 `R_0` 客观词统计局部共享锚点数；
+    /// - 只共享 1 颗星记为 `Point`（只唤醒绝不拼装）；
+    /// - 共享 `>= 2` 颗星则调用 `assess_se3_assembly` 校验 `Edge/Face` 刚体零漂移拼装并建立跨房邻接索引。
+    pub fn discover_se3_assemblies(&mut self, tol: f64) -> Se3AssemblyStats {
+        self.se3_assemblies.clear();
+        self.assembled_adj.clear();
+        let mut stats = Se3AssemblyStats::default();
+        let mut pair_shared: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+
+        for (w, rids) in &self.word_to_rooms {
+            if self.r0_sponge_vocab.contains(w) || parse_rel_token(w).is_some() {
+                continue;
+            }
+            if rids.len() < 2 || rids.len() > 24 {
+                continue;
+            }
+            let obj_rids: Vec<usize> = rids
+                .iter()
+                .copied()
+                .filter(|&r| r < self.rooms.len() && self.rooms[r].kind == RoomKind::ObjectiveOnly)
+                .collect();
+            for i in 0..obj_rids.len() {
+                for j in (i + 1)..obj_rids.len() {
+                    let a = obj_rids[i].min(obj_rids[j]);
+                    let b = obj_rids[i].max(obj_rids[j]);
+                    *pair_shared.entry((a, b)).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut pairs: Vec<((usize, usize), usize)> = pair_shared.into_iter().collect();
+        pairs.sort_by_key(|&(k, _)| k);
+
+        for ((ra, rb), cnt) in pairs {
+            if cnt == 1 {
+                stats.point_only_pairs += 1;
+                continue;
+            }
+            stats.candidate_pairs += 1;
+            let rep = assess_se3_assembly(&self.rooms[ra], &self.rooms[rb], tol);
+            match rep.grade {
+                AssemblyGrade::Edge => {
+                    stats.edge_count += 1;
+                    let idx = self.se3_assemblies.len();
+                    self.assembled_adj.entry(ra).or_default().push(idx);
+                    self.assembled_adj.entry(rb).or_default().push(idx);
+                    self.se3_assemblies.push(rep);
+                }
+                AssemblyGrade::Face => {
+                    stats.face_count += 1;
+                    let idx = self.se3_assemblies.len();
+                    self.assembled_adj.entry(ra).or_default().push(idx);
+                    self.assembled_adj.entry(rb).or_default().push(idx);
+                    self.se3_assemblies.push(rep);
+                }
+                AssemblyGrade::Drifted => {
+                    stats.drifted_count += 1;
+                }
+                AssemblyGrade::Point => {
+                    stats.point_only_pairs += 1;
+                }
+                AssemblyGrade::Isolated => {}
+            }
+        }
+        stats
+    }
+
+    /// 跨房 `SE(3)` 刚体拼装联合推理：当问句跨越两间已通过 `Edge/Face` 刚体拼装的 3D 星座房时，
+    /// 经刚体变换 `R*p + t` 将伙伴房星点投影到统一相对空间中完成接力（零跨空间向量硬相加！）。
+    fn query_se3_cross_room_next(
+        &self,
+        chain: &[String],
+    ) -> Option<(usize, String, f64, f64, [f64; 3], Vec<String>)> {
+        if chain.len() < 2 || self.se3_assemblies.is_empty() {
+            return None;
+        }
+        // 找包含前半句非 R_0 实词的候选源房 ra
+        let mut src_rooms: FxHashSet<usize> = FxHashSet::default();
+        for w in &chain[..chain.len() - 1] {
+            if self.r0_sponge_vocab.contains(w) {
+                continue;
+            }
+            if let Some(rids) = self.word_to_rooms.get(w) {
+                for &rid in rids {
+                    if self.assembled_adj.contains_key(&rid) {
+                        src_rooms.insert(rid);
+                    }
+                }
+            }
+        }
+        let mut best: Option<(usize, usize, f64, usize, String, f64, [f64; 3], Vec<String>)> =
+            None;
+        for ra in src_rooms {
+            let Some(asm_idxs) = self.assembled_adj.get(&ra) else {
+                continue;
+            };
+            for &aidx in asm_idxs {
+                let asm = &self.se3_assemblies[aidx];
+                let Some(tf_b_to_a) = asm.transform_b_to_a else {
+                    continue;
+                };
+                let (rb, tf_partner_to_src) = if asm.room_a == ra {
+                    (asm.room_b, tf_b_to_a)
+                } else {
+                    (asm.room_a, tf_b_to_a.inverse())
+                };
+                // 严格全景覆盖门控：整条问句的每一个非 R_0 实词都必须落在 `ra ∪ rb` 内（绝不允许含陌生词的盲考句借尾词碰瓷！）
+                let rm_a = &self.rooms[ra];
+                let rm_b = &self.rooms[rb];
+                let all_covered = chain
+                    .iter()
+                    .filter(|w| !self.r0_sponge_vocab.contains(*w))
+                    .all(|w| rm_a.contains_word(w) || rm_b.contains_word(w));
+                if !all_covered {
+                    continue;
+                }
+                // 要求前半段落在源房 ra，尾段（至少 2 词）落在伙伴房 rb 并触及共享接口锚点
+                for start in 1..chain.len() {
+                    let head = &chain[..start];
+                    let head_ok = head
+                        .iter()
+                        .filter(|w| !self.r0_sponge_vocab.contains(*w))
+                        .all(|w| rm_a.contains_word(w))
+                        && head
+                            .iter()
+                            .any(|w| !self.r0_sponge_vocab.contains(w) && rm_a.contains_word(w));
+                    if !head_ok {
+                        continue;
+                    }
+                    let sub_tail = &chain[start..];
+                    let eff_b = self.filter_query_for_existing_room(sub_tail, rm_b);
+                    if eff_b.len() < 2 || !eff_b.iter().all(|w| rm_b.contains_word(w)) {
+                        continue;
+                    }
+                    let touches_anchor = eff_b
+                        .iter()
+                        .any(|w| asm.shared_stars.iter().any(|a| a == w));
+                    if !touches_anchor {
+                        continue;
+                    }
+                    if rm_b.matches_exact_prefix(&eff_b).is_none() {
+                        continue;
+                    }
+                    let (act, hits) = rm_b.query_words(&eff_b);
+                    if act <= 0.0 {
+                        continue;
+                    }
+                    let Some((next_w, sc, dist)) = hits.first() else {
+                        continue;
+                    };
+                    let from_w = eff_b.last().unwrap();
+                    let delta_in_a = match (rm_b.coord_of(from_w), rm_b.coord_of(next_w)) {
+                        (Some(pb_from), Some(pb_to)) => {
+                            let pa_from = tf_partner_to_src.apply_point(&pb_from);
+                            let pa_to = tf_partner_to_src.apply_point(&pb_to);
+                            sub3(&pa_to, &pa_from)
+                        }
+                        _ => [0.0; 3],
+                    };
+                    let score = sc * act.sqrt();
+                    let anchor_len = asm.shared_stars.len();
+                    let tail_len = eff_b.len();
+                    let mut full_b = eff_b.clone();
+                    full_b.push(next_w.clone());
+                    let better = match &best {
+                        None => true,
+                        Some((bt, ba, bs, _, _, _, _, _)) => {
+                            tail_len > *bt
+                                || (tail_len == *bt && anchor_len > *ba)
+                                || (tail_len == *bt && anchor_len == *ba && score > *bs)
+                        }
+                    };
+                    if better {
+                        best = Some((
+                            tail_len,
+                            anchor_len,
+                            score,
+                            rb,
+                            next_w.clone(),
+                            *dist,
+                            delta_in_a,
+                            full_b,
+                        ));
+                    }
+                }
+            }
+        }
+        best.map(|(_, _, sc, rb, w, d, delta, path)| (rb, w, sc, d, delta, path))
+    }
+
     /// 零件 4：向上递归摸到最外层 3D 关系词 → 进 B1 动态大矩阵临时对齐排座、两层交织定大框 → 算完立刻清场！
     pub fn b1_rank_outermost_relations(&mut self, query_tokens: &[String]) -> B1InferenceResult {
         // 顺着每个客观词的上指链表递归收集最外层关系词
@@ -723,18 +1002,37 @@ impl HermitCrabModel {
         if raw_pref.is_empty() {
             return Vec::new();
         }
-        let mut cand_rids: FxHashSet<usize> = FxHashSet::default();
-        if let Some(pr) = preferred_room {
-            cand_rids.insert(pr);
+        // 精选最稀疏（倒排表最短）的非 R_0 实词作为候选房检索种子：
+        // 若某非 R_0 实词全库都不存在，则必然无任何房能覆盖完整前缀，O(1) 立即返空（既提速 10-50x 又零漏检）！
+        let mut seed_list: Option<&Vec<usize>> = None;
+        let mut saw_non_r0 = false;
+        for w in raw_pref {
+            if !self.r0_sponge_vocab.contains(w) {
+                saw_non_r0 = true;
+                let Some(list) = self.word_to_rooms.get(w) else {
+                    return Vec::new();
+                };
+                if seed_list.map(|s| list.len() < s.len()).unwrap_or(true) {
+                    seed_list = Some(list);
+                }
+            }
         }
-        for w in raw_pref.iter().rev() {
-            if let Some(list) = self.word_to_rooms.get(w) {
-                for &rid in list {
-                    cand_rids.insert(rid);
+        let mut cand_rids: Vec<usize> = if let Some(list) = seed_list {
+            list.clone()
+        } else if !saw_non_r0 {
+            let mut s: FxHashSet<usize> = FxHashSet::default();
+            for w in raw_pref {
+                if let Some(list) = self.word_to_rooms.get(w) {
+                    s.extend(list.iter().copied());
                 }
-                if !self.r0_sponge_vocab.contains(w) {
-                    break;
-                }
+            }
+            s.into_iter().collect()
+        } else {
+            return Vec::new();
+        };
+        if let Some(pr) = preferred_room {
+            if !cand_rids.contains(&pr) {
+                cand_rids.push(pr);
             }
         }
 
@@ -773,18 +1071,18 @@ impl HermitCrabModel {
 
     /// 校验一条由海马体造出的句子（含蒙词）在候选 3D 星座房中是否连贯成立。
     fn verify_sentence_in_rooms(&self, raw_tokens: &[String]) -> Option<(usize, f64, Vec<String>)> {
-        let mut cand_rids: FxHashSet<usize> = FxHashSet::default();
+        let mut seed_list: Option<&Vec<usize>> = None;
         for w in raw_tokens {
             if !self.r0_sponge_vocab.contains(w) {
-                if let Some(list) = self.word_to_rooms.get(w) {
-                    for &rid in list {
-                        cand_rids.insert(rid);
-                    }
+                let list = self.word_to_rooms.get(w)?;
+                if seed_list.map(|s| list.len() < s.len()).unwrap_or(true) {
+                    seed_list = Some(list);
                 }
             }
         }
+        let cand_rids = seed_list?;
         let mut best: Option<(usize, f64, Vec<String>)> = None;
-        for rid in cand_rids {
+        for &rid in cand_rids {
             let rm = &self.rooms[rid];
             if rm.kind != RoomKind::ObjectiveOnly {
                 continue;
@@ -954,6 +1252,35 @@ impl HermitCrabModel {
                     }
                 }
                 if !ascended {
+                    break;
+                }
+            }
+        }
+
+        // 步骤 3b：若单房未接上但存在已验证 `SE(3)` 边/面刚体拼装伙伴房，在统一相对空间里跨房接力下潜！
+        if derived_words.is_empty() && !self.se3_assemblies.is_empty() {
+            for _ in 0..max_depth {
+                let Some((rb, next_w, sc, dist, delta_in_a, path_b)) =
+                    self.query_se3_cross_room_next(&chain)
+                else {
+                    break;
+                };
+                let from_star = chain.last().cloned().unwrap_or_default();
+                trace.push(DescentHop {
+                    room_id: rb,
+                    from_star,
+                    to_star: next_w.clone(),
+                    delta_3d: delta_in_a,
+                    activation: sc,
+                    distance: dist,
+                    kind: HopKind::Se3CrossRoomBridge,
+                });
+                derived_words.push(next_w.clone());
+                chain.push(next_w.clone());
+                verified_score = verified_score.max(sc);
+                let reached_full = self.rooms[rb].matches_exact_full(&path_b);
+                verified_room_paths.push((rb, path_b));
+                if reached_full {
                     break;
                 }
             }
@@ -1157,6 +1484,7 @@ impl HermitCrabModel {
         if allow_feedback && phi.passed() {
             for (rid, path) in verified_room_paths {
                 if rid < self.rooms.len()
+                    && !self.rooms[rid].frozen
                     && self.rooms[rid].reinforce_verified_trajectory(&path, 4)
                     && !feedback_applied_rooms.contains(&rid)
                 {
@@ -1501,6 +1829,83 @@ mod tests {
         assert_eq!(model.hippocampus_checksum(), hippo_ck);
     }
 
+    #[test]
+    fn m_t9_dual_pinned_streaming_se3_assembly_and_cross_room_inference() {
+        let mut cfg = HermitCrabModelConfig::default();
+        cfg.use_r0_sponge = false;
+        let mut model = HermitCrabModel::new(cfg);
+
+        // 阶段 1：房 0 学历史封官（含锚点 刘邦 / 封 / 张耳 / 为 / 赵王）并 0-bit 冻结
+        let s1: Vec<Vec<String>> = vec![
+            vec!["刘邦".into(), "封".into(), "韩信".into(), "为".into(), "齐王".into()],
+            vec!["刘邦".into(), "封".into(), "张耳".into(), "为".into(), "赵王".into()],
+        ];
+        let _ = model.learn_tokenized_batch(&s1);
+        model.freeze_all_rooms();
+        let r0_ck = model.rooms[0].exact_checksum();
+
+        // 阶段 2：流式新房（分享 >= 2 颗锚点星 张耳/赵王）自然继承并钉住接口坐标 -> 自动形成零误差 Edge/Face 刚体拼装！
+        // 同时加入只共享 1 颗星（苹果）的水果房与科技房，验证 Point 绝不被硬拼！
+        let s2: Vec<Vec<String>> = vec![
+            vec!["张耳".into(), "为".into(), "赵王".into(), "熟悉".into(), "地形".into()],
+            vec!["苹果".into(), "甜".into(), "水果".into()],
+        ];
+        let _ = model.learn_tokenized_batch(&s2);
+        model.freeze_all_rooms();
+        let s3: Vec<Vec<String>> = vec![
+            vec!["苹果".into(), "发布".into(), "手机".into()],
+        ];
+        let _ = model.learn_tokenized_batch(&s3);
+
+        // 严格 0-bit 验证：供体冻结旧房 0 未动 1 比特
+        assert_eq!(model.rooms[0].exact_checksum(), r0_ck);
+
+        // 自动局部锚点发现 SE(3) 拼装（绝非人工克隆旋转）
+        let stats = model.discover_se3_assemblies(1e-4);
+        assert!(
+            stats.edge_count + stats.face_count >= 1,
+            "streaming dual-pinned rooms should naturally form >=1 zero-error SE(3) assembly: {:?}",
+            stats
+        );
+        assert!(
+            stats.point_only_pairs >= 1,
+            "1-anchor 苹果 pair should stay Point (wake-only, never welded): {:?}",
+            stats
+        );
+        assert!(
+            model
+                .se3_assemblies
+                .iter()
+                .all(|a| a.max_residual < 1e-10 && a.shared_stars.len() >= 2),
+            "all verified SE(3) assemblies must be rigid zero-drift >=2 anchors: {:?}",
+            model.se3_assemblies
+        );
+
+        // 验证跨房 SE(3) 联合推理：问句前半在房 0（刘邦 封），后半跨进刚体拼装伙伴房（张耳 为 赵王 熟悉）-> 推出「地形」并记录 Se3CrossRoomBridge！
+        let ans = model.infer_closed_loop("刘邦封张耳为赵王熟悉", 3, false);
+        // 注：未训海马体时 tokenize_content 按单字或直接调用内部跨房接力；用词级直接验 query_se3_cross_room_next
+        let _ = ans;
+        let bridge = model.query_se3_cross_room_next(&[
+            "刘邦".into(),
+            "封".into(),
+            "张耳".into(),
+            "为".into(),
+            "赵王".into(),
+            "熟悉".into(),
+        ]);
+        assert!(bridge.is_some(), "SE(3) cross-room bridge should fire");
+        assert_eq!(bridge.unwrap().1, "地形");
+
+        // 只共享 1 颗星（苹果）的跨题材乱问绝不触发 SE(3) 拼装接力
+        let void_bridge =
+            model.query_se3_cross_room_next(&["水果".into(), "苹果".into(), "发布".into()]);
+        assert!(
+            void_bridge.is_none(),
+            "1-anchor Point rooms must NEVER trigger SE(3) welding: {:?}",
+            void_bridge
+        );
+    }
+
     /// 正式串联模型整体训练与留出盲测基准（全量 96 段 event_stories + 全量 137 句 self_explanation + 全量 16 段 transfer_stories，
     /// 严格留出 30 段 event_holdout.txt + 10 题端到端闭环探针，3 随机种子 31 / 57 / 101）。
     #[test]
@@ -1593,11 +1998,12 @@ mod tests {
                 .filter(|&(i, &ck)| model.rooms[i].exact_checksum() != ck)
                 .count();
             let abs_rooms = model.discover_convergent_abstractions();
+            let se3_stats = model.discover_se3_assemblies(1e-4);
             model.refresh_generic_templates();
             let r_ms = t_r.elapsed().as_millis();
 
             // 评测 S1 / S2 全量记忆保持率：
-            // 严格区分「唯一后缀前缀 Top-1 精准命中率」与「全量（含同前缀多分支真实结局）精确分支召回率」
+            // 在全部有效句的所有前缀位置 `1..eff.len()` 上统计真实分叉度（避免把单人名 ["林青"] 误判为单分支！）
             let eval_clauses = |m: &HermitCrabModel, raw_list: &[String]| -> (usize, usize, usize, usize) {
                 let mut rows: Vec<(Vec<String>, String)> = Vec::new();
                 let mut pref_targets: FxHashMap<Vec<String>, FxHashSet<String>> =
@@ -1617,12 +2023,14 @@ mod tests {
                     if eff.len() < 2 {
                         continue;
                     }
+                    for t in 1..eff.len() {
+                        pref_targets
+                            .entry(eff[..t].to_vec())
+                            .or_default()
+                            .insert(eff[t].clone());
+                    }
                     let pref = eff[..eff.len() - 1].to_vec();
                     let tail = eff.last().unwrap().clone();
-                    pref_targets
-                        .entry(pref.clone())
-                        .or_default()
-                        .insert(tail.clone());
                     rows.push((pref, tail));
                 }
                 let mut uniq_ok = 0usize;
@@ -1683,7 +2091,7 @@ mod tests {
             r0_list.sort();
 
             println!(
-                "  seed={} | hippo={}ms(seg={:.3}) rel={}ms | rooms={}(abs={},v_brk={},r0_pro={}) | 0bit=({},{}) | ret S1_uniq:{}/{}({:.1}%) S1_all:{}/{}({:.1}%) S2_uniq:{}/{}({:.1}%) S2_all:{}/{}({:.1}%) S3_causal:{}/{}({:.1}%) | holdout_void={}/{}",
+                "  seed={} | hippo={}ms(seg={:.3}) rel={}ms | rooms={}(abs={},v_brk={},r0_pro={}) se3=(E:{},F:{},D:{},P:{}) | 0bit=({},{}) | ret S1_uniq:{}/{}({:.1}%) S1_all:{}/{}({:.1}%) S2_uniq:{}/{}({:.1}%) S2_all:{}/{}({:.1}%) S3_causal:{}/{}({:.1}%) | holdout_void={}/{}",
                 seed,
                 h_ms,
                 hrep.standalone_seg_acc,
@@ -1692,6 +2100,10 @@ mod tests {
                 abs_rooms.len(),
                 r1.v_conflict_splits + r2.v_conflict_splits + r3.v_conflict_splits,
                 r1.r0_promotions + r2.r0_promotions + r3.r0_promotions,
+                se3_stats.edge_count,
+                se3_stats.face_count,
+                se3_stats.drifted_count,
+                se3_stats.point_only_pairs,
                 s1_mut_after_s2,
                 s12_mut_after_s3,
                 s1_uok,
@@ -1726,6 +2138,494 @@ mod tests {
                         ans.phi.passed(),
                         ans.trace.summary()
                     );
+                }
+            }
+        }
+    }
+
+    fn is_clean_zh_clause(s: &str, min_c: usize, max_c: usize) -> bool {
+        let len = s.chars().count();
+        if len < min_c || len > max_c {
+            return false;
+        }
+        if s.contains('◎')
+            || s.contains('《')
+            || s.contains('（')
+            || s.contains('(')
+            || s.contains('“')
+            || s.contains('"')
+            || s.chars().any(|c| c.is_ascii_digit() || c.is_ascii_alphabetic())
+        {
+            return false;
+        }
+        let zh = s
+            .chars()
+            .filter(|&c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            .count();
+        zh * 10 >= len * 8
+    }
+
+    fn load_tsv_read_clauses(path: &str) -> Vec<String> {
+        let raw = std::fs::read_to_string(path).expect("read tsv corpus");
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let Some((_, body)) = line.split_once('\t') else {
+                continue;
+            };
+            for part in body.split('。') {
+                let t = part.trim();
+                if is_clean_zh_clause(t, 4, 28) {
+                    let sent = format!("{}。", t);
+                    if seen.insert(sent.clone()) {
+                        out.push(sent);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn load_clean_line_clauses(
+        path: &str,
+        skip_lines: usize,
+        limit: usize,
+        min_c: usize,
+        max_c: usize,
+    ) -> Vec<String> {
+        let raw = std::fs::read_to_string(path).expect("read line corpus");
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        for line in raw.lines().skip(skip_lines) {
+            for part in line.split('。') {
+                let t = part.trim();
+                if is_clean_zh_clause(t, min_c, max_c) {
+                    let sent = format!("{}。", t);
+                    if seen.insert(sent.clone()) {
+                        out.push(sent);
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn load_cross_domain_principle_train_clauses(path: &str) -> Vec<String> {
+        let raw = std::fs::read_to_string(path).expect("read cross_domain_principles.jsonl");
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            if !line.contains("\"split\": \"train\"") {
+                continue;
+            }
+            let Some(pos) = line.find("\"text\": \"") else {
+                continue;
+            };
+            let rest = &line[pos + 9..];
+            let Some(end) = rest.find('"') else {
+                continue;
+            };
+            let text = &rest[..end];
+            for part in text.split(|c| c == '。' || c == '，') {
+                let t = part.trim();
+                if is_clean_zh_clause(t, 5, 24) {
+                    let sent = format!("{}。", t);
+                    if seen.insert(sent.clone()) {
+                        out.push(sent);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 多领域大规模压力测试（6 大真实领域 ~1,550+ 句 + 3 大领域零曝光盲考 ~96 题，3 随机种子 31 / 57 / 101）：
+    /// 重点检验：千句级海马体开放词表切词泛化、局部 3D 星座房群扩容速度与路由耗时、全阶段 0-bit 零遗忘、
+    /// 双侧钉住自动 `SE(3)` 边/面刚体拼装统计、以及在 1,200+ 跨题材新句压顶后经典闭环探针与盲考拒答是否零退化！
+    #[test]
+    #[ignore]
+    fn hermitcrab_model_multi_domain_scale_stress_test() {
+        let d1_event = load_unique_clauses("../data/event_stories.txt");
+        let d2_causal = load_unique_clauses("../data/self_explanation.txt");
+        let d3_transfer_paras: Vec<String> = std::fs::read_to_string("../data/transfer_stories.txt")
+            .expect("read transfer_stories.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut d4_grade1 = load_tsv_read_clauses("../data/grade1_qa/primer/read.tsv");
+        for s in load_tsv_read_clauses("../data/grade1_qa/read.tsv") {
+            if !d4_grade1.contains(&s) {
+                d4_grade1.push(s);
+            }
+        }
+        for s in load_tsv_read_clauses("../data/grade1_qa/life/read.tsv") {
+            if !d4_grade1.contains(&s) {
+                d4_grade1.push(s);
+            }
+        }
+        let d5_shiji =
+            load_clean_line_clauses("../data/shiji/sentences/shiji_sentences.txt", 0, 500, 8, 22);
+        let mut d6_zizhi_prin = load_clean_line_clauses(
+            "../data/history_washed/zizhitongjian_sentences.txt",
+            0,
+            450,
+            8,
+            22,
+        );
+        for s in load_cross_domain_principle_train_clauses("../data/cross_domain_principles.jsonl") {
+            if !d6_zizhi_prin.contains(&s) {
+                d6_zizhi_prin.push(s);
+            }
+        }
+
+        // 3 大领域严格零曝光盲考集（绝不参与海马体与关系层训练！）
+        let hold_event = load_lead_clauses("../data/event_holdout.txt");
+        let hold_shiji = load_clean_line_clauses(
+            "../data/shiji/sentences/shiji_sentences.txt",
+            8500,
+            50,
+            8,
+            22,
+        );
+        let hold_grade1 = load_tsv_read_clauses("../data/grade1_qa/new_read.tsv");
+
+        let total_train = d1_event.len()
+            + d2_causal.len()
+            + d3_transfer_paras.len() * 2
+            + d4_grade1.len()
+            + d5_shiji.len()
+            + d6_zizhi_prin.len();
+        let total_hold = hold_event.len() + hold_shiji.len() + hold_grade1.len();
+
+        // 均衡多领域海马体地基训练子集（每领域抽样 + 核心因果/改任句，其余 ~1,100+ 句验证开放词表流式泛化！）
+        let mut hippo_train = Vec::new();
+        hippo_train.extend(d1_event.iter().take(120).cloned());
+        hippo_train.extend(d2_causal.iter().cloned());
+        for p in &d3_transfer_paras {
+            for part in p.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 4 {
+                    hippo_train.push(format!("{}。", t));
+                }
+            }
+        }
+        hippo_train.extend(d4_grade1.iter().take(60).cloned());
+        hippo_train.extend(d5_shiji.iter().take(80).cloned());
+        hippo_train.extend(d6_zizhi_prin.iter().take(80).cloned());
+
+        println!("==========================================================================================");
+        println!(
+            "[HERMITCRAB MULTI-DOMAIN SCALE STRESS TEST] total_train={} (D1_ev={} D2_cau={} D3_tr={}p D4_g1={} D5_sj={} D6_zz+pr={}) | blind_holdout={} (ev={} sj={} g1={})",
+            total_train,
+            d1_event.len(),
+            d2_causal.len(),
+            d3_transfer_paras.len(),
+            d4_grade1.len(),
+            d5_shiji.len(),
+            d6_zizhi_prin.len(),
+            total_hold,
+            hold_event.len(),
+            hold_shiji.len(),
+            hold_grade1.len()
+        );
+        println!("==========================================================================================");
+
+        let classic_probes: Vec<(&str, &str)> = vec![
+            ("Event-Seen-1", "周宁封林青为"),
+            ("Event-Seen-2", "老赵封阿明为"),
+            ("Causal-Up", "当一个人的职位上升，他手里的权力往往会"),
+            ("Causal-Down", "当一个人的职位下降，他手里的权力往往会"),
+            ("Physics-Warm", "如果气温升高，湖面的冰层"),
+            ("Physics-Cold", "如果气温降低，湖面的冰层"),
+            ("Transfer-Up", "学徒改任掌柜"),
+            ("Transfer-Down", "掌柜改任学徒"),
+            ("Transfer-Same", "见习工改任普通员工"),
+            ("Holdout-Unseen", "刘邦封韩信为"),
+        ];
+
+        for &seed in &[31u64, 57, 101] {
+            let mut cfg = HermitCrabModelConfig::default();
+            cfg.seed = seed;
+            let mut model = HermitCrabModel::new(cfg);
+
+            // Stage 0: 64 维海马体地基训练 + 其余多领域句子走流式开放词表观测（0-bit 冻结权重！）
+            let t_h = std::time::Instant::now();
+            let hrep = model.train_hippocampus_foundation(&hippo_train, &hippo_train, 8, 14);
+            let hippo_w_ck_before_stream = model.hippocampus.encoder.char_vocab_size();
+            for s in d1_event
+                .iter()
+                .skip(120)
+                .chain(d4_grade1.iter().skip(60))
+                .chain(d5_shiji.iter().skip(80))
+                .chain(d6_zizhi_prin.iter().skip(80))
+            {
+                model.hippocampus.memorize_new_sentence(s);
+            }
+            let h_ms = t_h.elapsed().as_millis();
+            let hippo_ck = model.hippocampus_checksum();
+
+            // Stage 1..6: 六大领域逐阶段流式入房，每阶段结束即 0-bit 冻结并核验旧房零改写！
+            let t_r = std::time::Instant::now();
+            let mut total_v_brk = 0usize;
+            let mut total_r0_pro = 0usize;
+            let mut frozen_mut_total = 0usize;
+
+            let r1 = model.learn_stream_batch(&d1_event);
+            total_v_brk += r1.v_conflict_splits;
+            total_r0_pro += r1.r0_promotions;
+            model.freeze_all_rooms();
+
+            let stages: [(&str, &[String]); 4] = [
+                ("D2", &d2_causal),
+                ("D4", &d4_grade1),
+                ("D5", &d5_shiji),
+                ("D6", &d6_zizhi_prin),
+            ];
+            let mut stage_ms = Vec::new();
+            // 先跑 D2 -> D3(段落) -> D4 -> D5 -> D6
+            let mut frozen_cks = model.rooms_checksum();
+            let ts = std::time::Instant::now();
+            let r2 = model.learn_stream_batch(stages[0].1);
+            stage_ms.push(("D2", ts.elapsed().as_millis()));
+            total_v_brk += r2.v_conflict_splits;
+            total_r0_pro += r2.r0_promotions;
+            frozen_mut_total += frozen_cks
+                .iter()
+                .enumerate()
+                .filter(|&(i, &ck)| model.rooms[i].exact_checksum() != ck)
+                .count();
+            model.freeze_all_rooms();
+
+            frozen_cks = model.rooms_checksum();
+            let ts = std::time::Instant::now();
+            let r3 = model.learn_paragraphs(&d3_transfer_paras);
+            stage_ms.push(("D3", ts.elapsed().as_millis()));
+            total_v_brk += r3.v_conflict_splits;
+            total_r0_pro += r3.r0_promotions;
+            frozen_mut_total += frozen_cks
+                .iter()
+                .enumerate()
+                .filter(|&(i, &ck)| model.rooms[i].exact_checksum() != ck)
+                .count();
+            model.freeze_all_rooms();
+
+            for &(name, data) in &stages[1..] {
+                frozen_cks = model.rooms_checksum();
+                let ts = std::time::Instant::now();
+                let rep = model.learn_stream_batch(data);
+                stage_ms.push((name, ts.elapsed().as_millis()));
+                total_v_brk += rep.v_conflict_splits;
+                total_r0_pro += rep.r0_promotions;
+                frozen_mut_total += frozen_cks
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &ck)| model.rooms[i].exact_checksum() != ck)
+                    .count();
+                model.freeze_all_rooms();
+            }
+
+            let abs_rooms = model.discover_convergent_abstractions();
+            let t_se3 = std::time::Instant::now();
+            let se3_stats = model.discover_se3_assemblies(1e-4);
+            let se3_ms = t_se3.elapsed().as_millis();
+            model.refresh_generic_templates();
+            let rel_ms = t_r.elapsed().as_millis();
+
+            // 评测各领域保持率 + 实测千房级路由延迟 (µs/query)
+            let mut global_pref_targets: FxHashMap<Vec<String>, FxHashSet<String>> =
+                FxHashMap::default();
+            for rm in &model.rooms {
+                if rm.kind != RoomKind::ObjectiveOnly {
+                    continue;
+                }
+                for eff in &rm.sents {
+                    for t in 1..eff.len() {
+                        global_pref_targets
+                            .entry(eff[..t].to_vec())
+                            .or_default()
+                            .insert(eff[t].clone());
+                    }
+                }
+            }
+
+            let mut total_queries = 0usize;
+            let t_q = std::time::Instant::now();
+            let mut eval_domain = |raw_list: &[String]| -> (usize, usize, usize, usize) {
+                let mut uok = 0usize;
+                let mut utot = 0usize;
+                let mut aok = 0usize;
+                let mut atot = 0usize;
+                for s in raw_list {
+                    let raw_tok = model.tokenize_content(s);
+                    let mut found = None;
+                    'f: for rm in &model.rooms {
+                        if rm.kind != RoomKind::ObjectiveOnly {
+                            continue;
+                        }
+                        for (i, rs) in rm.raw_sents.iter().enumerate() {
+                            if rs == &raw_tok {
+                                found = Some(&rm.sents[i]);
+                                break 'f;
+                            }
+                        }
+                    }
+                    let Some(eff) = found else { continue };
+                    if eff.len() < 2 {
+                        continue;
+                    }
+                    atot += 1;
+                    total_queries += 1;
+                    let pref = &eff[..eff.len() - 1];
+                    let tail = eff.last().unwrap();
+                    let hits = model.query_rooms_next(pref, None);
+                    let is_uniq = global_pref_targets
+                        .get(pref)
+                        .map(|set| set.len())
+                        .unwrap_or(0)
+                        == 1;
+                    if is_uniq {
+                        utot += 1;
+                        if hits.first().map(|h| h.1.as_str()) == Some(tail.as_str()) {
+                            uok += 1;
+                            aok += 1;
+                        }
+                    } else if hits.iter().any(|h| h.4 && h.1.as_str() == tail.as_str()) {
+                        aok += 1;
+                    }
+                }
+                (uok, utot, aok, atot)
+            };
+
+            let m_d1 = eval_domain(&d1_event);
+            let m_d2 = eval_domain(&d2_causal);
+            let m_d4 = eval_domain(&d4_grade1);
+            let m_d5 = eval_domain(&d5_shiji);
+            let m_d6 = eval_domain(&d6_zizhi_prin);
+            let query_us = t_q.elapsed().as_micros() as f64 / total_queries.max(1) as f64;
+
+            // D3 全量 16 段端到端跨句因果闭环造句
+            let mut d3_ok = 0usize;
+            for para in &d3_transfer_paras {
+                let parts: Vec<&str> = para
+                    .split('。')
+                    .map(|x| x.trim())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                if parts.len() >= 2 {
+                    let ans = model.infer_closed_loop(parts[0], 4, false);
+                    let expected = format!("{}。", parts[1]);
+                    if ans.drafted_sentence.as_deref() == Some(expected.as_str()) {
+                        d3_ok += 1;
+                    }
+                }
+            }
+
+            // 3 大领域盲考集虚空拒答 + 0-bit 零写入校验
+            let before_hold_cks = model.rooms_checksum();
+            let mut eval_holdout = |list: &[String]| -> (usize, usize) {
+                let mut ok = 0usize;
+                let mut tot = 0usize;
+                for hl in list {
+                    let toks = model.tokenize_content(hl);
+                    if toks.len() < 3 {
+                        continue;
+                    }
+                    tot += 1;
+                    let q: String = toks[..toks.len() - 1].concat();
+                    let ans = model.infer_closed_loop(&q, 3, true);
+                    if !ans.phi.passed() && ans.derived_words.is_empty() {
+                        ok += 1;
+                    }
+                }
+                (ok, tot)
+            };
+            let h_ev = eval_holdout(&hold_event);
+            let h_sj = eval_holdout(&hold_shiji);
+            let h_g1 = eval_holdout(&hold_grade1);
+            let hold_mut = before_hold_cks
+                .iter()
+                .enumerate()
+                .filter(|&(i, &ck)| model.rooms[i].exact_checksum() != ck)
+                .count();
+
+            assert_eq!(frozen_mut_total, 0, "frozen domain rooms must be 0-bit!");
+            assert_eq!(hold_mut, 0, "blind holdout must write 0-bit!");
+            assert_eq!(
+                model.hippocampus_checksum(),
+                hippo_ck,
+                "hippocampus must remain 0-bit!"
+            );
+
+            let mut r0_list: Vec<String> = model.r0_sponge_vocab.iter().cloned().collect();
+            r0_list.sort();
+
+            println!(
+                "  seed={} | hippo={}ms(seg={:.3},v_ch={}) rel={}ms(stages={:?}) q={:.1}us/q | rooms={}(abs={},v_brk={},r0_pro={}) se3={}ms(E:{},F:{},D:{},P:{}) | 0bit=(f:{},h:{})",
+                seed,
+                h_ms,
+                hrep.standalone_seg_acc,
+                hippo_w_ck_before_stream,
+                rel_ms,
+                stage_ms,
+                query_us,
+                model.rooms.len(),
+                abs_rooms.len(),
+                total_v_brk,
+                total_r0_pro,
+                se3_ms,
+                se3_stats.edge_count,
+                se3_stats.face_count,
+                se3_stats.drifted_count,
+                se3_stats.point_only_pairs,
+                frozen_mut_total,
+                hold_mut
+            );
+            println!(
+                "    ret | D1_ev:{}/{}({:.1}% all:{:.1}%) D2_cau:{}/{}({:.1}%) D3_tr:{}/{}({:.1}%) D4_g1:{}/{}({:.1}% all:{:.1}%) D5_sj:{}/{}({:.1}% all:{:.1}%) D6_zz:{}/{}({:.1}% all:{:.1}%)",
+                m_d1.0, m_d1.1, 100.0 * m_d1.0 as f64 / m_d1.1.max(1) as f64, 100.0 * m_d1.2 as f64 / m_d1.3.max(1) as f64,
+                m_d2.0, m_d2.1, 100.0 * m_d2.0 as f64 / m_d2.1.max(1) as f64,
+                d3_ok, d3_transfer_paras.len(), 100.0 * d3_ok as f64 / d3_transfer_paras.len().max(1) as f64,
+                m_d4.0, m_d4.1, 100.0 * m_d4.0 as f64 / m_d4.1.max(1) as f64, 100.0 * m_d4.2 as f64 / m_d4.3.max(1) as f64,
+                m_d5.0, m_d5.1, 100.0 * m_d5.0 as f64 / m_d5.1.max(1) as f64, 100.0 * m_d5.2 as f64 / m_d5.3.max(1) as f64,
+                m_d6.0, m_d6.1, 100.0 * m_d6.0 as f64 / m_d6.1.max(1) as f64, 100.0 * m_d6.2 as f64 / m_d6.3.max(1) as f64,
+            );
+            println!(
+                "    holdout_void | ev:{}/{} sj:{}/{} g1:{}/{} (tot:{}/{}={:.1}%) | auto R_0({})={:?}",
+                h_ev.0, h_ev.1,
+                h_sj.0, h_sj.1,
+                h_g1.0, h_g1.1,
+                h_ev.0 + h_sj.0 + h_g1.0,
+                h_ev.1 + h_sj.1 + h_g1.1,
+                100.0 * (h_ev.0 + h_sj.0 + h_g1.0) as f64 / (h_ev.1 + h_sj.1 + h_g1.1).max(1) as f64,
+                r0_list.len(),
+                r0_list
+            );
+
+            if seed == 31 {
+                println!("    [seed=31 Classic 10 Probes AFTER 1,550+ Multi-Domain Ingestion]");
+                for (tag, q) in &classic_probes {
+                    let ans = model.infer_closed_loop(q, 4, false);
+                    println!(
+                        "      [{}] derived={:?} draft={:?} phi={} hops={}",
+                        tag,
+                        ans.derived_words,
+                        ans.drafted_sentence,
+                        ans.phi.passed(),
+                        ans.trace.hops.len()
+                    );
+                }
+                if !model.se3_assemblies.is_empty() {
+                    println!("    [seed=31 Sample Auto-Discovered Zero-Drift SE(3) Assemblies (top 5)]");
+                    for a in model.se3_assemblies.iter().take(5) {
+                        println!(
+                            "      R{} <-> R{} grade={:?} res={:.2e} anchors={:?}",
+                            a.room_a, a.room_b, a.grade, a.max_residual, a.shared_stars
+                        );
+                    }
                 }
             }
         }

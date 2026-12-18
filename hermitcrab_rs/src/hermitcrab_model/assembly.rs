@@ -56,6 +56,24 @@ impl Se3Transform {
             self.rot[2][0] * v[0] + self.rot[2][1] * v[1] + self.rot[2][2] * v[2],
         ]
     }
+
+    #[inline]
+    pub fn inverse(&self) -> Self {
+        let rt = [
+            [self.rot[0][0], self.rot[1][0], self.rot[2][0]],
+            [self.rot[0][1], self.rot[1][1], self.rot[2][1]],
+            [self.rot[0][2], self.rot[1][2], self.rot[2][2]],
+        ];
+        let inv_t = [
+            -(rt[0][0] * self.trans[0] + rt[0][1] * self.trans[1] + rt[0][2] * self.trans[2]),
+            -(rt[1][0] * self.trans[0] + rt[1][1] * self.trans[1] + rt[1][2] * self.trans[2]),
+            -(rt[2][0] * self.trans[0] + rt[2][1] * self.trans[1] + rt[2][2] * self.trans[2]),
+        ];
+        Self {
+            rot: rt,
+            trans: inv_t,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +276,7 @@ pub enum HopKind {
     DirectTrajectory,
     AscentToMixed,
     DescentIntoChild,
+    Se3CrossRoomBridge,
     GenericHubAxis,
     HippocampusDraftVerify,
 }
