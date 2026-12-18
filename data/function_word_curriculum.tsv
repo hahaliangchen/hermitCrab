@@ -1,0 +1,151 @@
+# HermitCrab Stage 0.5: Natural-Language Function-Word Contrastive Curriculum
+# Format: KIND<TAB>SENT_1<TAB>SENT_2[<TAB>SENT_3...]
+# - OMIT  : (full_sentence, omitted_equivalent_sentence) -> LCS-diff omitted tokens are Glue (R_0)
+# - FLIP  : (sent_a, opposite_or_role_flipped_sent_b)    -> LCS-diff operator tokens are Switch (shielded from R_0)
+# - SUBST : (s1, s2, s3, ...) same-frame entity swaps    -> LCS-diff varying slot tokens are Content (shielded from R_0)
+# NOTE: Pure natural language only. ZERO hardcoded word labels; the trainer extracts diff spans automatically.
+# Classical particles like 之 / 未 are deliberately held out to test zero-shot contextual generalization.
+
+# === 1. OMIT: Pure Glue / Structural Particles & Functional Linkers (omission preserves core causal relation) ===
+OMIT	湖面的冰层变薄了。	湖面冰层变薄。
+OMIT	山上的积雪融化了。	山上积雪融化。
+OMIT	冬天的风雪停止了。	冬天风雪停止。
+OMIT	红红的苹果成熟了。	红红苹果成熟。
+OMIT	木头的桥梁修好了。	木头桥梁修好。
+OMIT	河里的水流变急了。	河里水流变急。
+OMIT	天上的乌云散开了。	天上乌云散开。
+OMIT	院里的花朵盛开了。	院里花朵盛开。
+OMIT	他慢慢地走进屋里。	他慢慢走进屋里。
+OMIT	风轻轻地吹过水面。	风轻轻吹过水面。
+OMIT	船稳稳地靠岸停下。	船稳稳靠岸停下。
+OMIT	马跑得快。	马跑快。
+OMIT	水烧得热。	水烧热。
+OMIT	树长得高。	树长高。
+OMIT	马跑很快。	马跑快。
+OMIT	水烧很热。	水烧热。
+OMIT	树长很高。	树长高。
+OMIT	灯亮很久。	灯亮久。
+OMIT	大家笑着离开。	大家笑离开。
+OMIT	孩子坐着看书。	孩子坐看书。
+OMIT	雨水顺着山坡流下。	雨水顺山坡流下。
+OMIT	天亮呢。	天亮。
+OMIT	风停啊。	风停。
+OMIT	快走吧。	快走。
+OMIT	好甜呀。	好甜。
+OMIT	苹果是水果。	苹果水果。
+OMIT	香蕉是水果。	香蕉水果。
+OMIT	铁矿是矿石。	铁矿矿石。
+OMIT	松树是植物。	松树植物。
+OMIT	鱼在水里游。	鱼水里游。
+OMIT	鸟在天上飞。	鸟天上飞。
+OMIT	书在桌子上。	书桌子上。
+OMIT	船在江面行。	船江面行。
+OMIT	桌上有书本。	桌上书本。
+OMIT	山上有清泉。	山上清泉。
+OMIT	河里有游鱼。	河里游鱼。
+OMIT	碗里有米饭。	碗里米饭。
+OMIT	一匹马跑来。	匹马跑来。
+OMIT	一只鸟飞过。	只鸟飞过。
+OMIT	一棵树倒下。	棵树倒下。
+OMIT	一条船靠岸。	条船靠岸。
+OMIT	这匹马跑快。	匹马跑快。
+OMIT	这棵树长高。	棵树长高。
+OMIT	那条船靠岸。	条船靠岸。
+OMIT	那座桥坚固。	座桥坚固。
+OMIT	猫和狗奔跑。	猫狗奔跑。
+OMIT	风和雨交加。	风雨交加。
+OMIT	山与水相连。	山水相连。
+OMIT	日与月交替。	日月交替。
+OMIT	他也去了。	他去。
+OMIT	风也停了。	风停。
+OMIT	雪也化了。	雪化。
+OMIT	天就亮了。	天亮。
+OMIT	门就开了。	门开。
+OMIT	灯就灭了。	灯灭。
+OMIT	花都开了。	花开。
+OMIT	雪都化了。	雪化。
+OMIT	人都来了。	人来。
+OMIT	高而壮。	高壮。
+OMIT	清而甜。	清甜。
+OMIT	简而明。	简明。
+
+# === 2. FLIP: Polarity / Voice / Aspect / Causal-Logic Switches (NEVER drop into R_0!) ===
+FLIP	气温升高，冰层变薄。	气温升高，冰层不变薄。
+FLIP	河水结冰，船通行。	河水结冰，船不通行。
+FLIP	风力减弱，火熄灭。	风力减弱，火不熄灭。
+FLIP	雨停，路变干。	雨停，路不变干。
+FLIP	计划可行。	计划不可行。
+FLIP	方法可行。	方法不可行。
+FLIP	地面湿。	地面没湿。
+FLIP	灯亮。	灯没亮。
+FLIP	门开。	门没开。
+FLIP	雪化。	雪没化。
+FLIP	周宁封林青为队长。	周宁没有封林青为队长。
+FLIP	老赵任命阿明为队长。	老赵没有任命阿明为队长。
+FLIP	职级变。	职级没有变。
+FLIP	水流停。	水流没有停。
+FLIP	进去查看。	别进去查看。
+FLIP	靠近火源。	勿靠近火源。
+FLIP	此事合理。	此事非合理。
+FLIP	周宁把林青封为队长。	周宁被林青封为队长。
+FLIP	老赵把阿明选为领队。	老赵被阿明选为领队。
+FLIP	大风把木船吹翻。	大风被木船吹翻。
+FLIP	猫把老鼠追跑。	猫被老鼠追跑。
+FLIP	刘邦将韩信任命为大将军。	刘邦由韩信任命为大将军。
+FLIP	周宁将林青推荐为队长。	周宁由林青推荐为队长。
+FLIP	刘邦正在任命韩信为大将军。	刘邦已经任命韩信为大将军。
+FLIP	周宁正在任命林青为队长。	周宁已经任命林青为队长。
+FLIP	老赵正在提拔阿明为领队。	老赵已经提拔阿明为领队。
+FLIP	周宁准备任命林青为队长。	周宁再次任命林青为队长。
+FLIP	老赵准备选拔阿明为船长。	老赵再次选拔阿明为船长。
+FLIP	因为下雨，路湿滑。	虽然下雨，路湿滑。
+FLIP	因为风大，船靠岸。	虽然风大，船靠岸。
+FLIP	如果气温降，冰变厚。	除非气温降，冰变厚。
+FLIP	如果下雨，地变湿。	除非下雨，地变湿。
+FLIP	风大，所以慢行。	风大，但是慢行。
+FLIP	路远，所以歇脚。	路远，但是歇脚。
+FLIP	他累，所以停步。	他累，却停步。
+FLIP	雨大，所以缓行。	雨大，却缓行。
+
+# === 3. SUBST: Same-Frame Content Substitutions (shield high-frequency nouns/pronouns/adjs from R_0) ===
+SUBST	人喝水。	狗喝水。	鸟喝水。	马喝水。
+SUBST	人走路。	鹿走路。	牛走路。	羊走路。
+SUBST	人说话。	客说话。	师说话。	童说话。
+SUBST	他看书。	她看书。	我看书。	你看书。
+SUBST	他写字。	她写字。	我写字。	你写字。
+SUBST	他出门。	她出门。	我出门。	你出门。
+SUBST	国强盛。	家强盛。	城强盛。	军强盛。
+SUBST	国安定。	乡安定。	镇安定。	村安定。
+SUBST	国兴旺。	邦兴旺。	朝兴旺。	邑兴旺。
+SUBST	王下令。	侯下令。	臣下令。	官下令。
+SUBST	王巡视。	侯巡视。	臣巡视。	官巡视。
+SUBST	王赏赐。	侯赏赐。	臣赏赐。	官赏赐。
+SUBST	大树倒。	小树倒。	老树倒。	高树倒。
+SUBST	大门开。	小门开。	木门开。	铁门开。
+SUBST	大船行。	小船行。	新船行。	旧船行。
+SUBST	上山难。	下山难。	进山难。	出山难。
+SUBST	队长到达。	将军到达。	掌柜到达。	学徒到达。
+SUBST	冰层变厚。	石板变厚。	木块变厚。	铁壁变厚。
+SUBST	气温升高。	水位升高。	气压升高。	亮度升高。
+SUBST	职位上升。	权力上升。	薪水上升。	名望上升。
+SUBST	百姓安居。	士兵安居。	商旅安居。	农夫安居。
+SUBST	债券上涨。	股票上涨。	黄金上涨。	油价上涨。
+SUBST	苹果香甜。	橘子香甜。	西瓜香甜。	葡萄香甜。
+SUBST	门打开。	窗打开。	箱打开。	盒打开。
+# 句中与句尾实词（动词/宾语/中位名词/补语），防止上下文门控形成「仅句首才是实词」的位置偏置
+SUBST	周宁封林青为队长。	周宁荐林青为队长。	周宁选林青为队长。	周宁请林青为队长。
+SUBST	老赵看书。	老赵写字。	老赵喝茶。	老赵画画。
+SUBST	他去学校。	他来学校。	他进学校。	他离学校。
+SUBST	人们说真话。	人们听真话。	人们传真话。	人们记真话。
+SUBST	大家会游泳。	大家能游泳。	大家爱游泳。	大家学游泳。
+SUBST	他手里权力增大。	他手里权力减小。	他手里权力转移。	他手里权力稳定。
+SUBST	湖面冰层变薄。	湖面冰层变厚。	湖面冰层结霜。	湖面冰层融化。
+SUBST	山间泉水清凉。	山间溪风清凉。	山间晨露清凉。	山间林荫清凉。
+SUBST	河水向东流。	江潮向东流。	山泉向东流。	雨水向东流。
+SUBST	古时道路宽阔。	今朝道路宽阔。	往日道路宽阔。	昔年道路宽阔。
+SUBST	赵国兵马强盛。	齐国兵马强盛。	楚国兵马强盛。	魏国兵马强盛。
+SUBST	公府议定章程。	官署议定章程。	朝堂议定章程。	军营议定章程。
+SUBST	此人忠诚正直。	此人勇敢正直。	此人谦逊正直。	此人勤勉正直。
+SUBST	木船载货前行。	石车载货前行。	骏马载货前行。	驼队载货前行。
+SUBST	他们修建桥梁。	他们开凿河道。	他们筑起城墙。	他们铺设道路。
+SUBST	村里孩子读书。	镇里少年读书。	城里学子读书。	院里书生读书。

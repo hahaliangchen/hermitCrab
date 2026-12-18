@@ -921,13 +921,20 @@ impl BertHippocampusEncoder {
     }
 
     pub fn score_swap(&self, sentence: &str) -> SwapScoreOutput {
+        self.score_swap_with_cache(sentence).0
+    }
+
+    pub fn score_swap_with_cache(&self, sentence: &str) -> (SwapScoreOutput, Option<ForwardCache>) {
         let chars: Vec<char> = sentence.chars().collect();
         if chars.is_empty() {
-            return SwapScoreOutput {
-                char_probs: Vec::new(),
-                fluency_energy: 0.0,
-                max_char_prob: 0.0,
-            };
+            return (
+                SwapScoreOutput {
+                    char_probs: Vec::new(),
+                    fluency_energy: 0.0,
+                    max_char_prob: 0.0,
+                },
+                None,
+            );
         }
         let cache = self.forward_chars_readonly(&chars, None);
         let mut char_probs = Vec::with_capacity(chars.len());
@@ -942,11 +949,14 @@ impl BertHippocampusEncoder {
                 max_char_prob = p;
             }
         }
-        SwapScoreOutput {
-            char_probs,
-            fluency_energy,
-            max_char_prob,
-        }
+        (
+            SwapScoreOutput {
+                char_probs,
+                fluency_energy,
+                max_char_prob,
+            },
+            Some(cache),
+        )
     }
 
     /// 减法去力探针（留一法）：依次减去词 span[a] 的输入向量，测量其他每个词 span[b] 的表征变化 L2 范数。

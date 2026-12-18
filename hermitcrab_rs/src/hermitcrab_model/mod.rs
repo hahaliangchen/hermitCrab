@@ -27,6 +27,9 @@ use crate::hermitcrab_model::galaxy_room::{
 };
 use crate::hippocampus_v2::encoder::AttentionMode;
 use crate::hippocampus_v2::episodic::{RealizeRequest, RealizeResult};
+use crate::hippocampus_v2::function_gate::{
+    FunctionGateTrainReport, FunctionWordLesson, WordRoleClass,
+};
 use crate::hippocampus_v2::{HippocampusV2, HippocampusV2Config, TrainReport};
 use crate::relation_v2::network::{B1DynamicMatrix, B1InferenceResult, ObjectiveWord, RelationWord};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -189,6 +192,8 @@ pub struct HermitCrabModel {
     r0_cur_window_df: FxHashMap<String, usize>,
     r0_completed_windows: usize,
     r0_word_consistent_windows: FxHashMap<String, usize>,
+    /// Stage 0.5 虚词三态门控在只读语境下累计的符号角色投票 `[Content, Glue, Switch]`（绝不修改海马体权重）
+    observed_role_votes: FxHashMap<String, [usize; 3]>,
 }
 
 impl HermitCrabModel {
@@ -224,6 +229,54 @@ impl HermitCrabModel {
             r0_cur_window_df: FxHashMap::default(),
             r0_completed_windows: 0,
             r0_word_consistent_windows: FxHashMap::default(),
+            observed_role_votes: FxHashMap::default(),
+        }
+    }
+
+    /// Stage 0.5：独立虚词三态专项训练（自然语言对照课 `OMIT / FLIP / SUBST` → 零硬编码词表、零 Softmax `ReLU²` 三态门控头）。
+    /// 训练后冻结 `FunctionWordGate`（纳入 `hippocampus_checksum()`）：
+    /// - `Glue` 润滑虚词干净入 `R_0`；
+    /// - `Switch` 极性/语态/体态/逻辑开关词永久豁免 `R_0`；
+    /// - `Content` 实词受保护永不因语料偏置误入 `R_0`。
+    pub fn train_function_word_curriculum(
+        &mut self,
+        lessons: &[FunctionWordLesson],
+        epochs: usize,
+    ) -> FunctionGateTrainReport {
+        self.hippocampus
+            .train_function_word_curriculum(lessons, epochs)
+    }
+
+    /// 在线增量单课补训虚词三态门控（遇新虚词/新开关词时零重训全库、零触碰冻结关系房）。
+    pub fn learn_function_word_lesson(
+        &mut self,
+        lesson: &FunctionWordLesson,
+        steps: usize,
+    ) -> usize {
+        self.hippocampus.learn_function_word_lesson(lesson, steps)
+    }
+
+    /// 查询词 `w` 在 Stage 0.5 虚词三态门控下的当前符号角色裁决（未训 Stage 0.5 时返回 `None`）。
+    pub fn word_role_verdict(&self, w: &str) -> Option<WordRoleClass> {
+        if !self.hippocampus.function_gate.is_trained() {
+            return None;
+        }
+        if let Some(lex) = self.hippocampus.function_gate.lexical_verdict(w) {
+            return Some(lex);
+        }
+        let votes = self.observed_role_votes.get(w)?;
+        let tot = votes[0] + votes[1] + votes[2];
+        if tot < 3 {
+            return None;
+        }
+        if votes[WordRoleClass::Switch.idx()] * 2 > tot {
+            Some(WordRoleClass::Switch)
+        } else if votes[WordRoleClass::Glue.idx()] * 2 > tot {
+            Some(WordRoleClass::Glue)
+        } else if votes[WordRoleClass::Content.idx()] * 2 > tot {
+            Some(WordRoleClass::Content)
+        } else {
+            None
         }
     }
 
@@ -250,7 +303,7 @@ impl HermitCrabModel {
         }
     }
 
-    /// 海马体只读校验和（证明推理与闭环反哺全程 0-bit 不动海马体）。
+    /// 海马体只读校验和（含 Stage 0.5 虚词三态门控权重，证明推理与闭环反哺全程 0-bit 不动海马体）。
     pub fn hippocampus_checksum(&self) -> u64 {
         let epi = self
             .hippocampus
@@ -258,6 +311,7 @@ impl HermitCrabModel {
             .prefix_checksum(self.hippocampus.episodic.len());
         epi ^ ((self.hippocampus.encoder.char_vocab_size() as u64).wrapping_mul(0x9E37_79B9))
             ^ (self.hippocampus.episodic.len() as u64)
+            ^ self.hippocampus.function_gate.checksum().rotate_left(7)
     }
 
     /// 全网所有关系房精确逐比特总校验和（用于验证开环零写入与跨阶段 0 遗忘）。
@@ -277,15 +331,38 @@ impl HermitCrabModel {
             .read_sentence(text)
             .tokens
             .into_iter()
-            .filter(|t| {
-                !t.is_empty()
-                    && !matches!(
-                        t.as_str(),
-                        "。" | "，" | "、" | "；" | "：" | "！" | "？" | "“" | "”"
-                            | "," | "." | ";" | ":" | "!" | "?" | "\"" | "'"
-                    )
-            })
+            .filter(|t| !Self::is_ignored_punct(t))
             .collect()
+    }
+
+    #[inline]
+    fn is_ignored_punct(t: &str) -> bool {
+        t.is_empty()
+            || matches!(
+                t,
+                "。" | "，" | "、" | "；" | "：" | "！" | "？" | "“" | "”"
+                    | "," | "." | ";" | ":" | "!" | "?" | "\"" | "'"
+            )
+    }
+
+    /// 流式喂入专用的切词并累计只读上下文三态角色投票（对海马体严格 `0-bit` 只读，零额外编码前向）。
+    fn tokenize_content_and_record_roles(&mut self, text: &str) -> Vec<String> {
+        let out = self.hippocampus.read_sentence(text);
+        let record_roles = self.hippocampus.function_gate.is_trained();
+        let mut toks = Vec::with_capacity(out.tokens.len());
+        for (i, t) in out.tokens.into_iter().enumerate() {
+            if Self::is_ignored_punct(&t) {
+                continue;
+            }
+            if record_roles {
+                if let Some(&role) = out.token_roles.get(i) {
+                    let ent = self.observed_role_votes.entry(t.clone()).or_insert([0; 3]);
+                    ent[role.idx()] += 1;
+                }
+            }
+            toks.push(t);
+        }
+        toks
     }
 
     /// 更新尺度不变三条件 `R_0` 统计（零停用词表、零领域标签）：
@@ -356,6 +433,7 @@ impl HermitCrabModel {
         let thresh = self.cfg.r0_threshold;
         let total_docs = self.total_docs_seen.max(1) as f64;
         self.r0_sponge_vocab.clear();
+        let gate_trained = self.hippocampus.function_gate.is_trained();
         for (w, &c) in &self.word_df {
             let bw = if c > 0 && mean_df > 1e-9 {
                 (c as f64 / mean_df).ln().max(0.0)
@@ -371,6 +449,9 @@ impl HermitCrabModel {
             let doc_ratio = c as f64 / total_docs;
             self.word_base_b.insert(w.clone(), bw);
             self.word_promiscuity_d.insert(w.clone(), dw);
+            if !self.cfg.use_r0_sponge {
+                continue;
+            }
             // 流式窗口持续命中校验：当已有 >= 8 个完整训练窗（>= 1,200 句多领域规模）时，真虚词必须在 >= 70% 的窗口持续高命中！
             let window_persistent = if self.r0_completed_windows >= 8 {
                 let cw = self.r0_word_consistent_windows.get(w).copied().unwrap_or(0);
@@ -378,8 +459,31 @@ impl HermitCrabModel {
             } else {
                 true
             };
-            if self.cfg.use_r0_sponge
-                && bw >= thresh
+            // 若已跑 Stage 0.5 虚词三态专项训练，按「Switch/Content 强保护 + Glue 干净入 R_0」分治裁决！
+            if gate_trained {
+                match self.word_role_verdict(w) {
+                    Some(WordRoleClass::Switch) | Some(WordRoleClass::Content) => {
+                        continue;
+                    }
+                    Some(WordRoleClass::Glue) => {
+                        let lex_glue = self.hippocampus.function_gate.lexical_verdict(w)
+                            == Some(WordRoleClass::Glue);
+                        // 课程直接证实的润滑虚词立即干净入 R_0；未在课程出现但由纯上下文 ReLU² 泛化出的新虚词，
+                        // 仍须满足完整频度、泛组合广度与流式窗口持续命中，绝不把句中低频实词误吸入 R_0！
+                        if lex_glue
+                            || (bw >= thresh
+                                && dw >= thresh
+                                && doc_ratio >= 0.08
+                                && window_persistent)
+                        {
+                            self.r0_sponge_vocab.insert(w.clone());
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            if bw >= thresh
                 && dw >= thresh
                 && doc_ratio >= 0.08
                 && window_persistent
@@ -577,6 +681,10 @@ impl HermitCrabModel {
     /// 且分散于大量无关房间（`>= 20` 间房或 `>= 30%` 窗持续命中），即判定为泛组合准虚词，严防其在跨房主动拉扯中搭便车！
     pub fn is_promiscuous_combinator(&self, w: &str) -> bool {
         if self.r0_sponge_vocab.contains(w) {
+            return true;
+        }
+        // Switch 开关词在房内与 3×3 Q/K 永久保活，但不得作为 SE(3) 多房主动拉扯的事实终点词（如「被 -> 某词」）
+        if self.word_role_verdict(w) == Some(WordRoleClass::Switch) {
             return true;
         }
         if self.rooms.len() < 100 {
@@ -885,13 +993,15 @@ impl HermitCrabModel {
         Some(rid)
     }
 
-    /// 流式喂入一批自然语言句子（经只读海马体精准切词 → 更新双条件 `R_0` → V 冲突 0-bit 回滚分房）。
+    /// 流式喂入一批自然语言句子（经只读海马体精准切词 → 更新双条件/三态 `R_0` → V 冲突 0-bit 回滚分房）。
     pub fn learn_stream_batch(&mut self, raw_sentences: &[String]) -> StreamLearnReport {
-        let tok_sents: Vec<Vec<String>> = raw_sentences
-            .iter()
-            .map(|s| self.tokenize_content(s))
-            .filter(|v| v.len() >= 2)
-            .collect();
+        let mut tok_sents: Vec<Vec<String>> = Vec::with_capacity(raw_sentences.len());
+        for s in raw_sentences {
+            let v = self.tokenize_content_and_record_roles(s);
+            if v.len() >= 2 {
+                tok_sents.push(v);
+            }
+        }
         self.learn_tokenized_batch(&tok_sents)
     }
 
@@ -929,7 +1039,7 @@ impl HermitCrabModel {
                 // 多句号段落（如 `event_stories.txt`、`transfer_stories.txt`）：首句为前提，后句为后果
                 let mut cls = Vec::new();
                 for t in period_parts {
-                    let toks = self.tokenize_content(&format!("{}。", t));
+                    let toks = self.tokenize_content_and_record_roles(&format!("{}。", t));
                     if toks.len() >= 2 {
                         all_clauses.push(toks.clone());
                         cls.push(toks);
@@ -956,13 +1066,13 @@ impl HermitCrabModel {
                     let outcome_raw = format!("{}。", comma_parts[comma_parts.len() - 1]);
                     let mut prem_toks = Vec::new();
                     for cp in &comma_parts[..comma_parts.len() - 1] {
-                        let toks = self.tokenize_content(&format!("{}。", cp));
+                        let toks = self.tokenize_content_and_record_roles(&format!("{}。", cp));
                         if toks.len() >= 2 {
                             all_clauses.push(toks.clone());
                             prem_toks.extend(toks);
                         }
                     }
-                    let out_toks = self.tokenize_content(&outcome_raw);
+                    let out_toks = self.tokenize_content_and_record_roles(&outcome_raw);
                     if out_toks.len() >= 2 {
                         all_clauses.push(out_toks.clone());
                     }
@@ -972,14 +1082,14 @@ impl HermitCrabModel {
                             Some((setup_raw, action_raw, outcome_raw)),
                         ));
                     } else {
-                        let toks = self.tokenize_content(&format!("{}。", single));
+                        let toks = self.tokenize_content_and_record_roles(&format!("{}。", single));
                         if toks.len() >= 2 {
                             all_clauses.push(toks.clone());
                             parsed.push((vec![toks], None));
                         }
                     }
                 } else {
-                    let toks = self.tokenize_content(&format!("{}。", single));
+                    let toks = self.tokenize_content_and_record_roles(&format!("{}。", single));
                     if toks.len() >= 2 {
                         all_clauses.push(toks.clone());
                         parsed.push((vec![toks], None));
@@ -2692,14 +2802,41 @@ impl HermitCrabModel {
                 out.push(cleaned);
             }
         }
+        // 局部保守修补候选：保留海马体主切分的其余边界，仅对「拼接后恰为已学关系星点」的相邻双词做单步合并
+        // （专治截断前缀只把「权力」切碎成 ["权","力"]、同时避免整句维特比误把「一个人」合并成异域词「个人」！）
+        if let Some(base) = out.first().cloned() {
+            if base.len() >= 2 {
+                let mut local_merges: Vec<Vec<String>> = Vec::new();
+                for i in 0..(base.len() - 1) {
+                    let merged = format!("{}{}", base[i], base[i + 1]);
+                    if self.word_to_rooms.contains_key(&merged)
+                        && (!self.word_to_rooms.contains_key(&base[i])
+                            || !self.word_to_rooms.contains_key(&base[i + 1])
+                            || base[i].chars().count() == 1 && base[i + 1].chars().count() == 1)
+                    {
+                        let mut cand = Vec::with_capacity(base.len() - 1);
+                        cand.extend_from_slice(&base[..i]);
+                        cand.push(merged);
+                        cand.extend_from_slice(&base[i + 2..]);
+                        if !out.contains(&cand) && !local_merges.contains(&cand) {
+                            local_merges.push(cand);
+                        }
+                    }
+                }
+                for cand in local_merges.into_iter().take(3) {
+                    let pos = 1.min(out.len());
+                    out.insert(pos, cand);
+                }
+            }
+        }
         if let Some(lat) = self.relation_lattice_segmentation(text) {
             if !out.contains(&lat) {
-                // 放到主切分之后的首位，供推理逻辑第一时间验证！
-                let pos = 1.min(out.len());
+                // 放到局部修补之后、边界枚举之前，供推理逻辑第一时间验证！
+                let pos = 2.min(out.len());
                 out.insert(pos, lat);
             }
         }
-        out.truncate(max_cands.max(2));
+        out.truncate(max_cands.max(4));
         out
     }
 
@@ -5436,9 +5573,13 @@ mod tests {
             cfg.seed = seed;
             let mut model = HermitCrabModel::new(cfg);
 
-            // Stage 0: 64 维海马体地基训练 + 其余多领域句子走流式开放词表观测（0-bit 冻结权重！）
+            // Stage 0: 64 维海马体地基训练 + Stage 0.5 虚词三态专项课 + 其余多领域句子走流式开放词表观测（0-bit 冻结权重！）
             let t_h = std::time::Instant::now();
             let hrep = model.train_hippocampus_foundation(&hippo_train, &hippo_train, 8, 14);
+            let fw_lessons = crate::hippocampus_v2::function_gate::load_curriculum_tsv(
+                std::path::Path::new("../data/function_word_curriculum.tsv"),
+            );
+            let _fw_rep = model.train_function_word_curriculum(&fw_lessons, 50);
             let hippo_w_ck_before_stream = model.hippocampus.encoder.char_vocab_size();
             for s in d1_event
                 .iter()
@@ -5813,6 +5954,10 @@ mod tests {
         cfg.seed = 31;
         let mut model = HermitCrabModel::new(cfg);
         let hrep = model.train_hippocampus_foundation(&hippo_corpus, &hippo_corpus, 10, 16);
+        let fw_lessons = crate::hippocampus_v2::function_gate::load_curriculum_tsv(
+            std::path::Path::new("../data/function_word_curriculum.tsv"),
+        );
+        let _fw_rep = model.train_function_word_curriculum(&fw_lessons, 50);
 
         // 逐阶段流式训练：S1 事件段落 -> S2 底层高低位与因果解释 -> S3 改任迁移段落 -> S4 跨领域原理训练段
         let _ = model.learn_paragraphs(&ev_paras);
@@ -6207,6 +6352,24 @@ mod tests {
         let t_h = std::time::Instant::now();
         let hrep = model.train_hippocampus_foundation(&hippo_train, &hippo_train, 8, 12);
         let h_found_ms = t_h.elapsed().as_millis();
+
+        let t_fw = std::time::Instant::now();
+        let fw_lessons = crate::hippocampus_v2::function_gate::load_curriculum_tsv(
+            std::path::Path::new("../data/function_word_curriculum.tsv"),
+        );
+        let fw_rep = model.train_function_word_curriculum(&fw_lessons, 50);
+        let fw_ms = t_fw.elapsed().as_millis();
+        println!(
+            "  [Stage 0.5 Function-Word Gate] {}ms | lessons={} ex={} (G:{} S:{} C:{}) ctx_acc={:.3} comb_acc={:.3}",
+            fw_ms,
+            fw_rep.lessons,
+            fw_rep.extracted_examples,
+            fw_rep.glue_examples,
+            fw_rep.switch_examples,
+            fw_rep.content_examples,
+            fw_rep.ctx_only_acc,
+            fw_rep.combined_acc
+        );
 
         let t_mem = std::time::Instant::now();
         let stream_rest: Vec<String> = d4_g1
@@ -6703,7 +6866,7 @@ mod tests {
             "被", "什么", "要", "比", "因此", "人", "他", "国", "王", "大", "封", "任命", "队长",
             "职位", "权力", "冰层", "百姓", "债券", "忠",
         ];
-        println!("\n  [Inference-Driven LOO Causal Verdict @ 8K Rooms (ZERO hardcoded %)]");
+        println!("\n  [Stage 0.5 Three-State Gate + LOO Causal Verdict @ 8K Rooms (ZERO hardcoded %)]");
         for &sw in &spotlight {
             let (ess, red, col) = model.eval_word_inference_redundancy(sw, 64);
             let verdict = if col > 0 {
@@ -6713,9 +6876,14 @@ mod tests {
             } else {
                 "FILLER(red>ess)"
             };
+            let gate_lbl = model
+                .word_role_verdict(sw)
+                .map(|r| r.label())
+                .unwrap_or("None");
             println!(
-                "      {:<4} | ess={:3} red={:3} col={:2} | verdict={:<18} | r0={}",
+                "      {:<4} | gate={:<7} | ess={:3} red={:3} col={:2} | loo={:<18} | r0={}",
                 sw,
+                gate_lbl,
                 ess,
                 red,
                 col,
@@ -6730,5 +6898,144 @@ mod tests {
         assert_eq!(hold_mut, 0, "0-bit holdout zero-write violated!");
         assert_eq!(model.hippocampus_checksum(), hippo_ck, "Hippocampus 0-bit isolation violated!");
         assert_eq!(classic_pass, 10, "expected 10/10 classic probes after 8,000+ ingestion!");
+        // 验证 Stage 0.5 虚词三态专项训练在 8K 真实规模下保住极性开关「不」与高频实词「人/他/国/王」不被 R_0 吞掉！
+        assert!(
+            !model.r0_sponge_vocab.contains("不"),
+            "Switch word 不 must be shielded from R_0 after Stage 0.5!"
+        );
+        for &shielded in &["人", "他", "国", "王"] {
+            assert!(
+                !model.r0_sponge_vocab.contains(shielded),
+                "Content word {} must be shielded from R_0 after Stage 0.5!",
+                shielded
+            );
+        }
+    }
+
+    #[test]
+    fn m_t17_dedicated_function_word_curriculum_three_state_protection_and_online_lesson() {
+        let mut cfg = HermitCrabModelConfig::default();
+        cfg.seed = 31;
+        let mut model = HermitCrabModel::new(cfg);
+
+        // Stage 0: 轻量海马体地基
+        let base_sents: Vec<String> = vec![
+            "如果气温升高，湖面的冰层变薄了。".into(),
+            "如果气温降低，湖面的冰层变厚了。".into(),
+            "气温升高，冰层不变薄。".into(),
+            "周宁封林青为队长。".into(),
+            "周宁没有封林青为队长。".into(),
+            "秦国强盛。".into(),
+            "汉国强盛。".into(),
+            "王下令出征。".into(),
+            "人喝水。".into(),
+            "他看书。".into(),
+        ];
+        let _ = model.train_hippocampus_foundation(&base_sents, &base_sents, 10, 10);
+
+        // Stage 0.5: 加载自然语言对比课程单独训练虚词三态门控（零硬编码停用词！）
+        let lessons = crate::hippocampus_v2::function_gate::load_curriculum_tsv(
+            std::path::Path::new("../data/function_word_curriculum.tsv"),
+        );
+        let fw_rep = model.train_function_word_curriculum(&lessons, 60);
+        println!(
+            "[M-T17 STAGE0.5] lessons={} ex={} (G:{} S:{} C:{}) ctx_acc={:.3} comb_acc={:.3}",
+            fw_rep.lessons,
+            fw_rep.extracted_examples,
+            fw_rep.glue_examples,
+            fw_rep.switch_examples,
+            fw_rep.content_examples,
+            fw_rep.ctx_only_acc,
+            fw_rep.combined_acc
+        );
+        assert!(fw_rep.combined_acc >= 0.95);
+        assert!(fw_rep.ctx_only_acc >= 0.85);
+
+        // 1. 三态精准区分：Glue vs Switch vs Content
+        for &g in &["的", "了", "在", "是", "和"] {
+            assert_eq!(
+                model.word_role_verdict(g),
+                Some(WordRoleClass::Glue),
+                "expected {} -> Glue",
+                g
+            );
+        }
+        for &sw in &["不", "没", "没有", "把", "被", "正在", "已经", "如果", "因为"] {
+            assert_eq!(
+                model.word_role_verdict(sw),
+                Some(WordRoleClass::Switch),
+                "expected {} -> Switch",
+                sw
+            );
+        }
+        for &c in &["人", "他", "国", "王", "大", "队长", "冰层", "债券"] {
+            assert_eq!(
+                model.word_role_verdict(c),
+                Some(WordRoleClass::Content),
+                "expected {} -> Content",
+                c
+            );
+        }
+
+        // 2. 流式喂入含大量重复「的/了/不/没有/人/他/国/王」的句子，验证：
+        //    - 海马体 + FunctionWordGate 全程 0-bit 不动；
+        //    - Glue（的/了）干净进 R_0；
+        //    - Switch（不/没有）与 Content（人/他/国/王）绝不被 R_0 吞掉！
+        let hippo_ck = model.hippocampus_checksum();
+        let stream: Vec<String> = vec![
+            "如果气温升高，湖面的冰层变薄了。".into(),
+            "如果气温升高，湖面的冰层不变薄了。".into(),
+            "周宁封林青为队长。".into(),
+            "周宁没有封林青为队长。".into(),
+            "人在国里看书了。".into(),
+            "他在国里下令了。".into(),
+            "王在国里赏赐了。".into(),
+            "大国的人都来了。".into(),
+            "大王的书在桌上了。".into(),
+            "他和人去了。".into(),
+        ];
+        let _ = model.learn_stream_batch(&stream);
+        model.freeze_all_rooms();
+        let rooms_ck_before_online = model.rooms_checksum();
+
+        assert_eq!(
+            model.hippocampus_checksum(),
+            hippo_ck,
+            "Hippocampus + FunctionWordGate must remain 0-bit frozen during relation streaming!"
+        );
+        assert!(
+            model.r0_sponge_vocab.contains("的") && model.r0_sponge_vocab.contains("了"),
+            "trained Glue words 的/了 must enter R_0 cleanly! got {:?}",
+            model.r0_sponge_vocab
+        );
+        for &shielded in &["不", "没有", "人", "他", "国", "王"] {
+            assert!(
+                !model.r0_sponge_vocab.contains(shielded),
+                "Switch/Content word {} must NEVER enter R_0! got {:?}",
+                shielded,
+                model.r0_sponge_vocab
+            );
+        }
+
+        // 3. 在线增量单课补训：给从未入课的新虚词「之」喂 1 条 OMIT 对比课，立刻学会 Glue 且已有冻结关系房 0-bit 不动！
+        assert!(model.hippocampus.function_gate.lexical_counts("之").is_none());
+        let added = model.learn_function_word_lesson(
+            &FunctionWordLesson::OmitEquiv {
+                full: "春风之暖。".into(),
+                omitted: "春风暖。".into(),
+            },
+            20,
+        );
+        assert_eq!(added, 1);
+        assert_eq!(
+            model.word_role_verdict("之"),
+            Some(WordRoleClass::Glue),
+            "online incremental lesson should immediately teach 之 -> Glue!"
+        );
+        assert_eq!(
+            model.rooms_checksum(),
+            rooms_ck_before_online,
+            "online FunctionWordGate lesson must keep frozen 3D rooms strictly 0-bit untouched!"
+        );
     }
 }

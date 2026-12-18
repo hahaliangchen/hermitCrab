@@ -12,11 +12,15 @@
 pub mod bootstrap_seg;
 pub mod encoder;
 pub mod episodic;
+pub mod function_gate;
 
 use bootstrap_seg::{is_boundary_punct, BootstrapSegConfig, UnsupervisedBootstrapper};
 use encoder::{AttentionMode, BertHippocampusEncoder, EncoderConfig, SwapScoreOutput};
 use episodic::{
     EpisodicHit, EpisodicOrderConflict, RealizeRequest, RealizeResult, SparseEpisodicBank,
+};
+use function_gate::{
+    FunctionGateTrainReport, FunctionWordGate, FunctionWordLesson, WordRoleClass,
 };
 
 #[derive(Debug, Clone)]
@@ -62,6 +66,8 @@ pub struct TrainReport {
 pub struct ReadOutput {
     pub tokens: Vec<String>,
     pub spans: Vec<(usize, usize)>,
+    /// 经海马体虚词三态专项门控头裁决的纯符号角色标签（`Content / Glue / Switch`，绝不暴露内部 64 维向量）
+    pub token_roles: Vec<WordRoleClass>,
     pub fluency_energy: f64,
     pub max_char_anomaly: f64,
     pub per_token_anomaly: Vec<f64>,
@@ -86,17 +92,65 @@ pub struct HippocampusV2 {
     pub bootstrapper: Option<UnsupervisedBootstrapper>,
     pub encoder: BertHippocampusEncoder,
     pub episodic: SparseEpisodicBank,
+    /// Stage 0.5 虚词三态专项门控头（只读复用 64 维隐状态，训完即 0-bit 冻结）
+    pub function_gate: FunctionWordGate,
 }
 
 impl HippocampusV2 {
     pub fn new(cfg: HippocampusV2Config) -> Self {
+        let gate_seed = cfg.encoder_cfg.seed;
         let encoder = BertHippocampusEncoder::new(cfg.encoder_cfg.clone());
         Self {
             cfg,
             bootstrapper: None,
             encoder,
             episodic: SparseEpisodicBank::new(),
+            function_gate: FunctionWordGate::new(gate_seed),
         }
+    }
+
+    /// Stage 0.5：独立虚词三态专项训练（自然语言对照课 `OMIT / FLIP / SUBST` → 零 Softmax `ReLU²` 三态门控头）。
+    /// 严格只读复用 64 维编码器，**零改动编码器/分词头/换位头/情景库权重**。
+    pub fn train_function_word_curriculum(
+        &mut self,
+        lessons: &[FunctionWordLesson],
+        epochs: usize,
+    ) -> FunctionGateTrainReport {
+        self.function_gate
+            .train_curriculum(&self.encoder, lessons, epochs, 4e-3)
+    }
+
+    /// 在线增量单课补训虚词三态门控头（无需重训编码器或关系层）。
+    pub fn learn_function_word_lesson(
+        &mut self,
+        lesson: &FunctionWordLesson,
+        steps: usize,
+    ) -> usize {
+        self.function_gate
+            .learn_lesson_online(&self.encoder, lesson, steps, 4e-3)
+    }
+
+    /// 对整句输出每个词的三态角色及打分（只读，不暴露 64 维隐向量）。
+    pub fn classify_sentence_roles(
+        &self,
+        sentence: &str,
+    ) -> Vec<(String, WordRoleClass, [f64; 3])> {
+        let trimmed = sentence.trim();
+        let (tokens, _) = self.segment_text(trimmed);
+        let spans = tokens_to_char_spans(&tokens);
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.is_empty() || tokens.is_empty() {
+            return Vec::new();
+        }
+        let fwd = self.encoder.forward_chars_readonly(&chars, None);
+        let preds = self
+            .function_gate
+            .classify_spans_from_hidden(&fwd.hidden, &chars, &tokens, &spans);
+        tokens
+            .into_iter()
+            .zip(preds)
+            .map(|(t, (role, sc))| (t, role, sc))
+            .collect()
     }
 
     /// 独立训练海马体地基：
@@ -516,7 +570,20 @@ impl HippocampusV2 {
         let trimmed = sentence.trim();
         let (tokens, _) = self.segment_text(trimmed);
         let spans = tokens_to_char_spans(&tokens);
-        let swap_out: SwapScoreOutput = self.encoder.score_swap(trimmed);
+        let (swap_out, fwd_opt): (SwapScoreOutput, _) = self.encoder.score_swap_with_cache(trimmed);
+        let token_roles = if self.function_gate.is_trained() {
+            if let Some(ref cache) = fwd_opt {
+                self.function_gate
+                    .classify_spans_from_hidden(&cache.hidden, &cache.chars, &tokens, &spans)
+                    .into_iter()
+                    .map(|(r, _)| r)
+                    .collect()
+            } else {
+                vec![WordRoleClass::Content; tokens.len()]
+            }
+        } else {
+            vec![WordRoleClass::Content; tokens.len()]
+        };
 
         let mut per_token_anomaly = Vec::with_capacity(spans.len());
         for &(s, e) in &spans {
@@ -535,6 +602,7 @@ impl HippocampusV2 {
         ReadOutput {
             tokens,
             spans,
+            token_roles,
             fluency_energy: swap_out.fluency_energy,
             max_char_anomaly: swap_out.max_char_prob,
             per_token_anomaly,
@@ -1174,6 +1242,126 @@ mod tests {
             prefix_exact >= 7,
             "expected >= 7/9 exact prefix consistency, got {}/9",
             prefix_exact
+        );
+    }
+
+    #[test]
+    fn t9_function_word_gate_gradients_and_zero_shot_slot() {
+        let mut cfg = HippocampusV2Config::default();
+        cfg.encoder_cfg.attn_mode = AttentionMode::SparseReLuSq;
+        cfg.encoder_cfg.seed = 31;
+        let mut hippo = HippocampusV2::new(cfg);
+
+        // 先用极简基础语料预热 64 维双向编码器
+        let base_sents: Vec<String> = vec![
+            "湖面的冰层变薄了。".into(),
+            "山上的积雪融化了。".into(),
+            "气温升高，冰层变薄。".into(),
+            "气温升高，冰层不变薄。".into(),
+            "周宁封林青为队长。".into(),
+            "周宁没有封林青为队长。".into(),
+            "人喝水。".into(),
+            "国强盛。".into(),
+            "王下令。".into(),
+        ];
+        let _ = hippo.train_foundation(&base_sents, 8);
+
+        // 1. 解析梯度 vs 数值有限差分核验（零 Softmax ReLU² 门控头）
+        let max_grad_err = hippo.function_gate.numerical_gradient_max_error(
+            &hippo.encoder,
+            "湖面的冰层变薄了。",
+            (2, 3),
+            WordRoleClass::Glue,
+        );
+        println!("[T9 FUNC_GATE GRAD] max_err={:.3e}", max_grad_err);
+        assert!(
+            max_grad_err < 1e-5,
+            "FunctionWordGate analytical gradient error too large: {}",
+            max_grad_err
+        );
+
+        // 2. 加载自然语言虚词对照课程（零硬编码停用词），验证编码器/情景库 0-bit 不动且三态拟合高准
+        let lessons = function_gate::load_curriculum_tsv(std::path::Path::new(
+            "../data/function_word_curriculum.tsv",
+        ));
+        assert!(
+            lessons.len() >= 80,
+            "expected >= 80 contrastive lessons in data/function_word_curriculum.tsv, got {}",
+            lessons.len()
+        );
+        let vocab_before = hippo.encoder.char_vocab_size();
+        let epi_before = hippo.episodic.prefix_checksum(hippo.episodic.len());
+        let rep = hippo.train_function_word_curriculum(&lessons, 60);
+        println!(
+            "[T9 FUNC_GATE TRAIN] lessons={} ex={} (G:{} S:{} C:{}) loss={:.4}->{:.4} ctx_acc={:.3} comb_acc={:.3}",
+            rep.lessons,
+            rep.extracted_examples,
+            rep.glue_examples,
+            rep.switch_examples,
+            rep.content_examples,
+            rep.initial_loss,
+            rep.final_loss,
+            rep.ctx_only_acc,
+            rep.combined_acc
+        );
+        assert_eq!(hippo.encoder.char_vocab_size(), vocab_before);
+        assert_eq!(
+            hippo.episodic.prefix_checksum(hippo.episodic.len()),
+            epi_before
+        );
+        assert!(
+            rep.final_loss < rep.initial_loss * 0.25,
+            "expected loss to drop sharply: {:.4} -> {:.4}",
+            rep.initial_loss,
+            rep.final_loss
+        );
+        assert!(
+            rep.combined_acc >= 0.95 && rep.ctx_only_acc >= 0.85,
+            "expected combined_acc >= 0.95 & ctx_only_acc >= 0.85, got comb={:.3} ctx={:.3}",
+            rep.combined_acc,
+            rep.ctx_only_acc
+        );
+
+        // 3. 验证从未在课程出现过的文言新字「之 / 未」可仅凭纯上下文槽位（Branch A）零样本泛化！
+        assert!(
+            hippo.function_gate.lexical_counts("之").is_none(),
+            "之 must be held out from curriculum for zero-shot test!"
+        );
+        assert!(
+            hippo.function_gate.lexical_counts("未").is_none(),
+            "未 must be held out from curriculum for zero-shot test!"
+        );
+        let s_zhi: Vec<char> = "湖面之冰层变薄。".chars().collect();
+        let fwd_zhi = hippo.encoder.forward_chars_readonly(&s_zhi, None);
+        let (role_zhi, sc_zhi) = hippo
+            .function_gate
+            .classify_slot_context_only(&fwd_zhi.hidden, &s_zhi, (2, 3));
+        let s_wei: Vec<char> = "气温升高，冰层未变薄。".chars().collect();
+        let fwd_wei = hippo.encoder.forward_chars_readonly(&s_wei, None);
+        let (role_wei, sc_wei) = hippo
+            .function_gate
+            .classify_slot_context_only(&fwd_wei.hidden, &s_wei, (7, 8));
+        println!(
+            "[T9 ZERO-SHOT SLOT] 湖面[之]冰层 -> {:?} ({:?}) | 冰层[未]变薄 -> {:?} ({:?})",
+            role_zhi, sc_zhi, role_wei, sc_wei
+        );
+        assert_eq!(
+            role_zhi,
+            WordRoleClass::Glue,
+            "unseen classical particle 之 in [N _ N] slot should generalize to Glue via Branch A!"
+        );
+        assert_eq!(
+            role_wei,
+            WordRoleClass::Switch,
+            "unseen classical negator 未 in [Subj _ Verb] slot should generalize to Switch via Branch A!"
+        );
+        assert!(hippo.function_gate.lex_vocab_len() >= 60);
+        let roles_demo = hippo.classify_sentence_roles("如果气温升高，湖面的冰层变薄了。");
+        assert!(
+            roles_demo.iter().any(|(w, r, _)| w == "的" && *r == WordRoleClass::Glue)
+                && roles_demo.iter().any(|(w, r, _)| w == "了" && *r == WordRoleClass::Glue),
+            "classify_sentence_roles should tag 的/了 as Glue: {:?}",
+            roles_demo
         );
     }
 }
