@@ -20,8 +20,8 @@ use crate::hermitcrab_model::assembly::{
     Se3AssemblyReport,
 };
 use crate::hermitcrab_model::galaxy_room::{
-    discover_generic_templates, parse_rel_token, rel_token, sub3, GalaxyRoom3D, GalaxyRoomConfig,
-    GenericTemplate3D, RoomKind,
+    discover_generic_templates, normalize3, parse_rel_token, rel_token, sub3, GalaxyRoom3D,
+    GalaxyRoomConfig, GenericTemplate3D, LocalQkOperator3D, RoomKind,
 };
 use crate::hippocampus_v2::encoder::AttentionMode;
 use crate::hippocampus_v2::episodic::{RealizeRequest, RealizeResult};
@@ -83,6 +83,24 @@ pub struct Se3AssemblyStats {
 }
 
 #[derive(Debug, Clone)]
+pub struct B1RoleOutcomeScorer {
+    pub outcome_room_id: usize,
+    /// 真·B1 二维跨列交叉格权重矩阵（`K × K`，第 `(i, j)` 格对应 `ReLU(dot3(φ_i(L), φ_j(R)))`）：
+    /// 零偏置（全 0 输入恒输出 0.0 虚空断路！）、零 Softmax、天然支持同列对称 `不变`（XNOR）与异列有向 `提高/降低`！
+    pub cross_weights: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct B1RoleAbstraction {
+    /// 自动发现的因果操作子锚点（如 `["改", "任"]` 或 `["改任"]`，变长零硬编码）
+    pub op_tokens: Vec<String>,
+    /// 经「去成分找不同」筛出的判别性 B1 属性列（每列占 3 维 `SE(3)` 不变角色向量，缺列补 0）
+    pub attr_cols: Vec<String>,
+    /// 各汇聚后果 `@R_cons` 的零 Softmax 稀疏 `ReLU²` 跨格打分器
+    pub scorers: Vec<B1RoleOutcomeScorer>,
+}
+
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ClosedLoopAnswer {
     pub query: String,
@@ -113,6 +131,10 @@ pub struct HermitCrabModel {
     pub b1: B1DynamicMatrix,
     /// 零件 5：从冻结源星系自动抽象的枢纽极轴零样本泛型模板
     pub generic_templates: Vec<GenericTemplate3D>,
+    /// 零件 4×5：基于 `SE(3)` 不变 3D 角色向量在 B1 对齐排座空间提炼的跨句/变长角色泛化抽象规则
+    pub b1_role_abstractions: Vec<B1RoleAbstraction>,
+    /// 零件 2×5：房内 2 层 3×3 动态 Q/K 坐标操作算子（待发态坐标在推理期被 Q/K 动态挪近或拉开距离！）
+    pub local_qk_operators: Vec<LocalQkOperator3D>,
     /// 零件 3：经局部锚点索引自动发现并验证通过的 `SE(3)` 边/面刚体拼装列表（点接绝不拼装！）
     pub se3_assemblies: Vec<Se3AssemblyReport>,
     /// 房 ID -> 参与的 `se3_assemblies` 下标邻接表
@@ -140,6 +162,8 @@ impl HermitCrabModel {
             relation_words: Vec::new(),
             b1,
             generic_templates: Vec::new(),
+            b1_role_abstractions: Vec::new(),
+            local_qk_operators: Vec::new(),
             se3_assemblies: Vec::new(),
             assembled_adj: FxHashMap::default(),
             word_to_rooms: FxHashMap::default(),
@@ -348,7 +372,10 @@ impl HermitCrabModel {
             .names
             .iter()
             .enumerate()
-            .map(|(i, w)| (w.clone(), rm.pos[i]))
+            .map(|(i, w)| {
+                let rv = rm.se3_invariant_role_vec(w).unwrap_or(rm.pos[i]);
+                (w.clone(), rv)
+            })
             .collect();
         for (w, coord) in stars {
             let list = self.word_to_rooms.entry(w.clone()).or_default();
@@ -749,9 +776,500 @@ impl HermitCrabModel {
         created
     }
 
-    /// 刷新枢纽极轴零样本泛型模板（基于当前冻结星系自动提炼，零硬编码词表）。
+    /// 刷新枢纽极轴零样本泛型模板、B1 `SE(3)` 角色向量跨句抽象规则与房内 2 层 3×3 动态 Q/K 算子（零硬编码词表）。
     pub fn refresh_generic_templates(&mut self) {
         self.generic_templates = discover_generic_templates(&self.rooms);
+        self.b1_role_abstractions = self.discover_b1_role_abstractions();
+        self.local_qk_operators = self.discover_local_qk_operators();
+    }
+
+    /// 从多后果 `Mixed` 因果房群自动提炼房内 2 层 3×3 动态 Q/K 坐标操作算子（零硬编码开关词、自动剔除已由 B1 角色规则覆盖的族）。
+    fn discover_local_qk_operators(&self) -> Vec<LocalQkOperator3D> {
+        let mut b1_covered_cons: FxHashSet<usize> = FxHashSet::default();
+        for rule in &self.b1_role_abstractions {
+            for sc in &rule.scorers {
+                b1_covered_cons.insert(sc.outcome_room_id);
+            }
+        }
+
+        // 1. 收集所有 Mixed 段落因果链 `(premise_tokens, cons_room_ids)`
+        let mut raw_chains: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
+        let mut cons_freq: FxHashMap<usize, usize> = FxHashMap::default();
+        for rm in &self.rooms {
+            if rm.kind != RoomKind::Mixed {
+                continue;
+            }
+            for rs in &rm.raw_sents {
+                let mut prem = Vec::new();
+                let mut cons = Vec::new();
+                for tok in rs {
+                    if let Some(cid) = parse_rel_token(tok) {
+                        if !b1_covered_cons.contains(&cid) && !cons.contains(&cid) {
+                            cons.push(cid);
+                        }
+                    } else if cons.is_empty() {
+                        // 过滤 R_0 泛现虚词（如「为/了/的」），防止动态 Q/K 拿虚词当懒惰拐杖而把真谓词「任命/封」剪成 0！
+                        // 同时保留句末终结星（通常是实词头衔如「队长/将军」）。
+                        if !self.r0_sponge_vocab.contains(tok) {
+                            prem.push(tok.clone());
+                        }
+                    }
+                }
+                if prem.len() >= 2 && !cons.is_empty() {
+                    for &c in &cons {
+                        *cons_freq.entry(c).or_insert(0) += 1;
+                    }
+                    raw_chains.push((prem, cons));
+                }
+            }
+        }
+
+        // 2. 仅保留跨人物真正泛化的汇聚型后果子房（至少被 >= 8 条不同段落共享，自动过滤掉绑定具体人名的局部细节句，同时完整保住含「正在」的「仪式正在进行」！）
+        let convergent_cons: FxHashSet<usize> = cons_freq
+            .into_iter()
+            .filter(|&(_, cnt)| cnt >= 8)
+            .map(|(cid, _)| cid)
+            .collect();
+        if convergent_cons.len() < 2 {
+            return Vec::new();
+        }
+
+        let mut filt_chains: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
+        for (prem, cons) in raw_chains {
+            let kept: Vec<usize> = cons
+                .into_iter()
+                .filter(|c| convergent_cons.contains(c))
+                .collect();
+            if !kept.is_empty() {
+                filt_chains.push((prem, kept));
+            }
+        }
+        if filt_chains.len() < 6 {
+            return Vec::new();
+        }
+
+        // 3. 按共享汇聚后果分连通分量（每个分量各自训练一台独立的 3×3 动态 Q/K 算子，绝不跨题材大杂烩！）
+        let mut cons_to_chains: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for (idx, (_, cons)) in filt_chains.iter().enumerate() {
+            for &c in cons {
+                cons_to_chains.entry(c).or_default().push(idx);
+            }
+        }
+        let mut visited_chain = vec![false; filt_chains.len()];
+        let mut ops = Vec::new();
+        for start in 0..filt_chains.len() {
+            if visited_chain[start] {
+                continue;
+            }
+            let mut stack = vec![start];
+            visited_chain[start] = true;
+            let mut comp_chains = Vec::new();
+            let mut comp_targets: FxHashSet<usize> = FxHashSet::default();
+            while let Some(ci) = stack.pop() {
+                comp_chains.push(filt_chains[ci].clone());
+                for &t in &filt_chains[ci].1 {
+                    comp_targets.insert(t);
+                    if let Some(nbs) = cons_to_chains.get(&t) {
+                        for &nb in nbs {
+                            if !visited_chain[nb] {
+                                visited_chain[nb] = true;
+                                stack.push(nb);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut target_vec: Vec<usize> = comp_targets.into_iter().collect();
+            target_vec.sort_unstable();
+            if comp_chains.len() >= 6 && target_vec.len() >= 2 {
+                let op_seed = self.cfg.seed.wrapping_add((ops.len() as u64 + 1) * 997);
+                if let Some(op) =
+                    LocalQkOperator3D::fit_from_examples(&comp_chains, target_vec, op_seed)
+                {
+                    ops.push(op);
+                }
+            }
+        }
+        ops
+    }
+
+    /// 采集某短语（1 或多词）在底层冻结 `ObjectiveOnly` 星座房中的 `SE(3)` 不变 3D 角色属性映射（零 `O(R²)` 盲扫、零平均稀释）。
+    fn phrase_b1_attr_map(
+        &self,
+        phrase: &[String],
+        exclude_op: &[String],
+    ) -> FxHashMap<String, ([f64; 3], f64)> {
+        let mut out: FxHashMap<String, ([f64; 3], f64)> = FxHashMap::default();
+        if phrase.is_empty() {
+            return out;
+        }
+        // 选短语中最稀疏的非 R_0 实词作为倒排种子
+        let mut seed_list: Option<&Vec<usize>> = None;
+        for w in phrase {
+            if !self.r0_sponge_vocab.contains(w) {
+                if let Some(list) = self.word_to_rooms.get(w) {
+                    if seed_list.map(|s| list.len() < s.len()).unwrap_or(true) {
+                        seed_list = Some(list);
+                    }
+                }
+            }
+        }
+        let Some(cand_rids) = seed_list else {
+            return out;
+        };
+        for &rid in cand_rids {
+            let rm = &self.rooms[rid];
+            if rm.kind != RoomKind::ObjectiveOnly {
+                continue;
+            }
+            // 排除含操作子自身（如「改任」）的房，严格只从独立底层源星系读取角色属性！
+            if !exclude_op.is_empty() && exclude_op.iter().all(|t| rm.contains_word(t)) {
+                continue;
+            }
+            if let Some((role_3d, tails)) = rm.phrase_downstream_in_room(phrase, &self.r0_sponge_vocab)
+            {
+                for (attr, dz) in tails {
+                    // 严格 SE(3) 不变 3D 角色向量：[相对轴向位移 Δz_1, 顺流驱动 z_2, 径向偏离 z_3]
+                    let phi = normalize3([
+                        dz.max(0.25),
+                        role_3d[1].max(0.0) + 0.25,
+                        role_3d[2] + 0.25,
+                    ]);
+                    let replace = out
+                        .get(&attr)
+                        .map(|(_, old_dz)| dz > *old_dz)
+                        .unwrap_or(true);
+                    if replace {
+                        out.insert(attr, (phi, dz));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 将短语 `phrase` 按 B1 对齐排座格式编码成 `K` 个 3 维 `SE(3)` 不变角色切片（缺列严格为 `[0,0,0]`，绝不跨列硬相加！）。
+    fn encode_phrase_b1_slices(
+        &self,
+        phrase: &[String],
+        attr_cols: &[String],
+        exclude_op: &[String],
+    ) -> (Vec<[f64; 3]>, bool) {
+        let map = self.phrase_b1_attr_map(phrase, exclude_op);
+        let mut slices = vec![[0.0f64; 3]; attr_cols.len()];
+        let mut active = false;
+        for (ci, col) in attr_cols.iter().enumerate() {
+            if let Some(&(phi, _)) = map.get(col) {
+                slices[ci] = phi;
+                active = true;
+            }
+        }
+        (slices, active)
+    }
+
+    /// 构造真·B1 `K × K` 有序跨列交叉格激活表：`cell(i, j) = ReLU(dot3(φ_i(L), φ_j(R)))`（零跨列相加、零平均稀释！）。
+    fn b1_cross_cells(l_slices: &[[f64; 3]], r_slices: &[[f64; 3]]) -> Vec<f64> {
+        let k = l_slices.len();
+        let mut cells = vec![0.0f64; k * k];
+        for i in 0..k {
+            let a = l_slices[i];
+            if a[0] == 0.0 && a[1] == 0.0 && a[2] == 0.0 {
+                continue;
+            }
+            for j in 0..k {
+                let b = r_slices[j];
+                if b[0] == 0.0 && b[1] == 0.0 && b[2] == 0.0 {
+                    continue;
+                }
+                let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                if d > 0.0 {
+                    cells[i * k + j] = d;
+                }
+            }
+        }
+        cells
+    }
+
+    /// 基于 `SE(3)` 不变 3D 角色向量 + B1 对齐排座，从 `Mixed` 跨句因果房自动提炼变长角色迁移规律（零硬编码词表、零 Softmax！）。
+    fn discover_b1_role_abstractions(&self) -> Vec<B1RoleAbstraction> {
+        // 1. 收集所有以 `@R_cons` 结尾的 Mixed 因果链（用 raw_sents 保留完整复合词短语）
+        let mut chains: Vec<(Vec<String>, usize)> = Vec::new();
+        for rm in &self.rooms {
+            if rm.kind != RoomKind::Mixed {
+                continue;
+            }
+            for rs in &rm.raw_sents {
+                if rs.len() < 4 {
+                    continue;
+                }
+                let Some(cons_rid) = rs.last().and_then(|w| parse_rel_token(w)) else {
+                    continue;
+                };
+                let prem = rs[..rs.len() - 1].to_vec();
+                if prem.iter().all(|w| parse_rel_token(w).is_none()) {
+                    chains.push((prem, cons_rid));
+                }
+            }
+        }
+        if chains.len() < 4 {
+            return Vec::new();
+        }
+
+        // 2. 自动发现把多个因果链拆成 `(L_phrase, OP, R_phrase) -> @R_cons` 的内部操作子跨度（1..=2 词）
+        let mut op_groups: FxHashMap<Vec<String>, Vec<(Vec<String>, Vec<String>, usize)>> =
+            FxHashMap::default();
+        for (prem, cons_rid) in &chains {
+            for op_len in 1..=2usize {
+                if prem.len() < op_len + 2 {
+                    continue;
+                }
+                for st in 1..(prem.len() - op_len) {
+                    let op = prem[st..st + op_len].to_vec();
+                    if op.iter().all(|w| self.r0_sponge_vocab.contains(w)) {
+                        continue;
+                    }
+                    let left = prem[..st].to_vec();
+                    let right = prem[st + op_len..].to_vec();
+                    op_groups
+                        .entry(op)
+                        .or_default()
+                        .push((left, right, *cons_rid));
+                }
+            }
+        }
+
+        // 优先长操作子跨度（如 `["改", "任"]` 自动吸收单字 `["改"]` 与 `["任"]`）
+        let mut ops: Vec<Vec<String>> = op_groups.keys().cloned().collect();
+        ops.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let mut accepted_ops: Vec<Vec<String>> = Vec::new();
+        let mut out = Vec::new();
+
+        for op in ops {
+            if accepted_ops
+                .iter()
+                .any(|big| big.len() > op.len() && big.windows(op.len()).any(|w| w == op.as_slice()))
+            {
+                continue;
+            }
+            let exs = &op_groups[&op];
+            if exs.len() < 4 {
+                continue;
+            }
+            let mut l_set: FxHashSet<Vec<String>> = FxHashSet::default();
+            let mut r_set: FxHashSet<Vec<String>> = FxHashSet::default();
+            let mut oc_counts: FxHashMap<usize, usize> = FxHashMap::default();
+            for (l, r, c) in exs {
+                l_set.insert(l.clone());
+                r_set.insert(r.clone());
+                *oc_counts.entry(*c).or_insert(0) += 1;
+            }
+            // 必须是多对一汇聚规律（>=2 结局，至少 1 个结局出现 >=2 次，绝不对 1 对 1 具体事实乱泛化！）
+            if l_set.len() < 2
+                || r_set.len() < 2
+                || oc_counts.len() < 2
+                || !oc_counts.values().any(|&cnt| cnt >= 2)
+            {
+                continue;
+            }
+
+            // 3. 对全部出现过的角色短语采集底层 SE(3) 角色属性列，并用「去成分找不同」筛选判别列
+            let mut all_roles: Vec<Vec<String>> = l_set.union(&r_set).cloned().collect();
+            all_roles.sort();
+            let mut role_maps: FxHashMap<Vec<String>, FxHashMap<String, ([f64; 3], f64)>> =
+                FxHashMap::default();
+            let mut col_role_cnt: FxHashMap<String, usize> = FxHashMap::default();
+            let mut covered_roles = 0usize;
+            for role in &all_roles {
+                let m = self.phrase_b1_attr_map(role, &op);
+                if !m.is_empty() {
+                    covered_roles += 1;
+                    for k in m.keys() {
+                        *col_role_cnt.entry(k.clone()).or_insert(0) += 1;
+                    }
+                }
+                role_maps.insert(role.clone(), m);
+            }
+            if covered_roles < 3 {
+                continue;
+            }
+            let mut attr_cols: Vec<String> = col_role_cnt
+                .into_iter()
+                .filter(|&(_, cnt)| cnt >= 2 && cnt < covered_roles)
+                .map(|(k, _)| k)
+                .collect();
+            attr_cols.sort();
+            if attr_cols.len() < 2 {
+                continue;
+            }
+
+            // 4. 构造真·B1 `K × K` 有序跨列交叉格样本（每格 `ReLU(dot3(φ_i(L), φ_j(R)))`，严格 L 在前 R 在后！）
+            let k_cols = attr_cols.len();
+            let dim = k_cols * k_cols;
+            let mut samples: Vec<(Vec<f64>, usize)> = Vec::new();
+            for (l, r, c) in exs {
+                let lm = &role_maps[l];
+                let rm = &role_maps[r];
+                let mut ls = vec![[0.0f64; 3]; k_cols];
+                let mut rs = vec![[0.0f64; 3]; k_cols];
+                let mut l_act = false;
+                let mut r_act = false;
+                for (ci, col) in attr_cols.iter().enumerate() {
+                    if let Some(&(phi, _)) = lm.get(col) {
+                        ls[ci] = phi;
+                        l_act = true;
+                    }
+                    if let Some(&(phi, _)) = rm.get(col) {
+                        rs[ci] = phi;
+                        r_act = true;
+                    }
+                }
+                if l_act && r_act {
+                    samples.push((Self::b1_cross_cells(&ls, &rs), *c));
+                }
+            }
+            if samples.len() < 4 {
+                continue;
+            }
+
+            // 5. 训练各汇聚后果的零偏置、零 Softmax、带 L1 稀疏剪枝的 B1 跨格打分器：
+            //    混杂噪点格（同时在正负结局亮起，如 `[上升, 下降]`）自动被推到 <= 0 静默，
+            //    纯净判别格（如 `[低位, 高位]` / `[高位, 高位]`）自然亮起高权重！
+            let mut outcomes: Vec<usize> = oc_counts.keys().copied().collect();
+            outcomes.sort_unstable();
+            let mut scorers = Vec::new();
+            for oc in outcomes {
+                let mut w = vec![0.0f64; dim];
+                for step in 0..220 {
+                    let lr = 0.06 * (1.0 - 0.5 * (step as f64 / 220.0));
+                    let mut gw = vec![0.0f64; dim];
+                    for (x, y) in &samples {
+                        let s: f64 = w.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                        if *y == oc {
+                            if s < 1.5 {
+                                let d = -2.0 * (1.5 - s);
+                                for i in 0..dim {
+                                    gw[i] += d * x[i];
+                                }
+                            }
+                        } else if s > -0.25 {
+                            let d = 2.4 * (s + 0.25);
+                            for i in 0..dim {
+                                gw[i] += d * x[i];
+                            }
+                        }
+                    }
+                    // L1 + 轻量 L2 稀疏压制噪点交叉格，让无关跨列自动归零
+                    for i in 0..dim {
+                        let l1 = if w[i] > 1e-6 {
+                            0.08
+                        } else if w[i] < -1e-6 {
+                            -0.08
+                        } else {
+                            0.0
+                        };
+                        gw[i] += l1 + 0.02 * w[i];
+                        w[i] -= lr * gw[i].clamp(-4.0, 4.0);
+                    }
+                }
+                scorers.push(B1RoleOutcomeScorer {
+                    outcome_room_id: oc,
+                    cross_weights: w,
+                });
+            }
+
+            // 6. 检验训练分离度：必须 >= 90% 精确分开所有训练样本才采纳！
+            let mut ok = 0usize;
+            for (x, y) in &samples {
+                let mut best_oc = None;
+                let mut best_sc = 0.0f64;
+                for sc in &scorers {
+                    let raw: f64 = sc
+                        .cross_weights
+                        .iter()
+                        .zip(x.iter())
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    let act = raw.max(0.0);
+                    let score = act * act;
+                    if score > best_sc {
+                        best_sc = score;
+                        best_oc = Some(sc.outcome_room_id);
+                    }
+                }
+                if best_oc == Some(*y) {
+                    ok += 1;
+                }
+            }
+            if ok * 10 >= samples.len() * 9 {
+                accepted_ops.push(op.clone());
+                out.push(B1RoleAbstraction {
+                    op_tokens: op,
+                    attr_cols,
+                    scorers,
+                });
+            }
+        }
+        out
+    }
+
+    /// 查询 B1 `SE(3)` 角色向量跨格抽象规则（严格虚空门控 + 零偏置：左右两槽位均必须在判别属性列上有真实激活，跨星系零激活恒返回 `0.0` 拒答！）。
+    fn query_b1_role_abstraction(
+        &self,
+        query_tokens: &[String],
+    ) -> Option<(usize, f64, [f64; 3], String)> {
+        for rule in &self.b1_role_abstractions {
+            let olen = rule.op_tokens.len();
+            if query_tokens.len() < olen + 2 {
+                continue;
+            }
+            for st in 1..(query_tokens.len() - olen) {
+                if query_tokens[st..st + olen] != rule.op_tokens[..] {
+                    continue;
+                }
+                let left = &query_tokens[..st];
+                let right = &query_tokens[st + olen..];
+                let (ls, l_ok) =
+                    self.encode_phrase_b1_slices(left, &rule.attr_cols, &rule.op_tokens);
+                let (rs, r_ok) =
+                    self.encode_phrase_b1_slices(right, &rule.attr_cols, &rule.op_tokens);
+                if !l_ok || !r_ok {
+                    continue;
+                }
+                let x = Self::b1_cross_cells(&ls, &rs);
+
+                let mut ranked: Vec<(usize, f64)> = Vec::new();
+                for sc in &rule.scorers {
+                    let raw: f64 = sc
+                        .cross_weights
+                        .iter()
+                        .zip(x.iter())
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    let act = raw.max(0.0);
+                    let score = act * act;
+                    if score > 0.20 {
+                        ranked.push((sc.outcome_room_id, score));
+                    }
+                }
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                if let Some(&(best_cid, best_sc)) = ranked.first() {
+                    let margin_ok = ranked
+                        .get(1)
+                        .map(|&(_, s2)| best_sc > s2 * 1.15)
+                        .unwrap_or(true);
+                    if margin_ok {
+                        let sig = [
+                            ls.iter().map(|v| v[0]).fold(0.0, f64::max),
+                            rs.iter().map(|v| v[0]).fold(0.0, f64::max),
+                            best_sc.sqrt(),
+                        ];
+                        return Some((best_cid, best_sc, sig, rule.op_tokens.concat()));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// 评估任意两间 3D 星座房的 `SE(3)` 刚体拼装等级（点只唤醒、边/面才刚体对齐）。
@@ -1336,6 +1854,110 @@ impl HermitCrabModel {
             }
         }
 
+        // 步骤 4b：若具体星座与单句泛型均未命中，启动 B1 `SE(3)` 角色向量跨句抽象规则 + 下潜子房（跨星系虚空严格 0.0 拒答！）
+        if derived_words.is_empty() && !self.b1_role_abstractions.is_empty() {
+            if let Some((cons_rid, sc, sig, op_label)) =
+                self.query_b1_role_abstraction(&query_tokens)
+            {
+                if cons_rid < self.rooms.len() {
+                    if let Some(child_sent) = self.rooms[cons_rid].sents.first().cloned() {
+                        used_generic_template = true;
+                        verified_score = sc;
+                        trace.push(DescentHop {
+                            room_id: cons_rid,
+                            from_star: format!("b1_role:{}", op_label),
+                            to_star: rel_token(cons_rid),
+                            delta_3d: sig,
+                            activation: sc,
+                            distance: 0.0,
+                            kind: HopKind::B1RoleVectorBridge,
+                        });
+                        for idx in 0..child_sent.len() {
+                            let w = &child_sent[idx];
+                            if idx > 0 {
+                                let prev = &child_sent[idx - 1];
+                                let cd = match (
+                                    self.rooms[cons_rid].coord_of(prev),
+                                    self.rooms[cons_rid].coord_of(w),
+                                ) {
+                                    (Some(a), Some(b)) => sub3(&b, &a),
+                                    _ => [0.0; 3],
+                                };
+                                trace.push(DescentHop {
+                                    room_id: cons_rid,
+                                    from_star: prev.clone(),
+                                    to_star: w.clone(),
+                                    delta_3d: cd,
+                                    activation: sc,
+                                    distance: 0.0,
+                                    kind: HopKind::DescentIntoChild,
+                                });
+                            }
+                            derived_words.push(w.clone());
+                            chain.push(w.clone());
+                        }
+                        verified_room_paths.push((cons_rid, child_sent));
+                    }
+                }
+            }
+        }
+
+        // 步骤 4c：若仍未命中且为完整事件前提，调用房内 2 层 3×3 动态 Q/K 算子实时挪动工作坐标点（某一刻挨着、另一刻拉开距离！）
+        if derived_words.is_empty() && !self.local_qk_operators.is_empty() {
+            let mut best_qk: Option<(usize, f64, f64, [f64; 3])> = None;
+            for op in &self.local_qk_operators {
+                if let Some((s2, hits)) = op.query_dynamic(&query_tokens, &self.r0_sponge_vocab) {
+                    if let Some(&(cons_rid, act, dist)) = hits.first() {
+                        if best_qk.as_ref().map(|b| act > b.1).unwrap_or(true) {
+                            best_qk = Some((cons_rid, act, dist, s2));
+                        }
+                    }
+                }
+            }
+            if let Some((cons_rid, act, dist, s2)) = best_qk {
+                if cons_rid < self.rooms.len() {
+                    if let Some(child_sent) = self.rooms[cons_rid].sents.first().cloned() {
+                        used_generic_template = true;
+                        verified_score = act;
+                        trace.push(DescentHop {
+                            room_id: cons_rid,
+                            from_star: "local_qk_3x3".to_string(),
+                            to_star: rel_token(cons_rid),
+                            delta_3d: s2,
+                            activation: act,
+                            distance: dist,
+                            kind: HopKind::LocalQkDynamicMove,
+                        });
+                        for idx in 0..child_sent.len() {
+                            let w = &child_sent[idx];
+                            if idx > 0 {
+                                let prev = &child_sent[idx - 1];
+                                let cd = match (
+                                    self.rooms[cons_rid].coord_of(prev),
+                                    self.rooms[cons_rid].coord_of(w),
+                                ) {
+                                    (Some(a), Some(b)) => sub3(&b, &a),
+                                    _ => [0.0; 3],
+                                };
+                                trace.push(DescentHop {
+                                    room_id: cons_rid,
+                                    from_star: prev.clone(),
+                                    to_star: w.clone(),
+                                    delta_3d: cd,
+                                    activation: act,
+                                    distance: 0.0,
+                                    kind: HopKind::DescentIntoChild,
+                                });
+                            }
+                            derived_words.push(w.clone());
+                            chain.push(w.clone());
+                        }
+                        verified_room_paths.push((cons_rid, child_sent));
+                    }
+                }
+            }
+        }
+
         // 步骤 5：海马体只读造句 + 蒙答案与删改验真闭环（绝不改写海马体权重）
         let mut drafted_sentence: Option<String> = None;
         let mut draft_rounds = 0usize;
@@ -1904,6 +2526,185 @@ mod tests {
             "1-anchor Point rooms must NEVER trigger SE(3) welding: {:?}",
             void_bridge
         );
+    }
+
+    #[test]
+    fn m_t10_se3_invariant_3d_role_vector_and_b1_kxk_zero_shot_transfer() {
+        // 1. 严格证明 GalaxyRoom3D::se3_invariant_role_vec 在任意 3D 旋转+平移下 < 1e-13 严格不变！
+        let mut r1 = GalaxyRoom3D::new(0, RoomKind::ObjectiveOnly, GalaxyRoomConfig::default(), 31);
+        r1.sents.push(vec!["学徒".into(), "处于".into(), "低位".into()]);
+        r1.sents.push(vec!["水手".into(), "处于".into(), "低位".into()]);
+        r1.sents.push(vec!["掌柜".into(), "处于".into(), "高位".into()]);
+        r1.rebuild_and_fit(Some(240));
+
+        let th = 1.17f64;
+        let ph = -0.63f64;
+        let rz = [[th.cos(), -th.sin(), 0.0], [th.sin(), th.cos(), 0.0], [0.0, 0.0, 1.0]];
+        let rx = [[1.0, 0.0, 0.0], [0.0, ph.cos(), -ph.sin()], [0.0, ph.sin(), ph.cos()]];
+        let mut rot = [[0.0f64; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                for k in 0..3 {
+                    rot[i][j] += rz[i][k] * rx[k][j];
+                }
+            }
+        }
+        let trans = [-18.4, 27.9, 9.2];
+        let mut r2 = r1.clone();
+        for i in 0..r2.pos.len() {
+            let p = r2.pos[i];
+            let v = r2.vel[i];
+            r2.pos[i] = [
+                rot[0][0] * p[0] + rot[0][1] * p[1] + rot[0][2] * p[2] + trans[0],
+                rot[1][0] * p[0] + rot[1][1] * p[1] + rot[1][2] * p[2] + trans[1],
+                rot[2][0] * p[0] + rot[2][1] * p[1] + rot[2][2] * p[2] + trans[2],
+            ];
+            r2.vel[i] = [
+                rot[0][0] * v[0] + rot[0][1] * v[1] + rot[0][2] * v[2],
+                rot[1][0] * v[0] + rot[1][1] * v[1] + rot[1][2] * v[2],
+                rot[2][0] * v[0] + rot[2][1] * v[1] + rot[2][2] * v[2],
+            ];
+        }
+        for w in &r1.names {
+            let a = r1.se3_invariant_role_vec(w).unwrap();
+            let b = r2.se3_invariant_role_vec(w).unwrap();
+            let err = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+            assert!(err < 1e-12, "SE(3) role vec drifted for {}: {}", w, err);
+        }
+
+        // 2. 端到端验证 B1 K×K 跨格角色泛化（含 XNOR 不变 + 跨星系苹果改任香蕉严格虚空拒答 + 0-bit 海马体）
+        let base_docs: Vec<String> = vec![
+            "学徒属于低位。".into(),
+            "水手属于低位。".into(),
+            "小兵属于低位。".into(),
+            "小兵处于低位。".into(),
+            "掌柜属于高位。".into(),
+            "船长属于高位。".into(),
+            "大将军属于高位。".into(),
+            "大将军处于高位。".into(),
+            "苹果属于水果。".into(),
+            "香蕉属于水果。".into(),
+            "学徒改任掌柜。".into(),
+            "水手改任船长。".into(),
+            "掌柜改任学徒。".into(),
+            "船长改任水手。".into(),
+            "学徒改任水手。".into(),
+            "掌柜改任船长。".into(),
+            "职级提高了。".into(),
+            "职级降低了。".into(),
+            "职级没有变。".into(),
+        ];
+        let transfer_train: Vec<String> = vec![
+            "学徒改任掌柜。职级提高了。".into(),
+            "水手改任船长。职级提高了。".into(),
+            "掌柜改任学徒。职级降低了。".into(),
+            "船长改任水手。职级降低了。".into(),
+            "学徒改任水手。职级没有变。".into(),
+            "水手改任学徒。职级没有变。".into(),
+            "掌柜改任船长。职级没有变。".into(),
+            "船长改任掌柜。职级没有变。".into(),
+        ];
+        let mut model = HermitCrabModel::new(HermitCrabModelConfig::default());
+        let _ = model.train_hippocampus_foundation(&base_docs, &base_docs, 18, 18);
+        let hippo_ck = model.hippocampus_checksum();
+        let _ = model.learn_stream_batch(&base_docs[..10]);
+        model.freeze_all_rooms();
+        let _ = model.learn_paragraphs(&transfer_train);
+        model.freeze_all_rooms();
+        model.refresh_generic_templates();
+
+        assert!(
+            !model.b1_role_abstractions.is_empty(),
+            "should auto-discover B1 KxK role abstraction rule"
+        );
+        let up = model.infer_closed_loop("小兵改任大将军", 4, false);
+        let dn = model.infer_closed_loop("大将军改任小兵", 4, false);
+        let same_lo = model.infer_closed_loop("小兵改任学徒", 4, false);
+        let same_hi = model.infer_closed_loop("大将军改任掌柜", 4, false);
+        let void_fruit = model.infer_closed_loop("苹果改任香蕉", 4, true);
+
+        assert_eq!(up.drafted_sentence.as_deref(), Some("职级提高了。"), "up={:?}", up);
+        assert_eq!(dn.drafted_sentence.as_deref(), Some("职级降低了。"), "dn={:?}", dn);
+        assert_eq!(same_lo.drafted_sentence.as_deref(), Some("职级没有变。"), "same_lo={:?}", same_lo);
+        assert_eq!(same_hi.drafted_sentence.as_deref(), Some("职级没有变。"), "same_hi={:?}", same_hi);
+        assert!(
+            !void_fruit.phi.passed() && void_fruit.derived_words.is_empty(),
+            "cross-galaxy 苹果改任香蕉 must remain strictly void: {:?}",
+            void_fruit
+        );
+        assert_eq!(model.hippocampus_checksum(), hippo_ck);
+    }
+
+    #[test]
+    fn m_t11_local_3x3_qk_dynamic_coordinate_move_close_and_repel() {
+        // 验证用户核心原则：「平时坐标是待发态；映射到作用时，某一刻我与它挨着，另一刻我需要与它保持距离！」
+        let ev_paras: Vec<String> = std::fs::read_to_string("../data/event_stories.txt")
+            .expect("read event_stories.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut hippo_sents = Vec::new();
+        for p in &ev_paras {
+            for part in p.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 4 {
+                    hippo_sents.push(format!("{}。", t));
+                }
+            }
+        }
+        let mut model = HermitCrabModel::new(HermitCrabModelConfig::default());
+        let _ = model.train_hippocampus_foundation(&hippo_sents, &hippo_sents, 10, 14);
+        let hippo_ck = model.hippocampus_checksum();
+        let _ = model.learn_paragraphs(&ev_paras);
+        model.freeze_all_rooms();
+        model.refresh_generic_templates();
+
+        assert!(
+            !model.local_qk_operators.is_empty(),
+            "should auto-discover LocalQkOperator3D from event paragraphs"
+        );
+        let op = &model.local_qk_operators[0];
+        assert!(op.train_f1 >= 0.90, "LocalQkOperator3D train_f1 too low: {}", op.train_f1);
+
+        let active_texts = |q: &str| -> Vec<String> {
+            let toks = model.tokenize_content(q);
+            op.query_dynamic(&toks, &model.r0_sponge_vocab)
+                .map(|(_, hits)| {
+                    hits.into_iter()
+                        .filter_map(|(cid, _, _)| {
+                            model.rooms[cid]
+                                .raw_sents
+                                .first()
+                                .map(|rs| format!("{}。", rs.concat()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // 时刻 1（已经任命）：工作点挨着「仪式结束了」+「名册换了人」，与「正在进行」「取消了」保持距离！
+        let m1 = active_texts("刘邦已经任命小兵韩信为大将军");
+        assert!(m1.iter().any(|s| s == "仪式结束了。"), "m1={:?}", m1);
+        assert!(m1.iter().any(|s| s == "名册换了人。"), "m1={:?}", m1);
+        assert!(!m1.iter().any(|s| s == "仪式正在进行。" || s == "仪式取消了。"), "m1={:?}", m1);
+
+        // 时刻 2（正在任命）：同一「任命」加「正在」动态挪动坐标点，立刻远离「仪式结束了」，挨着「仪式正在进行」+「名册还是原样」！
+        let m2 = active_texts("刘邦正在任命韩信为大将军");
+        assert!(m2.iter().any(|s| s == "仪式正在进行。"), "m2={:?}", m2);
+        assert!(m2.iter().any(|s| s == "名册还是原样。"), "m2={:?}", m2);
+        assert!(!m2.iter().any(|s| s == "仪式结束了。" || s == "名册换了人。"), "m2={:?}", m2);
+
+        // 时刻 3（没有任命）：同一「任命」加「没有」动态掰开坐标点，挨着「仪式取消了」+「名册还是原样」！
+        let m3 = active_texts("刘邦没有任命韩信为大将军");
+        assert!(m3.iter().any(|s| s == "仪式取消了。"), "m3={:?}", m3);
+        assert!(m3.iter().any(|s| s == "名册还是原样。"), "m3={:?}", m3);
+        assert!(!m3.iter().any(|s| s == "仪式结束了。" || s == "仪式正在进行。"), "m3={:?}", m3);
+
+        // 残缺盲考前缀「刘邦封韩信为」严格虚空拒答（绝不误触段落级后果！）
+        let void_q = model.infer_closed_loop("刘邦封韩信为", 3, true);
+        assert!(!void_q.phi.passed() && void_q.derived_words.is_empty(), "void_q={:?}", void_q);
+        assert_eq!(model.hippocampus_checksum(), hippo_ck);
     }
 
     /// 正式串联模型整体训练与留出盲测基准（全量 96 段 event_stories + 全量 137 句 self_explanation + 全量 16 段 transfer_stories，
@@ -2629,5 +3430,254 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 三级真·泛化能力裸考诊断（零作弊、零修改模型主链，如实摸底当前正式模型的真实泛化得分与每题卡点）：
+    /// - Tier 1 (`transfer_holdout.txt`, 8 题)：自然语言跨角色零样本迁移（`self_explanation` 教高低位 + `transfer_stories` 教改任，盲考 `小兵/大将军`）；
+    /// - Tier 2 (`event_composition.txt`, 6 题)：未见人名 `刘邦/韩信` + 多修饰事件结构组合推理（`正在/没有/已经/被/由/提拔为` → 仪式/名册后果）；
+    /// - Tier 3 (`cross_domain_principles.jsonl` test, 8 题)：8 条跨领域原理在全新领域（体育/金融/医学/工程/科研/外交/农业）上的结构类比迁移。
+    #[test]
+    #[ignore]
+    fn hermitcrab_model_three_tier_generalization_diagnostic() {
+        let ev_paras: Vec<String> = std::fs::read_to_string("../data/event_stories.txt")
+            .expect("read event_stories.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let se_all = load_unique_clauses("../data/self_explanation.txt");
+        let tr_paras: Vec<String> = std::fs::read_to_string("../data/transfer_stories.txt")
+            .expect("read transfer_stories.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        // 解析 cross_domain_principles.jsonl 的 train / test 集
+        let pr_raw = std::fs::read_to_string("../data/cross_domain_principles.jsonl")
+            .expect("read cross_domain_principles.jsonl");
+        let mut pr_train_paras: Vec<String> = Vec::new();
+        let mut pr_tests: Vec<(String, String, String, String)> = Vec::new();
+        let extract_json_str = |line: &str, key: &str| -> Option<String> {
+            let pat = format!("\"{}\": \"", key);
+            let p = line.find(&pat)? + pat.len();
+            let rest = &line[p..];
+            let e = rest.find('"')?;
+            Some(rest[..e].to_string())
+        };
+        for line in pr_raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.contains("\"split\": \"train\"") {
+                if let Some(txt) = extract_json_str(line, "text") {
+                    pr_train_paras.push(txt);
+                }
+            } else if line.contains("\"split\": \"test\"") {
+                if let (Some(id), Some(prin), Some(prem), Some(out)) = (
+                    extract_json_str(line, "id"),
+                    extract_json_str(line, "principle"),
+                    extract_json_str(line, "premise"),
+                    extract_json_str(line, "outcome"),
+                ) {
+                    pr_tests.push((id, prin, prem, out));
+                }
+            }
+        }
+
+        // 海马体地基仅训训练语料（严格零曝光任何 holdout / composition / test 集！）
+        let mut hippo_corpus = Vec::new();
+        for p in &ev_paras {
+            for part in p.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 4 {
+                    hippo_corpus.push(format!("{}。", t));
+                }
+            }
+        }
+        hippo_corpus.extend(se_all.iter().cloned());
+        for p in &tr_paras {
+            for part in p.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 4 {
+                    hippo_corpus.push(format!("{}。", t));
+                }
+            }
+        }
+        for p in &pr_train_paras {
+            for part in p.split(|c| c == '。' || c == '，') {
+                let t = part.trim();
+                if t.chars().count() >= 5 {
+                    hippo_corpus.push(format!("{}。", t));
+                }
+            }
+        }
+
+        let mut cfg = HermitCrabModelConfig::default();
+        cfg.seed = 31;
+        let mut model = HermitCrabModel::new(cfg);
+        let hrep = model.train_hippocampus_foundation(&hippo_corpus, &hippo_corpus, 10, 16);
+
+        // 逐阶段流式训练：S1 事件段落 -> S2 底层高低位与因果解释 -> S3 改任迁移段落 -> S4 跨领域原理训练段
+        let _ = model.learn_paragraphs(&ev_paras);
+        model.freeze_all_rooms();
+        let _ = model.learn_stream_batch(&se_all);
+        model.freeze_all_rooms();
+        let _ = model.learn_paragraphs(&tr_paras);
+        model.freeze_all_rooms();
+        let _ = model.learn_paragraphs(&pr_train_paras);
+        model.freeze_all_rooms();
+
+        let abs_rooms = model.discover_convergent_abstractions();
+        let se3_stats = model.discover_se3_assemblies(1e-4);
+        model.refresh_generic_templates();
+
+        println!("==========================================================================================");
+        println!(
+            "[3-TIER BARE GENERALIZATION DIAGNOSTIC] seg={:.3} rooms={} abs={} gen_tmpls={} b1_roles={} local_qk={}({:?}) se3=(E:{},F:{},D:{},P:{})",
+            hrep.standalone_seg_acc,
+            model.rooms.len(),
+            abs_rooms.len(),
+            model.generic_templates.len(),
+            model.b1_role_abstractions.len(),
+            model.local_qk_operators.len(),
+            model
+                .local_qk_operators
+                .iter()
+                .map(|o| (o.target_rooms.len(), o.head_count(), format!("{:.3}", o.train_f1)))
+                .collect::<Vec<_>>(),
+            se3_stats.edge_count,
+            se3_stats.face_count,
+            se3_stats.drifted_count,
+            se3_stats.point_only_pairs
+        );
+        println!("==========================================================================================");
+
+        // --- Tier 1: transfer_holdout.txt (8 题) ---
+        let tr_hold: Vec<String> = std::fs::read_to_string("../data/transfer_holdout.txt")
+            .expect("read transfer_holdout.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut t1_ok = 0usize;
+        println!("\n[Tier 1] transfer_holdout.txt (8 unseen role-transfer questions):");
+        for line in &tr_hold {
+            let parts: Vec<&str> = line
+                .split('。')
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+                .collect();
+            let q = parts[0];
+            let exp = format!("{}。", parts[1]);
+            let ans = model.infer_closed_loop(q, 4, false);
+            let ok = ans.drafted_sentence.as_deref() == Some(exp.as_str());
+            if ok {
+                t1_ok += 1;
+            }
+            println!(
+                "  [{}] q=\"{}\" toks={:?} | exp=\"{}\" | got={:?} derived={:?} gen={} b1_top={}",
+                if ok { "PASS" } else { "FAIL" },
+                q,
+                ans.query_tokens,
+                exp,
+                ans.drafted_sentence,
+                ans.derived_words,
+                ans.used_generic_template,
+                ans.b1_top_relations.len()
+            );
+        }
+
+        // --- Tier 2: event_composition.txt (6 题) ---
+        let ev_comp: Vec<String> = std::fs::read_to_string("../data/event_composition.txt")
+            .expect("read event_composition.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut t2_ok = 0usize;
+        let mut t2_both_ok = 0usize;
+        println!("\n[Tier 2] event_composition.txt (6 unseen-entity multi-modifier composition questions):");
+        for line in &ev_comp {
+            let parts: Vec<&str> = line
+                .split('。')
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+                .collect();
+            let q = parts[0];
+            let expected_conseq: Vec<String> =
+                parts[1..].iter().map(|s| format!("{}。", s)).collect();
+            let exp_pair = &expected_conseq[expected_conseq.len().saturating_sub(2)..];
+            let ans = model.infer_closed_loop(q, 4, false);
+            let ok = ans
+                .drafted_sentence
+                .as_ref()
+                .map(|d| exp_pair.iter().any(|e| e == d))
+                .unwrap_or(false);
+            if ok {
+                t2_ok += 1;
+            }
+            // 严格复核：检查房内 3×3 动态 Q/K 算子是否**同时**把工作点挪进全部 2 个目标后果（如「仪式正在进行」+「名册还是原样」）的作用半径内，且把错误后果全部推到圈外！
+            let mut active_conseqs: Vec<String> = Vec::new();
+            for op in &model.local_qk_operators {
+                if let Some((_, hits)) = op.query_dynamic(&ans.query_tokens, &model.r0_sponge_vocab) {
+                    for (cid, _, _) in hits {
+                        if let Some(raw_c) = model.rooms[cid].raw_sents.first() {
+                            active_conseqs.push(format!("{}。", raw_c.concat()));
+                        }
+                    }
+                }
+            }
+            let exact_both = exp_pair.iter().all(|e| active_conseqs.iter().any(|a| a == e))
+                && active_conseqs.len() == exp_pair.len();
+            if exact_both {
+                t2_both_ok += 1;
+            }
+            println!(
+                "  [{}] q=\"{}\" | exp_both={:?} | qk_active={:?} (exact_both={}) | draft={:?}",
+                if ok { "PASS" } else { "FAIL" },
+                q,
+                exp_pair,
+                active_conseqs,
+                exact_both,
+                ans.drafted_sentence
+            );
+        }
+
+        // --- Tier 3: cross_domain_principles.jsonl test (8 题) ---
+        let mut t3_ok = 0usize;
+        println!("\n[Tier 3] cross_domain_principles.jsonl test (8 unseen-domain structural analogy questions):");
+        for (id, prin, prem, out) in &pr_tests {
+            let ans = model.infer_closed_loop(prem, 4, false);
+            let hit_any = !ans.derived_words.is_empty() && ans.phi.passed();
+            if hit_any {
+                t3_ok += 1;
+            }
+            println!(
+                "  [{}] {} ({}) | toks_len={} | got={:?} derived={:?} b1_top={} | exp_tail=\"{}\"",
+                if hit_any { "HIT " } else { "VOID" },
+                id,
+                prin,
+                ans.query_tokens.len(),
+                ans.drafted_sentence,
+                ans.derived_words,
+                ans.b1_top_relations.len(),
+                out
+            );
+        }
+
+        println!("\n==========================================================================================");
+        println!(
+            "[BARE GENERALIZATION SUMMARY] Tier1(role_transfer)={}/{} | Tier2(event_comp)={}/{} (exact_both={}/{}) | Tier3(cross_domain)={}/{}",
+            t1_ok,
+            tr_hold.len(),
+            t2_ok,
+            ev_comp.len(),
+            t2_both_ok,
+            ev_comp.len(),
+            t3_ok,
+            pr_tests.len()
+        );
+        println!("==========================================================================================");
     }
 }

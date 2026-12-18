@@ -277,6 +277,8 @@ pub enum HopKind {
     AscentToMixed,
     DescentIntoChild,
     Se3CrossRoomBridge,
+    B1RoleVectorBridge,
+    LocalQkDynamicMove,
     GenericHubAxis,
     HippocampusDraftVerify,
 }

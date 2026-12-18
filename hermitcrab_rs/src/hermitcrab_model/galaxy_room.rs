@@ -722,23 +722,177 @@ impl GalaxyRoom3D {
         }
     }
 
-    /// 提炼本房恒定 3 维关系词签名（用于上层关系词与 B1 临时大矩阵对齐排座，始终保持 3 维）。
+    /// 计算本房严格 `SE(3)` 平移+旋转不变的内禀标尺 `(房心 c_k, 主流极轴 e_1)`：
+    /// 仅由房内真实有向句流的净位移合成，绝不引入未训练叶节点的随机速度噪声，
+    /// 任意 3D 刚体旋转+平移下 `e_1` 严格随房间同步旋转、`c_k` 同步平移。
+    pub fn intrinsic_origin_and_axis(&self) -> ([f64; 3], [f64; 3]) {
+        let n = self.pos.len();
+        if n == 0 {
+            return ([0.0; 3], [1.0, 0.0, 0.0]);
+        }
+        let mut c = [0.0; 3];
+        for p in &self.pos {
+            c[0] += p[0];
+            c[1] += p[1];
+            c[2] += p[2];
+        }
+        let inv_n = 1.0 / (n as f64);
+        c[0] *= inv_n;
+        c[1] *= inv_n;
+        c[2] *= inv_n;
+
+        let mut flow = [0.0; 3];
+        let mut has_out = vec![false; n];
+        for s in &self.sents {
+            let ids: Vec<usize> = s.iter().filter_map(|w| self.id_of.get(w).copied()).collect();
+            if ids.len() != s.len() {
+                continue;
+            }
+            for t in 1..ids.len() {
+                let a = ids[t - 1];
+                let b = ids[t];
+                has_out[a] = true;
+                flow[0] += self.pos[b][0] - self.pos[a][0];
+                flow[1] += self.pos[b][1] - self.pos[a][1];
+                flow[2] += self.pos[b][2] - self.pos[a][2];
+            }
+        }
+        if norm3(&flow) > 1e-7 {
+            return (c, normalize3(flow));
+        }
+        let mut vacc = [0.0; 3];
+        for u in 0..n {
+            if has_out[u] {
+                vacc[0] += self.vel[u][0];
+                vacc[1] += self.vel[u][1];
+                vacc[2] += self.vel[u][2];
+            }
+        }
+        if norm3(&vacc) > 1e-7 {
+            (c, normalize3(vacc))
+        } else {
+            (c, [1.0, 0.0, 0.0])
+        }
+    }
+
+    /// 将房内某词的 3D 星座坐标转化为进 B1 动态大矩阵的严格 `SE(3)` 不变 3 维角色向量：
+    /// `φ(w) = [轴向站位 z_1, 顺流驱动 z_2, 径向偏离 z_3]`。
+    /// - `z_1`: 在主极轴上处于上游前提（负）还是下游结局（正）；
+    /// - `z_2`: 沿主极轴的出射驱动力（开关/施动枢纽高，句尾结局归 0）；
+    /// - `z_3`: 离主极轴的横向径向距离（消掉圆盘方位角，使同类实体角色自动对齐！）。
+    pub fn se3_invariant_role_vec(&self, w: &str) -> Option<[f64; 3]> {
+        let &uid = self.id_of.get(w)?;
+        let (c, e1) = self.intrinsic_origin_and_axis();
+        let has_out = self.sents.iter().any(|s| {
+            s.len() >= 2 && s[..s.len() - 1].iter().any(|tok| tok == w)
+        });
+        let dp = sub3(&self.pos[uid], &c);
+        let z1 = dot3(&dp, &e1);
+        let z2 = if has_out {
+            dot3(&self.vel[uid], &e1)
+        } else {
+            0.0
+        };
+        let perp = [
+            dp[0] - z1 * e1[0],
+            dp[1] - z1 * e1[1],
+            dp[2] - z1 * e1[2],
+        ];
+        let z3 = norm3(&perp);
+        Some([z1, z2, z3])
+    }
+
+    /// 检查短语 `phrase`（1 或多词）是否连续出现在本房某句中（优先在 `raw_sents` 中精准匹配连续短语，
+    /// 防止 `R_0` 剥离导致「大将军」「小兵」等复合词短语漏匹配），并返回 `(phrase_role_vec, 下游非R_0结局星列表)`。
+    pub fn phrase_downstream_in_room(
+        &self,
+        phrase: &[String],
+        r0_vocab: &FxHashSet<String>,
+    ) -> Option<([f64; 3], Vec<(String, f64)>)> {
+        if phrase.is_empty() {
+            return None;
+        }
+        // 在短语里至少要有一颗非 R_0 实词星真正落在本房内
+        let anchor_tok = phrase
+            .iter()
+            .rev()
+            .find(|w| !r0_vocab.contains(*w) && self.contains_word(w))
+            .or_else(|| phrase.iter().rev().find(|w| self.contains_word(w)))?;
+        let aid = *self.id_of.get(anchor_tok)?;
+        let plen = phrase.len();
+        let (c, e1) = self.intrinsic_origin_and_axis();
+        let z_p = dot3(&sub3(&self.pos[aid], &c), &e1);
+        let mut matched_any = false;
+        let mut downstream: FxHashMap<String, f64> = FxHashMap::default();
+
+        for (si, raw_s) in self.raw_sents.iter().enumerate() {
+            if raw_s.len() <= plen {
+                continue;
+            }
+            let hit = (0..=(raw_s.len() - plen)).any(|st| raw_s[st..st + plen] == phrase[..]);
+            if !hit {
+                continue;
+            }
+            matched_any = true;
+            // 从对应有效句 `sents[si]` 中提取位于短语之后的下游实词结局（句末属性星）
+            let eff_s = self.sents.get(si).unwrap_or(raw_s);
+            if let Some(tail_w) = eff_s.last() {
+                if !r0_vocab.contains(tail_w)
+                    && parse_rel_token(tail_w).is_none()
+                    && !phrase.contains(tail_w)
+                {
+                    if let Some(&tid) = self.id_of.get(tail_w) {
+                        let z_t = dot3(&sub3(&self.pos[tid], &c), &e1);
+                        let dz = (z_t - z_p).max(0.25);
+                        let entry = downstream.entry(tail_w.clone()).or_insert(0.0);
+                        if dz > *entry {
+                            *entry = dz;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !matched_any || downstream.is_empty() {
+            return None;
+        }
+        let role = self.se3_invariant_role_vec(&self.names[aid])?;
+        let mut out: Vec<(String, f64)> = downstream.into_iter().collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Some((role, out))
+    }
+
+    /// 提炼本房恒定 3 维关系词签名（`SE(3)` 不变拓扑指纹，始终保持 3 维，用于上层关系词与 B1 临时大矩阵对齐排座）。
     pub fn relation_star_3d(&self) -> [f64; 3] {
-        if self.vel.is_empty() {
+        if self.pos.is_empty() {
             return [1.0, 0.0, 0.0];
         }
-        // 取主偶极流向（最活跃星点出射向量之和）归一化成恒定 3 维特征向量
-        let mut acc = [0.0; 3];
-        for v in &self.vel {
-            acc[0] += v[0];
-            acc[1] += v[1];
-            acc[2] += v[2];
+        let (c, e1) = self.intrinsic_origin_and_axis();
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut max_drive = 0.0f64;
+        let mut tails: FxHashSet<&String> = FxHashSet::default();
+        for s in &self.sents {
+            if let Some(t) = s.last() {
+                tails.insert(t);
+            }
         }
-        if norm3(&acc) > 1e-6 {
-            normalize3(acc)
+        for u in 0..self.pos.len() {
+            let z = dot3(&sub3(&self.pos[u], &c), &e1);
+            lo = lo.min(z);
+            hi = hi.max(z);
+            let d = dot3(&self.vel[u], &e1);
+            if d > max_drive {
+                max_drive = d;
+            }
+        }
+        let span = (hi - lo).max(0.0);
+        let conv = if self.sents.is_empty() {
+            0.0
         } else {
-            normalize3(self.pos[0])
-        }
+            self.sents.len() as f64 / tails.len().max(1) as f64
+        };
+        normalize3([span.max(1e-3), max_drive.max(1e-3), conv.max(1e-3)])
     }
 }
 
@@ -1105,4 +1259,726 @@ pub fn discover_generic_templates(rooms: &[GalaxyRoom3D]) -> Vec<GenericTemplate
     }
 
     out
+}
+
+// =========================================================================
+// 关系房内 2 层 3×3 动态 Q/K 坐标操作算子（LocalQkOperator3D）
+// 核心几何直觉：「平时坐标是待发态；映射到作用时，在某个时刻我与它挨着，在另一个时刻我与它保持距离！」
+// - 零 Softmax、零平均稀释、零硬编码开关词；
+// - 仅 6 块 3×3 小矩阵（54 个浮点数）动态挪动工作坐标点 s^(0) -> s^(1) -> s^(2)；
+// - 陌生词/无关实体自动归 0 静默，空上下文 [0,0,0] 恒落在所有后果作用半径 r 之外（严格 0.0 虚空拒答）！
+// =========================================================================
+
+#[inline]
+fn mat3_mul(m: &[[f64; 3]; 3], x: &[f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * x[0] + m[0][1] * x[1] + m[0][2] * x[2],
+        m[1][0] * x[0] + m[1][1] * x[1] + m[1][2] * x[2],
+        m[2][0] * x[0] + m[2][1] * x[1] + m[2][2] * x[2],
+    ]
+}
+
+#[inline]
+fn mat3_t_mul(m: &[[f64; 3]; 3], y: &[f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * y[0] + m[1][0] * y[1] + m[2][0] * y[2],
+        m[0][1] * y[0] + m[1][1] * y[1] + m[2][1] * y[2],
+        m[0][2] * y[0] + m[1][2] * y[1] + m[2][2] * y[2],
+    ]
+}
+
+#[inline]
+fn mat3_outer_add(g: &mut [[f64; 3]; 3], y: &[f64; 3], x: &[f64; 3]) {
+    for r in 0..3 {
+        for c in 0..3 {
+            g[r][c] += y[r] * x[c];
+        }
+    }
+}
+
+#[inline]
+fn clip_mat3(m: &mut [[f64; 3]; 3], max_abs: f64) {
+    for r in 0..3 {
+        for c in 0..3 {
+            m[r][c] = m[r][c].clamp(-max_abs, max_abs);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct QkHead3D {
+    pub word_names: Vec<String>,
+    pub word_id: FxHashMap<String, usize>,
+    /// 待发态 3D 坐标（经留一「去成分找不同」剪枝，非本轴因果决定词自然归 0 静默）
+    pub word_pos: Vec<[f64; 3]>,
+    /// 本头负责的后果子房 `@R_cons` 列表及其 3D 目标星坐标（均保持 ||t_c|| >= 1.65 > action_radius）
+    pub target_rooms: Vec<usize>,
+    pub target_pos: Vec<[f64; 3]>,
+    /// 2 层 3×3 动态 Q/K/V 坐标挪动小矩阵（共 54 个浮点数）
+    pub w_q1: [[f64; 3]; 3],
+    pub w_k1: [[f64; 3]; 3],
+    pub w_v1: [[f64; 3]; 3],
+    pub w_q2: [[f64; 3]; 3],
+    pub w_k2: [[f64; 3]; 3],
+    pub w_v2: [[f64; 3]; 3],
+    pub action_radius: f64,
+    pub train_f1: f64,
+}
+
+impl QkHead3D {
+    /// 前向动态推演：从当前句活跃词的待发态坐标出发，经 2 层 3×3 Q/K 实时挪动本头工作点至 `s2 ∈ R^3`。
+    pub fn forward_state_ids(&self, active_ids: &[usize]) -> [f64; 3] {
+        let m = active_ids.len();
+        if m == 0 {
+            return [0.0; 3];
+        }
+        let mut x0 = Vec::with_capacity(m);
+        let mut q1 = Vec::with_capacity(m);
+        let mut k1 = Vec::with_capacity(m);
+        let mut v1 = Vec::with_capacity(m);
+        for &u in active_ids {
+            let p = self.word_pos[u];
+            x0.push(p);
+            q1.push(mat3_mul(&self.w_q1, &p));
+            k1.push(mat3_mul(&self.w_k1, &p));
+            v1.push(mat3_mul(&self.w_v1, &p));
+        }
+
+        let mut x1 = vec![[0.0f64; 3]; m];
+        let mut s1 = [0.0f64; 3];
+        for a in 0..m {
+            let mut acc = x0[a];
+            for b in 0..m {
+                let z = dot3(&q1[a], &k1[b]);
+                if z > 0.0 {
+                    let g = z.min(2.5);
+                    acc[0] += g * v1[b][0];
+                    acc[1] += g * v1[b][1];
+                    acc[2] += g * v1[b][2];
+                }
+            }
+            x1[a] = acc;
+            s1[0] += acc[0];
+            s1[1] += acc[1];
+            s1[2] += acc[2];
+        }
+
+        let q2 = mat3_mul(&self.w_q2, &s1);
+        let mut s2 = s1;
+        for a in 0..m {
+            let k2 = mat3_mul(&self.w_k2, &x1[a]);
+            let z = dot3(&q2, &k2);
+            if z > 0.0 {
+                let g = z.min(2.5);
+                let v2 = mat3_mul(&self.w_v2, &x1[a]);
+                s2[0] += g * v2[0];
+                s2[1] += g * v2[1];
+                s2[2] += g * v2[2];
+            }
+        }
+        s2
+    }
+
+    pub fn query_head(
+        &self,
+        tokens: &[String],
+        r0_vocab: &FxHashSet<String>,
+    ) -> Option<([f64; 3], Vec<(usize, f64, f64)>)> {
+        let mut active_ids = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut strong_non_r0 = 0usize;
+        for tok in tokens {
+            if let Some(&id) = self.word_id.get(tok) {
+                if seen.insert(id) && norm3(&self.word_pos[id]) > 0.05 {
+                    active_ids.push(id);
+                    if !r0_vocab.contains(tok) && norm3(&self.word_pos[id]) > 0.12 {
+                        strong_non_r0 += 1;
+                    }
+                }
+            }
+        }
+        if active_ids.is_empty() || strong_non_r0 == 0 {
+            return None;
+        }
+        let s2 = self.forward_state_ids(&active_ids);
+        let r = self.action_radius;
+        let mut hits = Vec::new();
+        for (ci, &cons_rid) in self.target_rooms.iter().enumerate() {
+            let d = dist3(&s2, &self.target_pos[ci]);
+            if d < r {
+                let act = (r - d) * (r - d);
+                hits.push((cons_rid, act, d));
+            }
+        }
+        if hits.is_empty() {
+            return None;
+        }
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Some((s2, hits))
+    }
+
+    fn fit_single_head(
+        examples: &[(Vec<String>, Vec<usize>)],
+        target_rooms: Vec<usize>,
+        seed: u64,
+    ) -> Option<Self> {
+        if examples.len() < 6 || target_rooms.len() < 2 {
+            return None;
+        }
+        let mut rng = Rng::new(seed);
+        let mut word_names = Vec::new();
+        let mut word_id: FxHashMap<String, usize> = FxHashMap::default();
+        let mut t_idx: FxHashMap<usize, usize> = FxHashMap::default();
+        for (i, &rid) in target_rooms.iter().enumerate() {
+            t_idx.insert(rid, i);
+        }
+
+        let mut encoded: Vec<(Vec<usize>, Vec<bool>)> = Vec::with_capacity(examples.len());
+        for (prem, cons) in examples {
+            let mut ids = Vec::new();
+            let mut seen = FxHashSet::default();
+            for w in prem {
+                let id = *word_id.entry(w.clone()).or_insert_with(|| {
+                    let nid = word_names.len();
+                    word_names.push(w.clone());
+                    nid
+                });
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+            let mut mask = vec![false; target_rooms.len()];
+            let mut any_t = false;
+            for &cr in cons {
+                if let Some(&ti) = t_idx.get(&cr) {
+                    mask[ti] = true;
+                    any_t = true;
+                }
+            }
+            if !ids.is_empty() && any_t {
+                encoded.push((ids, mask));
+            }
+        }
+        if encoded.len() < 6 {
+            return None;
+        }
+
+        let nw = word_names.len();
+        let nt = target_rooms.len();
+        let mut word_pos = Vec::with_capacity(nw);
+        for _ in 0..nw {
+            word_pos.push([
+                rng.uniform(-0.35, 0.35),
+                rng.uniform(-0.35, 0.35),
+                rng.uniform(-0.35, 0.35),
+            ]);
+        }
+        let mut target_pos = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            let v = normalize3([
+                rng.uniform(-1.0, 1.0),
+                rng.uniform(-1.0, 1.0),
+                rng.uniform(-1.0, 1.0),
+            ]);
+            target_pos.push([v[0] * 2.0, v[1] * 2.0, v[2] * 2.0]);
+        }
+        let mut init_mat = || -> [[f64; 3]; 3] {
+            let mut m = [[0.0; 3]; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    m[r][c] = rng.uniform(-0.35, 0.35);
+                }
+                m[r][r] += 0.25;
+            }
+            m
+        };
+        let mut op = Self {
+            word_names,
+            word_id,
+            word_pos,
+            target_rooms,
+            target_pos,
+            w_q1: init_mat(),
+            w_k1: init_mat(),
+            w_v1: init_mat(),
+            w_q2: init_mat(),
+            w_k2: init_mat(),
+            w_v2: init_mat(),
+            action_radius: 1.25,
+            train_f1: 0.0,
+        };
+
+        let r_pos = 0.70f64;
+        let r_sep = 1.85f64;
+        let r_vac = 1.65f64;
+        let inv_n = 1.0 / (encoded.len() as f64);
+        let mut locked_zero = vec![false; nw];
+
+        let run_phase = |op: &mut Self, locked: &[bool], steps: usize, lr_init: f64, l1_w: f64| {
+            for step in 0..steps {
+                let lr = lr_init * (1.0 - 0.55 * (step as f64 / steps.max(1) as f64));
+                let mut g_wp = vec![[0.0f64; 3]; nw];
+                let mut g_tp = vec![[0.0f64; 3]; nt];
+                let mut g_wq1 = [[0.0f64; 3]; 3];
+                let mut g_wk1 = [[0.0f64; 3]; 3];
+                let mut g_wv1 = [[0.0f64; 3]; 3];
+                let mut g_wq2 = [[0.0f64; 3]; 3];
+                let mut g_wk2 = [[0.0f64; 3]; 3];
+                let mut g_wv2 = [[0.0f64; 3]; 3];
+
+                for (active_ids, mask) in &encoded {
+                    let m = active_ids.len();
+                    let mut x0 = Vec::with_capacity(m);
+                    let mut q1 = Vec::with_capacity(m);
+                    let mut k1 = Vec::with_capacity(m);
+                    let mut v1 = Vec::with_capacity(m);
+                    for &u in active_ids {
+                        let p = op.word_pos[u];
+                        x0.push(p);
+                        q1.push(mat3_mul(&op.w_q1, &p));
+                        k1.push(mat3_mul(&op.w_k1, &p));
+                        v1.push(mat3_mul(&op.w_v1, &p));
+                    }
+
+                    let mut z1 = vec![vec![0.0f64; m]; m];
+                    let mut g1 = vec![vec![0.0f64; m]; m];
+                    let mut x1 = vec![[0.0f64; 3]; m];
+                    let mut s1 = [0.0f64; 3];
+                    for a in 0..m {
+                        let mut acc = x0[a];
+                        for b in 0..m {
+                            let z = dot3(&q1[a], &k1[b]);
+                            z1[a][b] = z;
+                            if z > 0.0 {
+                                let g = z.min(2.5);
+                                g1[a][b] = g;
+                                acc[0] += g * v1[b][0];
+                                acc[1] += g * v1[b][1];
+                                acc[2] += g * v1[b][2];
+                            }
+                        }
+                        x1[a] = acc;
+                        s1[0] += acc[0];
+                        s1[1] += acc[1];
+                        s1[2] += acc[2];
+                    }
+
+                    let q2 = mat3_mul(&op.w_q2, &s1);
+                    let mut k2 = Vec::with_capacity(m);
+                    let mut v2 = Vec::with_capacity(m);
+                    let mut z2 = Vec::with_capacity(m);
+                    let mut g2 = Vec::with_capacity(m);
+                    let mut s2 = s1;
+                    for a in 0..m {
+                        let ka = mat3_mul(&op.w_k2, &x1[a]);
+                        let va = mat3_mul(&op.w_v2, &x1[a]);
+                        let z = dot3(&q2, &ka);
+                        let g = if z > 0.0 { z.min(2.5) } else { 0.0 };
+                        k2.push(ka);
+                        v2.push(va);
+                        z2.push(z);
+                        g2.push(g);
+                        if g > 0.0 {
+                            s2[0] += g * va[0];
+                            s2[1] += g * va[1];
+                            s2[2] += g * va[2];
+                        }
+                    }
+
+                    let mut ds2 = [0.0f64; 3];
+                    for ci in 0..nt {
+                        let tc = op.target_pos[ci];
+                        let diff = sub3(&s2, &tc);
+                        let d = norm3(&diff);
+                        if mask[ci] {
+                            if d > r_pos {
+                                let inv = if d > 1e-6 { 1.0 / d } else { 1.0 };
+                                let coeff = 2.6 * (d - r_pos) * inv;
+                                for k in 0..3 {
+                                    ds2[k] += coeff * diff[k];
+                                    g_tp[ci][k] -= coeff * diff[k];
+                                }
+                            }
+                        } else if d < r_sep {
+                            let inv = if d > 1e-6 { 1.0 / d } else { 1.0 };
+                            let coeff = -4.4 * (r_sep - d) * inv;
+                            for k in 0..3 {
+                                ds2[k] += coeff * diff[k];
+                                g_tp[ci][k] -= coeff * diff[k];
+                            }
+                        }
+                    }
+
+                    let mut ds1 = ds2;
+                    let mut dq2 = [0.0f64; 3];
+                    let mut dx1 = vec![[0.0f64; 3]; m];
+                    for a in 0..m {
+                        let ga = g2[a];
+                        if ga > 0.0 {
+                            let dv2 = [ga * ds2[0], ga * ds2[1], ga * ds2[2]];
+                            mat3_outer_add(&mut g_wv2, &dv2, &x1[a]);
+                            let dx_from_v2 = mat3_t_mul(&op.w_v2, &dv2);
+                            for k in 0..3 {
+                                dx1[a][k] += dx_from_v2[k];
+                            }
+                            if z2[a] < 2.5 {
+                                let dg = dot3(&ds2, &v2[a]);
+                                let dk2 = [dg * q2[0], dg * q2[1], dg * q2[2]];
+                                for k in 0..3 {
+                                    dq2[k] += dg * k2[a][k];
+                                }
+                                mat3_outer_add(&mut g_wk2, &dk2, &x1[a]);
+                                let dx_from_k2 = mat3_t_mul(&op.w_k2, &dk2);
+                                for k in 0..3 {
+                                    dx1[a][k] += dx_from_k2[k];
+                                }
+                            }
+                        }
+                    }
+                    mat3_outer_add(&mut g_wq2, &dq2, &s1);
+                    let ds1_from_q2 = mat3_t_mul(&op.w_q2, &dq2);
+                    for k in 0..3 {
+                        ds1[k] += ds1_from_q2[k];
+                    }
+                    for a in 0..m {
+                        for k in 0..3 {
+                            dx1[a][k] += ds1[k];
+                        }
+                    }
+
+                    let dx0 = dx1.clone();
+                    let mut dq1 = vec![[0.0f64; 3]; m];
+                    let mut dk1 = vec![[0.0f64; 3]; m];
+                    let mut dv1 = vec![[0.0f64; 3]; m];
+                    for a in 0..m {
+                        for b in 0..m {
+                            let gab = g1[a][b];
+                            if gab > 0.0 {
+                                for k in 0..3 {
+                                    dv1[b][k] += gab * dx1[a][k];
+                                }
+                                if z1[a][b] < 2.5 {
+                                    let dg = dot3(&dx1[a], &v1[b]);
+                                    for k in 0..3 {
+                                        dq1[a][k] += dg * k1[b][k];
+                                        dk1[b][k] += dg * q1[a][k];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for a in 0..m {
+                        mat3_outer_add(&mut g_wq1, &dq1[a], &x0[a]);
+                        mat3_outer_add(&mut g_wk1, &dk1[a], &x0[a]);
+                        mat3_outer_add(&mut g_wv1, &dv1[a], &x0[a]);
+                        let d_q = mat3_t_mul(&op.w_q1, &dq1[a]);
+                        let d_k = mat3_t_mul(&op.w_k1, &dk1[a]);
+                        let d_v = mat3_t_mul(&op.w_v1, &dv1[a]);
+                        let uid = active_ids[a];
+                        for k in 0..3 {
+                            g_wp[uid][k] += dx0[a][k] + d_q[k] + d_k[k] + d_v[k];
+                        }
+                    }
+                }
+
+                for ci in 0..nt {
+                    let d0 = norm3(&op.target_pos[ci]);
+                    if d0 < r_vac {
+                        let inv = if d0 > 1e-6 { 1.0 / d0 } else { 1.0 };
+                        let coeff = -3.0 * (r_vac - d0) * inv;
+                        for k in 0..3 {
+                            g_tp[ci][k] += coeff * op.target_pos[ci][k];
+                        }
+                    }
+                }
+
+                for u in 0..nw {
+                    if locked[u] {
+                        op.word_pos[u] = [0.0; 3];
+                        continue;
+                    }
+                    for k in 0..3 {
+                        g_wp[u][k] *= inv_n;
+                    }
+                    let nu = norm3(&op.word_pos[u]);
+                    if nu > 1e-4 {
+                        for k in 0..3 {
+                            g_wp[u][k] += l1_w * op.word_pos[u][k] / nu;
+                        }
+                    }
+                    let g = clip3(g_wp[u], 4.0);
+                    for k in 0..3 {
+                        op.word_pos[u][k] -= lr * g[k];
+                    }
+                    op.word_pos[u] = clip3(op.word_pos[u], 2.2);
+                }
+                for ci in 0..nt {
+                    for k in 0..3 {
+                        g_tp[ci][k] *= inv_n;
+                    }
+                    let g = clip3(g_tp[ci], 4.0);
+                    for k in 0..3 {
+                        op.target_pos[ci][k] -= lr * g[k];
+                    }
+                    op.target_pos[ci] = clip3(op.target_pos[ci], 3.5);
+                }
+                let update_mat = |w: &mut [[f64; 3]; 3], g: &[[f64; 3]; 3]| {
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            let g_sc = g[r][c] * inv_n + 0.015 * w[r][c];
+                            w[r][c] -= lr * g_sc.clamp(-4.0, 4.0);
+                        }
+                    }
+                    clip_mat3(w, 1.8);
+                };
+                update_mat(&mut op.w_q1, &g_wq1);
+                update_mat(&mut op.w_k1, &g_wk1);
+                update_mat(&mut op.w_v1, &g_wv1);
+                update_mat(&mut op.w_q2, &g_wq2);
+                update_mat(&mut op.w_k2, &g_wk2);
+                update_mat(&mut op.w_v2, &g_wv2);
+            }
+        };
+
+        let eval_f1 = |op: &Self| -> f64 {
+            let mut tp = 0usize;
+            let mut fp = 0usize;
+            let mut fn_ = 0usize;
+            for (active_ids, mask) in &encoded {
+                let s2 = op.forward_state_ids(active_ids);
+                for ci in 0..nt {
+                    let pred = dist3(&s2, &op.target_pos[ci]) < op.action_radius;
+                    match (pred, mask[ci]) {
+                        (true, true) => tp += 1,
+                        (true, false) => fp += 1,
+                        (false, true) => fn_ += 1,
+                        (false, false) => {}
+                    }
+                }
+            }
+            if 2 * tp + fp + fn_ > 0 {
+                (2 * tp) as f64 / (2 * tp + fp + fn_) as f64
+            } else {
+                0.0
+            }
+        };
+
+        run_phase(&mut op, &locked_zero, 380, 0.14, 0.015);
+        let base_f1 = eval_f1(&op);
+        let mut order: Vec<usize> = (0..nw).collect();
+        order.sort_by(|&a, &b| norm3(&op.word_pos[a]).total_cmp(&norm3(&op.word_pos[b])));
+        for u in order {
+            let backup = op.word_pos[u];
+            op.word_pos[u] = [0.0; 3];
+            let f1_without = eval_f1(&op);
+            if f1_without + 0.002 >= base_f1 {
+                locked_zero[u] = true;
+            } else {
+                op.word_pos[u] = backup;
+            }
+        }
+        run_phase(&mut op, &locked_zero, 200, 0.09, 0.004);
+        op.train_f1 = eval_f1(&op);
+        Some(op)
+    }
+}
+
+/// 按需生长的多头 3×3 动态 Q/K 算子组（起步永远 1 对 Q/K；仅当单头留有残余误差时，
+/// 自动按后果互斥图发现正交因果轴并横向长出第 2~4 对独立 3×3 Q/K 头，绝不做多头求平均！）。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct LocalQkOperator3D {
+    pub heads: Vec<QkHead3D>,
+    pub target_rooms: Vec<usize>,
+    pub terminal_stars: FxHashSet<String>,
+    pub train_f1: f64,
+}
+
+impl LocalQkOperator3D {
+    pub fn head_count(&self) -> usize {
+        self.heads.len()
+    }
+
+    /// 跨多头独立推演并汇聚全部落入各自作用半径 `r` 内的真后果（零跨头平均稀释、零硬编码）。
+    pub fn query_dynamic(
+        &self,
+        tokens: &[String],
+        r0_vocab: &FxHashSet<String>,
+    ) -> Option<([f64; 3], Vec<(usize, f64, f64)>)> {
+        if tokens.len() < 2 {
+            return None;
+        }
+        let last_tok = tokens.last()?;
+        if !self.terminal_stars.contains(last_tok) {
+            return None;
+        }
+        let mut best_s2 = [0.0; 3];
+        let mut best_act = -1.0f64;
+        let mut merged: FxHashMap<usize, (f64, f64)> = FxHashMap::default();
+        for head in &self.heads {
+            if let Some((s2, hits)) = head.query_head(tokens, r0_vocab) {
+                for (cid, act, dist) in hits {
+                    if act > best_act {
+                        best_act = act;
+                        best_s2 = s2;
+                    }
+                    let replace = merged
+                        .get(&cid)
+                        .map(|&(old_a, _)| act > old_a)
+                        .unwrap_or(true);
+                    if replace {
+                        merged.insert(cid, (act, dist));
+                    }
+                }
+            }
+        }
+        if merged.is_empty() {
+            return None;
+        }
+        let mut out: Vec<(usize, f64, f64)> = merged
+            .into_iter()
+            .map(|(cid, (a, d))| (cid, a, d))
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Some((best_s2, out))
+    }
+
+    /// 端到端按需生长训练：先试 1 对 3×3 Q/K；若 `f1 < 0.995` 则自动检测后果互斥正交轴并长出独立多头 3×3 Q/K！
+    pub fn fit_from_examples(
+        examples: &[(Vec<String>, Vec<usize>)],
+        target_rooms: Vec<usize>,
+        seed: u64,
+    ) -> Option<Self> {
+        if examples.len() < 6 || target_rooms.len() < 2 {
+            return None;
+        }
+        let mut terminal_stars: FxHashSet<String> = FxHashSet::default();
+        for (prem, _) in examples {
+            if let Some(last) = prem.last() {
+                terminal_stars.insert(last.clone());
+            }
+        }
+
+        // 1. 先试单对 3×3 Q/K（简单关系房绝不浪费多余头！）
+        let head0 = QkHead3D::fit_single_head(examples, target_rooms.clone(), seed)?;
+        let mut best_heads = vec![head0.clone()];
+        let mut best_f1 = head0.train_f1;
+
+        // 2. 若单对 Q/K 仍留有残余误差（f1 < 0.995），从训练样本共现图自动发现互斥正交因果轴（如「仪式轴」vs「名册轴」）并按需生长独立 3×3 Q/K 头！
+        if best_f1 < 0.995 && target_rooms.len() >= 4 {
+            let nt = target_rooms.len();
+            let mut t_idx: FxHashMap<usize, usize> = FxHashMap::default();
+            for (i, &rid) in target_rooms.iter().enumerate() {
+                t_idx.insert(rid, i);
+            }
+            let mut cooccur = vec![vec![0usize; nt]; nt];
+            for (_, cons) in examples {
+                let idxs: Vec<usize> = cons
+                    .iter()
+                    .filter_map(|c| t_idx.get(c).copied())
+                    .collect();
+                for &a in &idxs {
+                    for &b in &idxs {
+                        cooccur[a][b] += 1;
+                    }
+                }
+            }
+            // 按互斥边（cooccur[a][b] == 0）贪心切分极大互斥团（每个团 = 1 条独立正交因果轴）
+            let mut unassigned: Vec<usize> = (0..nt).collect();
+            let mut cliques: Vec<Vec<usize>> = Vec::new();
+            while !unassigned.is_empty() && cliques.len() < 4 {
+                // 选当前在剩余节点中互斥度最高的点作种子
+                let seed_node = *unassigned
+                    .iter()
+                    .max_by_key(|&&u| {
+                        unassigned
+                            .iter()
+                            .filter(|&&v| v != u && cooccur[u][v] == 0)
+                            .count()
+                    })
+                    .unwrap();
+                let mut clique = vec![seed_node];
+                for &v in &unassigned {
+                    if v != seed_node && clique.iter().all(|&c| cooccur[c][v] == 0) {
+                        clique.push(v);
+                    }
+                }
+                unassigned.retain(|u| !clique.contains(u));
+                cliques.push(clique);
+            }
+            // 仅当真正拆出 >= 2 条各含 >= 2 目标的正交互斥轴时，分别独立长出 3×3 Q/K 头
+            if cliques.len() >= 2 && cliques.iter().all(|c| c.len() >= 2) {
+                let mut grown_heads = Vec::new();
+                for (hi, clq) in cliques.iter().enumerate() {
+                    let sub_targets: Vec<usize> = clq.iter().map(|&i| target_rooms[i]).collect();
+                    let hseed = seed.wrapping_add((hi as u64 + 1) * 313);
+                    if let Some(h) = QkHead3D::fit_single_head(examples, sub_targets, hseed) {
+                        grown_heads.push(h);
+                    }
+                }
+                if grown_heads.len() == cliques.len() {
+                    // 核算多头联合 F1（零平均，各头独立产出各自轴的命中集合）
+                    let mut tp = 0usize;
+                    let mut fp = 0usize;
+                    let mut fn_ = 0usize;
+                    for (prem, cons) in examples {
+                        let mut pred_set: FxHashSet<usize> = FxHashSet::default();
+                        for h in &grown_heads {
+                            let mut aids = Vec::new();
+                            let mut seen = FxHashSet::default();
+                            for w in prem {
+                                if let Some(&id) = h.word_id.get(w) {
+                                    if seen.insert(id) && norm3(&h.word_pos[id]) > 0.05 {
+                                        aids.push(id);
+                                    }
+                                }
+                            }
+                            if !aids.is_empty() {
+                                let s2 = h.forward_state_ids(&aids);
+                                for (ci, &crid) in h.target_rooms.iter().enumerate() {
+                                    if dist3(&s2, &h.target_pos[ci]) < h.action_radius {
+                                        pred_set.insert(crid);
+                                    }
+                                }
+                            }
+                        }
+                        let true_set: FxHashSet<usize> = cons
+                            .iter()
+                            .copied()
+                            .filter(|c| t_idx.contains_key(c))
+                            .collect();
+                        for &tr in &target_rooms {
+                            match (pred_set.contains(&tr), true_set.contains(&tr)) {
+                                (true, true) => tp += 1,
+                                (true, false) => fp += 1,
+                                (false, true) => fn_ += 1,
+                                (false, false) => {}
+                            }
+                        }
+                    }
+                    let multi_f1 = if 2 * tp + fp + fn_ > 0 {
+                        (2 * tp) as f64 / (2 * tp + fp + fn_) as f64
+                    } else {
+                        0.0
+                    };
+                    if multi_f1 > best_f1 {
+                        best_f1 = multi_f1;
+                        best_heads = grown_heads;
+                    }
+                }
+            }
+        }
+
+        if best_f1 >= 0.85 {
+            Some(Self {
+                heads: best_heads,
+                target_rooms,
+                terminal_stars,
+                train_f1: best_f1,
+            })
+        } else {
+            None
+        }
+    }
 }
