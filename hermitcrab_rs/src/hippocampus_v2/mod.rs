@@ -385,6 +385,88 @@ impl HippocampusV2 {
         (tokens, cuts)
     }
 
+    /// 候选分词生成器（供关系层推理逻辑反推最佳切分！零硬编码、零偷看关系房）：
+    /// - 候选 0 恒为 `segment_text` 的主切分；
+    /// - 找出最不确定的少数非标点字符边界（优先「64 维神经头与无监督自举器意见分歧的边界」，再按 `|p - 0.5|` 最小排序，最多取 3 处）；
+    /// - 枚举至多 `max_cands` 组（如 `<= 8` 组）边界翻转候选，交给关系层用自身 3D 推理逻辑择优（谁能点亮闭环就听谁的！）。
+    pub fn segment_candidates(&self, sentence: &str, max_cands: usize) -> Vec<Vec<String>> {
+        let trimmed = sentence.trim();
+        let chars: Vec<char> = trimmed.chars().collect();
+        let n = chars.len();
+        if n == 0 || max_cands == 0 {
+            return Vec::new();
+        }
+        let (base_toks, base_cuts) = self.segment_text(trimmed);
+        if n == 1 || max_cands == 1 {
+            return vec![base_toks];
+        }
+        let (_, _, probs) = self.encoder.segment_with_cuts(trimmed, self.cfg.cut_threshold);
+        let boot_cuts = self
+            .bootstrapper
+            .as_ref()
+            .map(|b| b.segment_with_cuts(trimmed).1);
+
+        // 对全部非标点边界按不确定度打分：神经头与自举器分歧最优先，其次按 |p - 0.5| 最小排序
+        let mut ambig: Vec<(usize, bool, f64)> = Vec::new();
+        for t in 0..(n - 1) {
+            if is_boundary_punct(chars[t]) || is_boundary_punct(chars[t + 1]) {
+                continue;
+            }
+            let disagree = boot_cuts
+                .as_ref()
+                .map(|bc| bc[t] != base_cuts[t])
+                .unwrap_or(false);
+            let margin = (probs[t] - 0.5).abs();
+            ambig.push((t, disagree, margin));
+        }
+        ambig.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let flip_pos: Vec<usize> = ambig.into_iter().take(3).map(|x| x.0).collect();
+        let k = flip_pos.len();
+        if k == 0 {
+            return vec![base_toks];
+        }
+
+        let decode_cuts = |cuts: &[bool]| -> Vec<String> {
+            let mut toks = Vec::new();
+            let mut start = 0usize;
+            for t in 0..(n - 1) {
+                if cuts[t] {
+                    toks.push(chars[start..=t].iter().collect());
+                    start = t + 1;
+                }
+            }
+            toks.push(chars[start..n].iter().collect());
+            toks
+        };
+
+        // 按翻转位数从少到多枚举（0 位 = 主切分，1 位 = 单边界消歧，2~3 位 = 联合消歧）
+        let mut masks: Vec<usize> = (0..(1usize << k)).collect();
+        masks.sort_by_key(|m| (m.count_ones(), *m));
+
+        let mut out: Vec<Vec<String>> = Vec::with_capacity(max_cands.min(masks.len()));
+        for mask in masks {
+            if out.len() >= max_cands {
+                break;
+            }
+            let mut cuts = base_cuts.clone();
+            for bit in 0..k {
+                if (mask & (1usize << bit)) != 0 {
+                    let pos = flip_pos[bit];
+                    cuts[pos] = !cuts[pos];
+                }
+            }
+            let toks = decode_cuts(&cuts);
+            if !out.contains(&toks) {
+                out.push(toks);
+            }
+        }
+        out
+    }
+
     /// 零遗忘增量追加背诵新句（仅写入稀疏精确死记库并增量观测开放词表统计，不改写编码器已有权重）。
     pub fn memorize_new_sentence(&mut self, sentence: &str) -> usize {
         let trimmed = sentence.trim();

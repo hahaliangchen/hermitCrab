@@ -387,6 +387,189 @@ impl HermitCrabModel {
                 self.r0_sponge_vocab.insert(w.clone());
             }
         }
+        self.apply_r0_inference_necessity_gate();
+    }
+
+    /// 用寄居蟹自己的 3D 星座推理逻辑做留一去成分因果必要性检验（零硬编码百分比阈值！）：
+    /// 对词 `w` 在其出现房间（最多均匀抽样 `max_rooms` 间）里直接执行两项自身推理检验：
+    /// 1. **房内 3D 偶极推理留一消融**：对比 `rm.query_words(prefix)`（含 `w`）与 `rm.query_words(prefix \ {w})`（拿掉 `w`），
+    ///    若 `w` 本身就是被预测尾词，或拿掉 `w` 后 Top-1 推理结果发生翻转/失效 → `essential += 1`；若拿掉 `w` 后推理结果丝毫不变 → `redundant += 1`；
+    /// 2. **因果矛盾留一检验（覆盖已进 `R_0` 的词）**：在 `raw_sents` 上拿掉 `w`，若导致两条不同结局句撞成同一前缀（如「小明不开心→哭」拿掉「不」撞上「小明开心→笑」）→ `collisions += 1, essential += 1`；
+    ///    若 `w` 已不在 `rm.sents` 中且该房仍零矛盾通过 `full_recall_ok()` → `redundant += 1`。
+    /// 返回 `(essential_cnt, redundant_cnt, collision_cnt)`。
+    pub fn eval_word_inference_redundancy(
+        &self,
+        w: &str,
+        max_rooms: usize,
+    ) -> (usize, usize, usize) {
+        let cap = max_rooms.max(8);
+        let mut rids: Vec<usize> = Vec::new();
+        for rm in &self.rooms {
+            if rm.kind != RoomKind::ObjectiveOnly {
+                continue;
+            }
+            let has_w = rm.contains_word(w)
+                || rm
+                    .raw_sents
+                    .iter()
+                    .any(|rs| rs.iter().any(|tok| tok == w));
+            if has_w {
+                rids.push(rm.id);
+            }
+        }
+        if rids.is_empty() {
+            return (0, 0, 0);
+        }
+        let sampled: Vec<usize> = if rids.len() <= cap {
+            rids
+        } else {
+            let n = rids.len();
+            (0..cap).map(|i| rids[(i * n) / cap]).collect()
+        };
+
+        let mut essential = 0usize;
+        let mut redundant = 0usize;
+        let mut collisions = 0usize;
+
+        for rid in sampled {
+            let rm = &self.rooms[rid];
+            // A. 先检查 raw_sents 留一是否引发前缀-尾词因果矛盾（如拿掉「不」导致正反句撞车！）
+            let mut ablated_map: FxHashMap<Vec<&str>, FxHashSet<&str>> = FxHashMap::default();
+            let mut raw_had_w_any = false;
+            let mut raw_had_w_mid = false;
+            for rs in &rm.raw_sents {
+                let content: Vec<&str> = rs
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| parse_rel_token(s).is_none())
+                    .collect();
+                if content.len() < 2 {
+                    continue;
+                }
+                let tail = *content.last().unwrap();
+                let pref = &content[..content.len() - 1];
+                if tail == w || pref.contains(&w) {
+                    raw_had_w_any = true;
+                }
+                if pref.contains(&w) {
+                    raw_had_w_mid = true;
+                }
+                let ablated: Vec<&str> = pref.iter().copied().filter(|&t| t != w).collect();
+                ablated_map.entry(ablated).or_default().insert(tail);
+            }
+            let mut room_collided = false;
+            if raw_had_w_mid {
+                for (abl_pref, tails) in &ablated_map {
+                    if tails.len() >= 2 {
+                        // 确认原始未去 w 前并不冲突，说明正是拿掉 w 才引发了因果矛盾！
+                        let orig_ok = rm.raw_sents.iter().any(|rs| {
+                            let content: Vec<&str> = rs
+                                .iter()
+                                .map(|s| s.as_str())
+                                .filter(|s| parse_rel_token(s).is_none())
+                                .collect();
+                            if content.len() < 2 {
+                                return false;
+                            }
+                            let pref = &content[..content.len() - 1];
+                            let abl: Vec<&str> =
+                                pref.iter().copied().filter(|&t| t != w).collect();
+                            &abl == abl_pref && pref.contains(&w)
+                        });
+                        if orig_ok {
+                            collisions += 1;
+                            essential += 1;
+                            room_collided = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // B. 再直接跑本房 3D 星座落点推理留一消融（`query_local_ids(pref)` vs `query_local_ids(pref \ {w})`）：
+            //    直接看拿掉 `w` 后本房 3D 预测落点 Top-1 是否仍精准命中同一目标词 `target`（绝不因跳过中间链步误判）！
+            if rm.contains_word(w) {
+                for s in &rm.sents {
+                    if s.len() < 2 || !s.iter().any(|t| t == w) {
+                        continue;
+                    }
+                    let target = s.last().unwrap();
+                    if target == w {
+                        essential += 1;
+                        continue;
+                    }
+                    let Some(&tid) = rm.id_of.get(target) else {
+                        continue;
+                    };
+                    let pref_ids: Vec<usize> = s[..s.len() - 1]
+                        .iter()
+                        .filter_map(|t| rm.id_of.get(t).copied())
+                        .collect();
+                    if pref_ids.len() + 1 != s.len() {
+                        continue;
+                    }
+                    let hits_with = rm.query_local_ids(&pref_ids);
+                    if hits_with.first().map(|h| h.0) != Some(tid) {
+                        continue;
+                    }
+                    let Some(&wid) = rm.id_of.get(w) else {
+                        continue;
+                    };
+                    let pref_without: Vec<usize> = pref_ids
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != wid)
+                        .collect();
+                    if pref_without.is_empty() {
+                        essential += 1;
+                        continue;
+                    }
+                    let hits_without = rm.query_local_ids(&pref_without);
+                    if hits_without.first().map(|h| h.0) == Some(tid) {
+                        redundant += 1;
+                    } else {
+                        essential += 1;
+                    }
+                }
+            } else if raw_had_w_any && !room_collided {
+                // `w` 已被剥离于本房 `sents` 之外（含句尾语气助词如「了」），且拿掉后零矛盾、本房 3D 推理仍全句召回完好 → 实证冗余！
+                if rm.full_recall_ok() {
+                    redundant += 1;
+                } else {
+                    essential += 1;
+                }
+            }
+        }
+
+        (essential, redundant, collisions)
+    }
+
+    /// 用自身推理留一逻辑裁决 `R_0` 虚词门控（彻底取消硬编码百分比如 `14%`！）：
+    /// 仅对已过频度与窗口持续性的十余个候选词直接跑 `eval_word_inference_redundancy`：
+    /// 只要拿掉该词会引发因果矛盾（`collisions > 0`），或在自身 3D 推理中「必要次数 >= 冗余次数」（`essential >= redundant`），
+    /// 立刻由推理逻辑保住为实词（请出 `R_0`）；仅对「零矛盾且冗余严格压倒必要」的真惰性虚词留驻 `R_0`！对所有房间严格 `0-bit` 不动。
+    fn apply_r0_inference_necessity_gate(&mut self) {
+        if !self.cfg.use_r0_sponge
+            || self.r0_completed_windows < 8
+            || self.rooms.len() < 200
+            || self.r0_sponge_vocab.is_empty()
+        {
+            return;
+        }
+        let cands: Vec<String> = self.r0_sponge_vocab.iter().cloned().collect();
+        let mut to_remove: Vec<String> = Vec::new();
+        for w in &cands {
+            let (essential, redundant, collisions) = self.eval_word_inference_redundancy(w, 64);
+            if essential + redundant == 0 {
+                continue;
+            }
+            if collisions > 0 || essential >= redundant {
+                to_remove.push(w.clone());
+            }
+        }
+        for w in to_remove {
+            self.r0_sponge_vocab.remove(&w);
+        }
     }
 
     /// 实时组合泛化监控（「时刻查看是否有一些词，跟谁都可以组合，那它大概率是虚词」）：
@@ -724,6 +907,7 @@ impl HermitCrabModel {
                 report.ingested_sentences += 1;
             }
         }
+        self.apply_r0_inference_necessity_gate();
         report.total_rooms = self.rooms.len();
         report
     }
@@ -869,6 +1053,7 @@ impl HermitCrabModel {
                 }
             }
         }
+        self.apply_r0_inference_necessity_gate();
         report.total_rooms = self.rooms.len();
         report
     }
@@ -2424,63 +2609,105 @@ impl HermitCrabModel {
         }
     }
 
-    /// 字符级零漂移截断前缀重对齐（仅在双向分词头因截断尾词导致某 1 处切界抖动，如 `["权","力"]` vs `["权力"]` 时启用）：
-    /// 仅检索最稀疏非 `R_0` 实词倒排命中的极少数候选房，要求逐字拼接 `raw_sent[..k].concat() == query_chars` 100% 严格一致，
-    /// 绝不放过任何异字盲考句，且对齐后仍完整走 3D 星座偶极物理查询！
-    fn realign_truncated_prefix_to_room(&self, tokens: &[String]) -> Option<Vec<String>> {
-        if tokens.len() < 2 {
-            return None;
-        }
-        let query_chars: String = tokens.concat();
-        if query_chars.chars().count() < 4 {
-            return None;
-        }
-        // 取最稀疏非 R_0 实词作为 O(1) 倒排种子（通常仅命中 1~5 间房！）
-        let mut seed_rooms: Option<&Vec<usize>> = None;
-        for w in tokens {
-            if self.r0_sponge_vocab.contains(w) {
+    /// 基于关系层自身已学星点词图（`word_to_rooms ∪ r0_sponge_vocab`）的最小词数维特比网格切分（零外挂词典、零偷看原句）：
+    /// 将待查短句按标点切段，在每段上用关系层自己学到的星点词做最短路径切分，专解「南京市/长江大桥」vs「南京/市长/江大桥」
+    /// 及截断前缀双字词切界抖动（如 `["权","力"] -> ["权力"]`），随后交由 3D 星座推理逻辑亲自验真！
+    fn relation_lattice_segmentation(&self, text: &str) -> Option<Vec<String>> {
+        let mut all_toks: Vec<String> = Vec::new();
+        for seg in text.split(|c: char| {
+            matches!(
+                c,
+                '。' | '，' | '、' | '；' | '：' | '！' | '？' | '“' | '”' | ',' | '.' | ';'
+                    | ':' | '!' | '?' | '"' | '\'' | ' ' | '\t' | '\n' | '\r'
+            )
+        }) {
+            let chars: Vec<char> = seg.chars().collect();
+            let n = chars.len();
+            if n == 0 {
                 continue;
             }
-            if let Some(rids) = self.word_to_rooms.get(w) {
-                if !rids.is_empty()
-                    && seed_rooms.map(|s| rids.len() < s.len()).unwrap_or(true)
-                {
-                    seed_rooms = Some(rids);
+            // dp[i] = (到达 i 的最佳罚分, 前驱下标)；优先走已学多字关系星点（长词更优），未知单字仅作兜底
+            let mut dp: Vec<(i32, usize)> = vec![(i32::MAX / 4, 0); n + 1];
+            dp[0] = (0, 0);
+            for i in 0..n {
+                if dp[i].0 >= i32::MAX / 8 {
+                    continue;
                 }
-            }
-        }
-        let rids = seed_rooms?;
-        for &rid in rids {
-            let rm = &self.rooms[rid];
-            if rm.kind != RoomKind::ObjectiveOnly && rm.kind != RoomKind::Mixed {
-                continue;
-            }
-            for rs in &rm.raw_sents {
-                let mut acc = String::new();
-                let mut k = 0usize;
-                for tok in rs {
-                    if parse_rel_token(tok).is_some() {
-                        break;
+                let max_len = (n - i).min(6);
+                for len in 1..=max_len {
+                    let sub: String = chars[i..i + len].iter().collect();
+                    let known_room_star = self.word_to_rooms.contains_key(&sub);
+                    let known_r0 = self.r0_sponge_vocab.contains(&sub);
+                    let step_cost = if known_room_star {
+                        if len >= 2 { 1 } else { 3 }
+                    } else if known_r0 {
+                        2
+                    } else if len == 1 {
+                        6
+                    } else {
+                        continue;
+                    };
+                    let cand = dp[i].0 + step_cost;
+                    if cand < dp[i + len].0 {
+                        dp[i + len] = (cand, i);
                     }
-                    acc.push_str(tok);
-                    k += 1;
-                    if acc.len() >= query_chars.len() {
-                        break;
-                    }
-                }
-                if acc == query_chars && k < rs.len() && rs[..k] != *tokens {
-                    return Some(rs[..k].to_vec());
                 }
             }
+            let mut seg_toks = Vec::new();
+            let mut cur = n;
+            while cur > 0 {
+                let prev = dp[cur].1;
+                if prev >= cur {
+                    break;
+                }
+                seg_toks.push(chars[prev..cur].iter().collect());
+                cur = prev;
+            }
+            seg_toks.reverse();
+            all_toks.extend(seg_toks);
         }
-        None
+        if all_toks.is_empty() {
+            None
+        } else {
+            Some(all_toks)
+        }
     }
 
-    /// 正式 6 步闭环推理入口（完全对齐 `HERMITCRAB_MODEL_DESIGN.md` 第四节）：
-    /// 1. 只读海马体精准分词；
+    /// 融合「海马体不确定边界候选切分」与「关系层自身星点网格切分」，交给关系层自身推理逻辑反推最佳分词！
+    pub fn tokenize_content_candidates(&self, text: &str, max_cands: usize) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for raw_cand in self.hippocampus.segment_candidates(text, max_cands) {
+            let cleaned: Vec<String> = raw_cand
+                .into_iter()
+                .filter(|t| {
+                    !t.is_empty()
+                        && !matches!(
+                            t.as_str(),
+                            "。" | "，" | "、" | "；" | "：" | "！" | "？" | "“" | "”"
+                                | "," | "." | ";" | ":" | "!" | "?" | "\"" | "'"
+                        )
+                })
+                .collect();
+            if !cleaned.is_empty() && !out.contains(&cleaned) {
+                out.push(cleaned);
+            }
+        }
+        if let Some(lat) = self.relation_lattice_segmentation(text) {
+            if !out.contains(&lat) {
+                // 放到主切分之后的首位，供推理逻辑第一时间验证！
+                let pos = 1.min(out.len());
+                out.insert(pos, lat);
+            }
+        }
+        out.truncate(max_cands.max(2));
+        out
+    }
+
+    /// 正式 6 步闭环推理入口（完全对齐 `HERMITCRAB_MODEL_DESIGN.md` 第四节，并接入「推理逻辑反推分词」）：
+    /// 1. 只读海马体先给主切分；若主切分落入虚空，海马体给出不确定边界候选切分（<= 8 组），由关系层自身 3D 推理逻辑择优点亮闭环；
     /// 2. 沿上指链表唤醒顶层 3D 关系词进 B1 临时大矩阵定大框（算完立刻清场）；
     /// 3. 3D 星座精准路由 + 含 `@R_k` 的混合包含房递归下潜（新客观词立刻回锅、全程记录 `DescentTrace`）；
-    /// 4. 若具体星系落入虚空，自动检枢纽极轴零样本泛型模板（跨虚空严格 0.0 拒答）；
+    /// 4. 若具体星系落入虚空，自动检枢纽极轴零样本泛型模板 / B1 角色跨格 / 房内 3×3 Q/K / 跨领域原理类比（跨虚空严格 0.0 拒答）；
     /// 5. 将推出的关键客观词交给只读海马体造句并顺手蒙词 → 拉回 3D 星座验真、不匹配删词重造；
     /// 6. 方程组前提守卫 `Φ` 校验：仅闭环通过才沿下潜轨迹定向反哺加固（开环严格 0-bit 零写入，海马体恒定 0-bit 不动！）。
     pub fn infer_closed_loop(
@@ -2489,7 +2716,55 @@ impl HermitCrabModel {
         max_depth: usize,
         allow_feedback: bool,
     ) -> ClosedLoopAnswer {
-        let mut query_tokens = self.tokenize_content(query_text);
+        let primary_tokens = self.tokenize_content(query_text);
+        let primary_ans =
+            self.infer_closed_loop_with_tokens(query_text, primary_tokens.clone(), max_depth, allow_feedback);
+        if !primary_ans.derived_words.is_empty() {
+            return primary_ans;
+        }
+        // 主切分落入虚空时：启动「推理逻辑反推分词」——先微秒级预检候选切分能否点亮任意关系引擎，
+        // 仅对真正有激活响应的候选运行完整闭环（彻底消除虚空盲考上重复跑 8 次 B1 排座的耗时！）
+        let cands = self.tokenize_content_candidates(query_text, 8);
+        let mut best_fallback: Option<ClosedLoopAnswer> = None;
+        for cand_toks in cands.into_iter().skip(1) {
+            if cand_toks == primary_tokens {
+                continue;
+            }
+            let quick_hit = !self.query_rooms_next(&cand_toks, None).is_empty()
+                || self.query_se3_cross_room_next(&cand_toks).is_some()
+                || self.query_b1_role_abstraction(&cand_toks).is_some()
+                || self.local_qk_operators.iter().any(|op| {
+                    op.query_dynamic_with_bridges(
+                        &cand_toks,
+                        &self.r0_sponge_vocab,
+                        &self.b1_latent_bridges,
+                    )
+                    .is_some()
+                });
+            if !quick_hit {
+                continue;
+            }
+            let cand_ans =
+                self.infer_closed_loop_with_tokens(query_text, cand_toks, max_depth, allow_feedback);
+            if !cand_ans.derived_words.is_empty() {
+                if cand_ans.phi.passed() {
+                    return cand_ans;
+                }
+                if best_fallback.is_none() {
+                    best_fallback = Some(cand_ans);
+                }
+            }
+        }
+        best_fallback.unwrap_or(primary_ans)
+    }
+
+    fn infer_closed_loop_with_tokens(
+        &mut self,
+        query_text: &str,
+        query_tokens: Vec<String>,
+        max_depth: usize,
+        allow_feedback: bool,
+    ) -> ClosedLoopAnswer {
         let b1_res = self.b1_rank_outermost_relations(&query_tokens);
         let mut trace = DescentTrace::default();
         let mut derived_words: Vec<String> = Vec::new();
@@ -2505,18 +2780,8 @@ impl HermitCrabModel {
         let mut verified_room_paths: Vec<(usize, Vec<String>)> = Vec::new();
 
         // 步骤 3：优先走 3D 星座直接连线 + 混合包含房上升/递归下潜（含新客观词回锅！）
-        for step in 0..max_depth {
-            let mut hits = self.query_rooms_next(&chain, current_room);
-            if step == 0 && hits.is_empty() {
-                if let Some(aligned) = self.realign_truncated_prefix_to_room(&chain) {
-                    let ahits = self.query_rooms_next(&aligned, None);
-                    if !ahits.is_empty() {
-                        query_tokens = aligned.clone();
-                        chain = aligned;
-                        hits = ahits;
-                    }
-                }
-            }
+        for _ in 0..max_depth {
+            let hits = self.query_rooms_next(&chain, current_room);
             if let Some((rid, next_w, sc, d, _exact)) = hits.first() {
                 let rid = *rid;
                 let from_star = chain.last().cloned().unwrap_or_default();
@@ -4622,6 +4887,109 @@ mod tests {
         assert_eq!(m.rooms_checksum(), ck);
     }
 
+    /// M-T16（第三十六轮）：用自身推理逻辑「反推分词」与「留一裁决是否虚词」（零硬编码百分比阈值！）：
+    /// - Part A（推理逻辑反推分词）：给定歧义串「南京市长江大桥」（主切分若错切为「南京/市长/江大桥」或碎字），
+    ///   海马体提出不确定边界候选切分，关系层用自身 3D 星座推理逻辑自动选出能点亮闭环的 `["南京市","长江大桥"]` 并推出 `"宏伟"`；
+    ///   同时未见盲考串「火星市银河大桥」全部候选切分均落入虚空（100% 虚空拒答）；
+    /// - Part B（推理逻辑留一裁决是否虚词）：直接跑 `eval_word_inference_redundancy`——
+    ///   ① 惰性虚词「的」在多房中拿掉后 3D 推理结果零变化且零矛盾（`collisions == 0 && redundant > essential`）；
+    ///   ② 极性开关「不」（小明开心笑 vs 小明不开心哭）拿掉后立刻引发因果矛盾（`collisions > 0`），自动保住绝不误杀；
+    ///   ③ 核心实词「大将军」本身为预测目标（`essential > redundant`），自动保住！
+    #[test]
+    fn m_t16_inference_driven_segmentation_and_loo_filler_verdict() {
+        // --- Part A: 推理逻辑反推分词（歧义消解 + 虚空安全） ---
+        let mut cfg = HermitCrabModelConfig::default();
+        cfg.seed = 31;
+        let mut m = HermitCrabModel::new(cfg);
+        let seg_corpus: Vec<String> = vec![
+            "南京市长视察工地。",
+            "南京市长发表讲话。",
+            "南京市长江大桥宏伟。",
+            "江大桥来到南京。",
+            "长江大桥跨越江面。",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        m.train_hippocampus_foundation(&seg_corpus, &seg_corpus, 6, 8);
+        // 关系房学习真实结构「南京市 / 长江大桥 / 宏伟」
+        let _ = m.learn_tokenized_batch(&[vec![
+            "南京市".to_string(),
+            "长江大桥".to_string(),
+            "宏伟".to_string(),
+        ]]);
+        m.freeze_all_rooms();
+
+        // 即使主切分在「南京市|长|江大桥」处切偏，候选切分经关系层 3D 推理逻辑自动锁定 `["南京市","长江大桥"]` -> `"宏伟"`！
+        let ans_ambig = m.infer_closed_loop("南京市长江大桥", 3, false);
+        assert!(
+            ans_ambig.derived_words.iter().any(|w| w == "宏伟")
+                && ans_ambig.query_tokens == vec!["南京市".to_string(), "长江大桥".to_string()],
+            "Part A expected inference-driven segmentation to select [南京市, 长江大桥] -> 宏伟, got toks={:?} derived={:?}",
+            ans_ambig.query_tokens,
+            ans_ambig.derived_words
+        );
+        // 未见盲考串：全部候选切分均落入虚空，严格零误触！
+        let ans_void = m.infer_closed_loop("火星市银河大桥", 3, false);
+        assert!(
+            ans_void.derived_words.is_empty() && ans_void.drafted_sentence.is_none(),
+            "Part A unseen query must remain void across all seg candidates: {:?}",
+            ans_void
+        );
+
+        // --- Part B: 推理逻辑留一消融裁决是否虚词（零硬编码百分比！） ---
+        let mut cfg_b = HermitCrabModelConfig::default();
+        cfg_b.seed = 31;
+        cfg_b.use_r0_sponge = false;
+        let mut mb = HermitCrabModel::new(cfg_b);
+
+        // 多房含惰性虚词「的」，拿掉「的」后 3D 推理仍精准预测同一尾词且零矛盾
+        let inert_sents = vec![
+            vec!["湖面", "的", "冰层", "变薄"],
+            vec!["山顶", "的", "积雪", "融化"],
+            vec!["夜空", "的", "星星", "闪烁"],
+            vec!["秋日", "的", "枫叶", "飘落"],
+            vec!["港口", "的", "巨轮", "启航"],
+        ];
+        for s in inert_sents {
+            let v: Vec<String> = s.into_iter().map(String::from).collect();
+            let _ = mb.learn_tokenized_batch(&[v]);
+            mb.freeze_all_rooms();
+        }
+        // 含极性开关「不」的正反对立房：拿掉「不」立刻引发因果矛盾（笑 vs 哭）！
+        let _ = mb.learn_tokenized_batch(&[
+            vec!["小明".into(), "开心".into(), "笑".into()],
+            vec!["小明".into(), "不".into(), "开心".into(), "哭".into()],
+        ]);
+        mb.freeze_all_rooms();
+        // 含核心目标实词「大将军」的封官房
+        let _ = mb.learn_tokenized_batch(&[
+            vec!["刘邦".into(), "封".into(), "韩信".into(), "大将军".into()],
+            vec!["周宁".into(), "封".into(), "林青".into(), "大将军".into()],
+        ]);
+        mb.freeze_all_rooms();
+
+        let (ess_de, red_de, col_de) = mb.eval_word_inference_redundancy("的", 64);
+        let (ess_bu, _red_bu, col_bu) = mb.eval_word_inference_redundancy("不", 64);
+        let (ess_gen, red_gen, _col_gen) = mb.eval_word_inference_redundancy("大将军", 64);
+
+        assert!(
+            col_de == 0 && red_de > ess_de,
+            "inert filler 的 should be causally redundant by inference LOO: ess={} red={} col={}",
+            ess_de, red_de, col_de
+        );
+        assert!(
+            col_bu > 0 && ess_bu > 0,
+            "polarity switch 不 must trigger causal collision when removed: ess={} col={}",
+            ess_bu, col_bu
+        );
+        assert!(
+            ess_gen > red_gen,
+            "core content target 大将军 must be causally essential: ess={} red={}",
+            ess_gen, red_gen
+        );
+    }
+
     /// 正式串联模型整体训练与留出盲测基准（全量 96 段 event_stories + 全量 137 句 self_explanation + 全量 16 段 transfer_stories，
     /// 严格留出 30 段 event_holdout.txt + 10 题端到端闭环探针，3 随机种子 31 / 57 / 101）。
     #[test]
@@ -6327,6 +6695,35 @@ mod tests {
             pct(&mut straightness_ratios, 0.50),
             pct(&mut straightness_ratios, 0.75)
         );
+
+        // 9. 用自身 3D 推理留一消融逻辑裁决「是否虚词」实测对照表（零硬编码百分比！）
+        let t_loo = std::time::Instant::now();
+        let spotlight = [
+            "的", "了", "是", "在", "不", "一", "有", "这", "为", "和", "与", "就", "都", "而",
+            "被", "什么", "要", "比", "因此", "人", "他", "国", "王", "大", "封", "任命", "队长",
+            "职位", "权力", "冰层", "百姓", "债券", "忠",
+        ];
+        println!("\n  [Inference-Driven LOO Causal Verdict @ 8K Rooms (ZERO hardcoded %)]");
+        for &sw in &spotlight {
+            let (ess, red, col) = model.eval_word_inference_redundancy(sw, 64);
+            let verdict = if col > 0 {
+                "SWITCH(collision)"
+            } else if ess >= red {
+                "CONTENT(ess>=red)"
+            } else {
+                "FILLER(red>ess)"
+            };
+            println!(
+                "      {:<4} | ess={:3} red={:3} col={:2} | verdict={:<18} | r0={}",
+                sw,
+                ess,
+                red,
+                col,
+                verdict,
+                model.r0_sponge_vocab.contains(sw)
+            );
+        }
+        println!("    (LOO inference audit elapsed={}ms)", t_loo.elapsed().as_millis());
         println!("==========================================================================================");
 
         assert_eq!(frozen_mut_total, 0, "0-bit frozen room immutability violated!");
