@@ -16,13 +16,13 @@ pub mod assembly;
 pub mod galaxy_room;
 
 use crate::hermitcrab_model::assembly::{
-    assess_se3_assembly, AssemblyGrade, DescentHop, DescentTrace, EquationGuardPhi, HopKind,
-    Se3AssemblyReport,
+    assess_se3_assembly, discover_joint_space_relations, AssembledJointRelation, AssemblyGrade,
+    DescentHop, DescentTrace, EquationGuardPhi, HopKind, Se3AssemblyReport,
 };
 use crate::hermitcrab_model::galaxy_room::{
-    discover_generic_templates, normalize3, parse_rel_token, rel_token, sub3,
-    CrossDomainPrincipleGalaxy3D, CrossDomainStoryRecord, GalaxyRoom3D, GalaxyRoomConfig,
-    GenericTemplate3D, LocalQkOperator3D, RoomKind,
+    discover_generic_templates, dot3, normalize3, parse_rel_token, rel_token, sub3,
+    B1LatentRoleBridge, CrossDomainPrincipleGalaxy3D, CrossDomainStoryRecord, GalaxyRoom3D,
+    GalaxyRoomConfig, GenericTemplate3D, LocalQkOperator3D, RoomKind,
 };
 use crate::hippocampus_v2::encoder::AttentionMode;
 use crate::hippocampus_v2::episodic::{RealizeRequest, RealizeResult};
@@ -160,12 +160,16 @@ pub struct HermitCrabModel {
     pub b1_role_abstractions: Vec<B1RoleAbstraction>,
     /// 零件 2×5：房内按需多头 2 层 3×3 动态 Q/K 坐标操作算子（待发态坐标在推理期被 Q/K 动态挪近或拉开距离！）
     pub local_qk_operators: Vec<LocalQkOperator3D>,
+    /// 主动找关系（通道 2）：B1 跨列交叉自动发现的潜伏角色同构桥（如经共享后果与同句位自动发现 `提拔 -> 任命`）
+    pub b1_latent_bridges: Vec<B1LatentRoleBridge>,
     /// 零件 2×5（上层跨领域原理星系）：严格无监督结晶的多子句跨领域原理星团 + 正四面体多头 3×3 动态 Q/K
     pub cross_domain_galaxy: Option<CrossDomainPrincipleGalaxy3D>,
     /// 多子句因果故事记录（由 `learn_paragraphs` 自动采集，零人工标签）
     multi_clause_stories: Vec<CrossDomainStoryRecord>,
     /// 零件 3：经局部锚点索引自动发现并验证通过的 `SE(3)` 边/面刚体拼装列表（点接绝不拼装！）
     pub se3_assemblies: Vec<Se3AssemblyReport>,
+    /// 主动找关系（通道 1）：在 `SE(3)` 边/面拼装联合 3D 空间里重新拉扯后主动发现的全新跨房关系
+    pub assembled_joint_relations: Vec<AssembledJointRelation>,
     /// 房 ID -> 参与的 `se3_assemblies` 下标邻接表
     assembled_adj: FxHashMap<usize, Vec<usize>>,
     /// 词 -> 所在房 ID 倒排索引（零 `O(R²)` 盲扫）
@@ -193,9 +197,11 @@ impl HermitCrabModel {
             generic_templates: Vec::new(),
             b1_role_abstractions: Vec::new(),
             local_qk_operators: Vec::new(),
+            b1_latent_bridges: Vec::new(),
             cross_domain_galaxy: None,
             multi_clause_stories: Vec::new(),
             se3_assemblies: Vec::new(),
+            assembled_joint_relations: Vec::new(),
             assembled_adj: FxHashMap::default(),
             word_to_rooms: FxHashMap::default(),
             r0_sponge_vocab: FxHashSet::default(),
@@ -882,6 +888,7 @@ impl HermitCrabModel {
         self.generic_templates = discover_generic_templates(&self.rooms);
         self.b1_role_abstractions = self.discover_b1_role_abstractions();
         self.local_qk_operators = self.discover_local_qk_operators();
+        self.b1_latent_bridges = self.discover_b1_latent_role_bridges();
         self.cross_domain_galaxy = if self.multi_clause_stories.len() >= 6 {
             CrossDomainPrincipleGalaxy3D::fit_unsupervised(
                 self.multi_clause_stories.clone(),
@@ -890,6 +897,217 @@ impl HermitCrabModel {
         } else {
             None
         };
+    }
+
+    /// 主动找关系（通道 2：B1「已知推未知」潜伏角色同构桥自动发现）：
+    /// 零硬编码同义词表、零人工标签、零 Softmax！
+    /// 扫描全部 `Mixed` 因果房，对尚未进入局部 Q/K 的非 `R_0` 候选词 `u` 与既有 Q/K 活跃算子 `v`：
+    /// 1. 在 B1 共享后果列上检查是否共同驱动同一汇聚后果 `@R_c`（如 `提拔` 与 `任命` 共同驱动 `@R(职级提高了)`）；
+    /// 2. 严格执行 V-冲突排斥：若 `u` 驱动的后果与 `v` 在同一后果族互斥（如 `贬` 驱动 `职级降低了` 而非 `职级提高了`），直接零分拦截；
+    /// 3. 要求在共享后果房里具有一致的 `SE(3)` 不变 3D 角色向量（`cos >= 0.55`）与一致的相对句位/邻接框架（排除句首人名与句末职称）。
+    fn discover_b1_latent_role_bridges(&self) -> Vec<B1LatentRoleBridge> {
+        if self.local_qk_operators.is_empty() {
+            return Vec::new();
+        }
+        // 1. 收集局部 Q/K 的全部已知词表（含已被留一剪枝归零的非因果词如「被/人名」，绝不把已剪枝词倒灌回桥！）
+        //    与真正留存的活跃因果算子词
+        let mut qk_ops: FxHashSet<String> = FxHashSet::default();
+        let mut qk_all_vocab: FxHashSet<String> = FxHashSet::default();
+        for op in &self.local_qk_operators {
+            for h in &op.heads {
+                for w in &h.word_names {
+                    qk_all_vocab.insert(w.clone());
+                }
+            }
+            for w in op.active_operator_words(&self.r0_sponge_vocab) {
+                qk_ops.insert(w);
+            }
+        }
+        if qk_ops.is_empty() {
+            return Vec::new();
+        }
+
+        // 2. 扫描全部 Mixed 因果房，统计每个非 R_0 词在每个 `@R_outcome` 列上的 `(SE(3) 3D 角色向量, 相对句位, 左右邻接词)`
+        //    同时记录同句共现对（组合关系 cooccur，绝不把同句邻词如「孙七+任命」错判成替代同构关系！）
+        type Obs = ([f64; 3], f64, Option<String>, Option<String>);
+        let mut word_outcome_obs: FxHashMap<String, FxHashMap<usize, Vec<Obs>>> =
+            FxHashMap::default();
+        let mut same_sent_cooccur: FxHashSet<(String, String)> = FxHashSet::default();
+        for rm in &self.rooms {
+            if rm.kind != RoomKind::Mixed {
+                continue;
+            }
+            for rs in &rm.raw_sents {
+                let mut prem = Vec::new();
+                let mut cons = Vec::new();
+                for tok in rs {
+                    if let Some(cid) = parse_rel_token(tok) {
+                        if !cons.contains(&cid) {
+                            cons.push(cid);
+                        }
+                    } else if cons.is_empty() {
+                        prem.push(tok.clone());
+                    }
+                }
+                if prem.len() < 3 || cons.is_empty() {
+                    continue;
+                }
+                for a in 0..prem.len() {
+                    for b in (a + 1)..prem.len() {
+                        same_sent_cooccur.insert((prem[a].clone(), prem[b].clone()));
+                        same_sent_cooccur.insert((prem[b].clone(), prem[a].clone()));
+                    }
+                }
+                let plen = prem.len();
+                for (pos, w) in prem.iter().enumerate() {
+                    if self.r0_sponge_vocab.contains(w) {
+                        continue;
+                    }
+                    let Some(phi) = rm.se3_invariant_role_vec(w) else {
+                        continue;
+                    };
+                    let rel_pos = pos as f64 / (plen.saturating_sub(1).max(1) as f64);
+                    let left = if pos > 0 {
+                        Some(prem[pos - 1].clone())
+                    } else {
+                        None
+                    };
+                    let right = if pos + 1 < plen {
+                        Some(prem[pos + 1].clone())
+                    } else {
+                        None
+                    };
+                    let ent = word_outcome_obs.entry(w.clone()).or_default();
+                    for &cid in &cons {
+                        ent.entry(cid)
+                            .or_default()
+                            .push((phi, rel_pos, left.clone(), right.clone()));
+                    }
+                }
+            }
+        }
+
+        // 3. 对每个真正未在局部 Q/K 见过的外部候选词 `u`，在 B1 共享后果列上与所有活跃算子 `v` 做零偏置交叉比对
+        let mut bridges: Vec<B1LatentRoleBridge> = Vec::new();
+        let mut cand_words: Vec<&String> = word_outcome_obs
+            .keys()
+            .filter(|w| !qk_all_vocab.contains(*w))
+            .collect();
+        cand_words.sort();
+
+        for u in cand_words {
+            let u_map = &word_outcome_obs[u];
+            // 仅考虑在独立背景因果房中至少有 >= 2 次观测的非孤立词（过滤一次性人名拆字噪点），
+            // 且排除只出现在句首/句末两端的纯实体/职称！
+            let u_obs_all: Vec<&Obs> = u_map.values().flat_map(|v| v.iter()).collect();
+            if u_obs_all.len() < 2 {
+                continue;
+            }
+            let u_mid = u_obs_all
+                .iter()
+                .any(|o| o.1 >= 0.15 && o.1 <= 0.85);
+            if !u_mid {
+                continue;
+            }
+            let u_outcomes: FxHashSet<usize> = u_map.keys().copied().collect();
+            let mut scored_targets: Vec<(f64, f64, String, Vec<usize>)> = Vec::new();
+
+            let mut v_list: Vec<&String> = qk_ops.iter().collect();
+            v_list.sort();
+            for v in v_list {
+                // 严格聚合替代原则（Paradigmatic vs Syntagmatic）：同句共现过的词对不是替代同构词！
+                if same_sent_cooccur.contains(&(u.clone(), v.clone())) {
+                    continue;
+                }
+                let Some(v_map) = word_outcome_obs.get(v) else {
+                    continue;
+                };
+                let mut shared_cids: Vec<usize> = u_outcomes
+                    .iter()
+                    .copied()
+                    .filter(|c| v_map.contains_key(c))
+                    .collect();
+                if shared_cids.is_empty() {
+                    continue;
+                }
+                shared_cids.sort_unstable();
+
+                // V-冲突排斥：若 u 驱动了某个后果 c_u 不在 v 的后果集合中，且 u 的共享后果占比 < 0.5，拒绝！
+                if shared_cids.len() * 2 < u_outcomes.len() {
+                    continue;
+                }
+
+                // 在每个共享后果列 c 上计算严格 SE(3) 角色向量对齐 + 相对句位与邻接框架同构度（零平均稀释！）
+                let mut best_cos = 0.0f64;
+                let mut total_res = 0.0f64;
+                let mut aligned_cols = Vec::new();
+                for &cid in &shared_cids {
+                    let uo = &u_map[&cid];
+                    let vo = &v_map[&cid];
+                    let mut col_best = 0.0f64;
+                    let mut col_cos = 0.0f64;
+                    for (phi_u, pos_u, lu, ru) in uo {
+                        let nu = normalize3(*phi_u);
+                        for (phi_v, pos_v, lv, rv) in vo {
+                            let nv = normalize3(*phi_v);
+                            let cos = dot3(&nu, &nv);
+                            let pos_diff = (pos_u - pos_v).abs();
+                            if cos < 0.55 || pos_diff > 0.25 {
+                                continue;
+                            }
+                            // 邻接框架吻合加权（例如共享右侧「为」或左侧「被」，纯结构无需硬编码任何词！）
+                            let mut frame_hits = 0usize;
+                            if lu.is_some() && lu == lv {
+                                frame_hits += 1;
+                            }
+                            if ru.is_some() && ru == rv {
+                                frame_hits += 1;
+                            }
+                            if frame_hits == 0 {
+                                continue;
+                            }
+                            let act = cos * cos * (1.0 + 0.5 * frame_hits as f64) * (1.0 - pos_diff);
+                            if act > col_best {
+                                col_best = act;
+                                col_cos = cos;
+                            }
+                        }
+                    }
+                    if col_best > 0.0 {
+                        total_res += col_best;
+                        if col_cos > best_cos {
+                            best_cos = col_cos;
+                        }
+                        aligned_cols.push(cid);
+                    }
+                }
+                if !aligned_cols.is_empty() && total_res >= 0.55 {
+                    scored_targets.push((total_res, best_cos, v.clone(), aligned_cols));
+                }
+            }
+
+            scored_targets.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            if let Some((best_sc, best_cos, best_v, cols)) = scored_targets.first() {
+                let clear = scored_targets
+                    .get(1)
+                    .map(|s2| *best_sc >= s2.0 * 1.10)
+                    .unwrap_or(true);
+                if clear {
+                    bridges.push(B1LatentRoleBridge {
+                        source_word: u.clone(),
+                        target_word: best_v.clone(),
+                        shared_outcome_rooms: cols.clone(),
+                        role_cosine: *best_cos,
+                        score: *best_sc,
+                    });
+                }
+            }
+        }
+        bridges
     }
 
     /// 从多后果 `Mixed` 因果房群自动提炼房内 2 层 3×3 动态 Q/K 坐标操作算子（零硬编码开关词、自动剔除已由 B1 角色规则覆盖的族）。
@@ -991,9 +1209,36 @@ impl HermitCrabModel {
             let mut target_vec: Vec<usize> = comp_targets.into_iter().collect();
             target_vec.sort_unstable();
             if comp_chains.len() >= 6 && target_vec.len() >= 2 {
+                // 局部泛现载体过滤：即使跨多领域语料稀释了全局 R_0，本分量内出现 >= 60% 的非终结虚词（如「为」）
+                // 依然自动剥离，逼真正区分因果的谓词（如「任命 / 封」）独立承重，严防「被+为+头衔」懒惰误触！
+                let n_comp = comp_chains.len();
+                let mut local_df: FxHashMap<String, usize> = FxHashMap::default();
+                for (prem, _) in &comp_chains {
+                    let uniq: FxHashSet<&String> = prem.iter().collect();
+                    for w in uniq {
+                        *local_df.entry(w.clone()).or_insert(0) += 1;
+                    }
+                }
+                let cleaned_chains: Vec<(Vec<String>, Vec<usize>)> = comp_chains
+                    .into_iter()
+                    .map(|(prem, cons)| {
+                        let plen = prem.len();
+                        let kept_p: Vec<String> = prem
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(idx, w)| {
+                                *idx + 1 == plen
+                                    || local_df.get(w).copied().unwrap_or(0) * 10 < n_comp * 6
+                            })
+                            .map(|(_, w)| w)
+                            .collect();
+                        (kept_p, cons)
+                    })
+                    .filter(|(p, _)| p.len() >= 2)
+                    .collect();
                 let op_seed = self.cfg.seed.wrapping_add((ops.len() as u64 + 1) * 997);
                 if let Some(op) =
-                    LocalQkOperator3D::fit_from_examples(&comp_chains, target_vec, op_seed)
+                    LocalQkOperator3D::fit_from_examples(&cleaned_chains, target_vec, op_seed)
                 {
                     ops.push(op);
                 }
@@ -1451,7 +1696,62 @@ impl HermitCrabModel {
                 AssemblyGrade::Isolated => {}
             }
         }
+        self.discover_assembled_joint_relations();
         stats
+    }
+
+    /// 主动找关系（通道 1：在全部已验证 `SE(3)` 边/面刚体拼装联合 3D 空间里重新拉扯，主动发现全新跨房关系！）。
+    pub fn discover_assembled_joint_relations(&mut self) -> usize {
+        self.assembled_joint_relations.clear();
+        let mut best_by_pair: FxHashMap<(String, String), AssembledJointRelation> =
+            FxHashMap::default();
+        for rep in &self.se3_assemblies {
+            let discovered = discover_joint_space_relations(
+                &self.rooms[rep.room_a],
+                &self.rooms[rep.room_b],
+                rep,
+                &self.r0_sponge_vocab,
+            );
+            for rel in discovered {
+                // 严格核验「真正全新」：不得已在任何既有单房中共现过！
+                let already_same_room = self
+                    .word_to_rooms
+                    .get(&rel.from_star)
+                    .map(|rids| {
+                        rids.iter().any(|&rid| {
+                            self.rooms[rid].kind == RoomKind::ObjectiveOnly
+                                && self.rooms[rid].contains_word(&rel.to_star)
+                        })
+                    })
+                    .unwrap_or(false);
+                if already_same_room {
+                    continue;
+                }
+                let key = (rel.from_star.clone(), rel.to_star.clone());
+                let replace = best_by_pair
+                    .get(&key)
+                    .map(|old| {
+                        rel.via_anchors.len() > old.via_anchors.len()
+                            || (rel.via_anchors.len() == old.via_anchors.len()
+                                && rel.pulled_dist < old.pulled_dist)
+                    })
+                    .unwrap_or(true);
+                if replace {
+                    best_by_pair.insert(key, rel);
+                }
+            }
+        }
+        let mut list: Vec<AssembledJointRelation> = best_by_pair.into_values().collect();
+        list.sort_by(|a, b| {
+            b.via_anchors
+                .len()
+                .cmp(&a.via_anchors.len())
+                .then_with(|| a.pulled_dist.total_cmp(&b.pulled_dist))
+                .then_with(|| a.from_star.cmp(&b.from_star))
+        });
+        let n = list.len();
+        self.assembled_joint_relations = list;
+        n
     }
 
     /// 跨房 `SE(3)` 刚体拼装联合推理：当问句跨越两间已通过 `Edge/Face` 刚体拼装的 3D 星座房时，
@@ -1836,7 +2136,11 @@ impl HermitCrabModel {
                 }
             }
             for op in &self.local_qk_operators {
-                if let Some((_, hits)) = op.query_dynamic(draft_tokens, &self.r0_sponge_vocab) {
+                if let Some((_, hits, _)) = op.query_dynamic_with_bridges(
+                    draft_tokens,
+                    &self.r0_sponge_vocab,
+                    &self.b1_latent_bridges,
+                ) {
                     if let Some(&(_, act, _)) = hits.iter().find(|(cid, _, _)| *cid == exp_rid) {
                         return Ok((
                             exp_rid,
@@ -1868,7 +2172,11 @@ impl HermitCrabModel {
             ));
         }
         for op in &self.local_qk_operators {
-            if let Some((_, hits)) = op.query_dynamic(draft_tokens, &self.r0_sponge_vocab) {
+            if let Some((_, hits, _)) = op.query_dynamic_with_bridges(
+                draft_tokens,
+                &self.r0_sponge_vocab,
+                &self.b1_latent_bridges,
+            ) {
                 if let Some(&(cid, act, _)) = hits.first() {
                     return Ok((
                         cid,
@@ -2210,6 +2518,38 @@ impl HermitCrabModel {
             }
         }
 
+        // 步骤 3c：若单房与逐步拼装均未命中，但问句全部实词落在某对 `SE(3)` 刚体拼装房内且命中了联合空间主动发现的新跨房捷径 `(u -> v)`，直接接通！
+        if derived_words.is_empty() && !self.assembled_joint_relations.is_empty() {
+            let non_r0_q: Vec<&String> = query_tokens
+                .iter()
+                .filter(|w| !self.r0_sponge_vocab.contains(*w))
+                .collect();
+            if !non_r0_q.is_empty() {
+                if let Some(rel) = self.assembled_joint_relations.iter().find(|r| {
+                    query_tokens.iter().any(|w| w == &r.from_star)
+                        && !query_tokens.iter().any(|w| w == &r.to_star)
+                        && non_r0_q.iter().all(|w| {
+                            self.rooms[r.room_a].contains_word(w)
+                                || self.rooms[r.room_b].contains_word(w)
+                        })
+                }) {
+                    let act = (2.5 - rel.pulled_dist).max(0.1) * rel.dipole_align.max(0.1);
+                    trace.push(DescentHop {
+                        room_id: rel.room_b,
+                        from_star: format!("{}[via:{}]", rel.from_star, rel.via_anchors.join("+")),
+                        to_star: rel.to_star.clone(),
+                        delta_3d: rel.delta_3d,
+                        activation: act,
+                        distance: rel.pulled_dist,
+                        kind: HopKind::AssembledJointDiscovery,
+                    });
+                    derived_words.push(rel.to_star.clone());
+                    chain.push(rel.to_star.clone());
+                    verified_score = verified_score.max(act);
+                }
+            }
+        }
+
         // 步骤 4：若具体星座轨迹落入虚空，自动检枢纽极轴零样本泛型模板（跨星系虚空严格 0.0 拒答！）
         if derived_words.is_empty() && !self.generic_templates.is_empty() {
             let mut best_gen: Option<(usize, String, Vec<String>, String, f64, f64, [f64; 3])> =
@@ -2308,23 +2648,38 @@ impl HermitCrabModel {
             }
         }
 
-        // 步骤 4c：若仍未命中且为完整事件前提，调用房内 2 层 3×3 动态 Q/K 算子实时挪动工作坐标点（某一刻挨着、另一刻拉开距离！）
+        // 步骤 4c：若仍未命中且为完整事件前提，调用房内按需多头 2 层 3×3 动态 Q/K 算子（含 B1 自动发现的潜伏同构桥！）实时挪动工作坐标点！
         if derived_words.is_empty() && !self.local_qk_operators.is_empty() {
-            let mut best_qk: Option<(usize, f64, f64, [f64; 3])> = None;
+            let mut best_qk: Option<(usize, f64, f64, [f64; 3], Vec<(String, String, f64)>)> = None;
             for op in &self.local_qk_operators {
-                if let Some((s2, hits)) = op.query_dynamic(&query_tokens, &self.r0_sponge_vocab) {
+                if let Some((s2, hits, bridges_used)) = op.query_dynamic_with_bridges(
+                    &query_tokens,
+                    &self.r0_sponge_vocab,
+                    &self.b1_latent_bridges,
+                ) {
                     if let Some(&(cons_rid, act, dist)) = hits.first() {
                         if best_qk.as_ref().map(|b| act > b.1).unwrap_or(true) {
-                            best_qk = Some((cons_rid, act, dist, s2));
+                            best_qk = Some((cons_rid, act, dist, s2, bridges_used));
                         }
                     }
                 }
             }
-            if let Some((cons_rid, act, dist, s2)) = best_qk {
+            if let Some((cons_rid, act, dist, s2, bridges_used)) = best_qk {
                 if cons_rid < self.rooms.len() {
                     if let Some(child_sent) = self.rooms[cons_rid].sents.first().cloned() {
                         used_generic_template = true;
                         verified_score = act;
+                        for (src_w, tgt_w, rcos) in &bridges_used {
+                            trace.push(DescentHop {
+                                room_id: cons_rid,
+                                from_star: src_w.clone(),
+                                to_star: tgt_w.clone(),
+                                delta_3d: [0.0; 3],
+                                activation: *rcos,
+                                distance: 1.0 - *rcos,
+                                kind: HopKind::B1LatentRoleBridge,
+                            });
+                        }
                         trace.push(DescentHop {
                             room_id: cons_rid,
                             from_star: "local_qk_3x3".to_string(),
@@ -3709,6 +4064,219 @@ mod tests {
         }
         assert_eq!(md.hippocampus_checksum(), h_ck_d);
         assert_eq!(md.rooms_checksum(), r_ck_d);
+    }
+
+    /// M-T14：主动找关系双通道验证（「SE(3) 拼装联合空间重新拉扯发现新跨房关系」+「B1 已知推未知自动发现潜伏同构桥 `提拔 -> 任命`」）！
+    /// 零硬编码同义词表、零人工标签、严格对照反义词 `贬` 与无底子陌生词 `打发`、全程 0-bit 不动冻结旧房与海马体！
+    #[test]
+    fn m_t14_active_relation_discovery_se3_joint_pull_and_b1_latent_role_bridge() {
+        // --- Part A: SE(3) 刚体拼装联合空间重新拉扯 -> 主动发现从未共现的新跨房关系「甲队 -> 大捷」 ---
+        let mut cfg_a = HermitCrabModelConfig::default();
+        cfg_a.seed = 31;
+        let mut ma = HermitCrabModel::new(cfg_a);
+        let _ = ma.learn_tokenized_batch(&[vec![
+            "甲队".to_string(),
+            "经".to_string(),
+            "桥头".to_string(),
+            "渡河".to_string(),
+            "入城".to_string(),
+        ]]);
+        ma.freeze_all_rooms();
+        let _ = ma.learn_tokenized_batch(&[vec![
+            "桥头".to_string(),
+            "渡河".to_string(),
+            "入城".to_string(),
+            "大捷".to_string(),
+        ]]);
+        ma.freeze_all_rooms();
+        // 单锚点对照（Point 绝不得拼装或产生联合关系！）
+        let _ = ma.learn_tokenized_batch(&[vec![
+            "苹果".to_string(),
+            "是".to_string(),
+            "水果".to_string(),
+        ]]);
+        ma.freeze_all_rooms();
+        let _ = ma.learn_tokenized_batch(&[vec![
+            "苹果".to_string(),
+            "出产".to_string(),
+            "手机".to_string(),
+        ]]);
+        ma.freeze_all_rooms();
+
+        let ck_a = ma.rooms_checksum();
+        let st_a = ma.discover_se3_assemblies(1e-4);
+        assert!(
+            st_a.edge_count + st_a.face_count >= 1,
+            "Part A expected Face/Edge assembly: {:?}",
+            st_a
+        );
+        // 必须主动发现「甲队 -> 大捷」且联合拉扯确实拉近了距离，同时绝不为单锚点「苹果」造假桥！
+        let found = ma
+            .assembled_joint_relations
+            .iter()
+            .find(|r| r.from_star == "甲队" && r.to_star == "大捷")
+            .expect("Part A expected active discovery 甲队 -> 大捷");
+        assert!(
+            found.pulled_dist < found.initial_dist && found.dipole_align >= 0.25,
+            "expected genuine 3D pull closer: {:?}",
+            found
+        );
+        assert!(
+            !ma.assembled_joint_relations
+                .iter()
+                .any(|r| r.from_star == "水果" || r.to_star == "手机"),
+            "Point-only pair must NEVER produce joint relation: {:?}",
+            ma.assembled_joint_relations
+        );
+        // 闭环推理走 AssembledJointDiscovery（问句「甲队，入城」跳过中间桥词，直接借联合空间新发现关系推出「大捷」！），且冻结房 0-bit 不动！
+        let ans_a = ma.infer_closed_loop("甲队，入城", 3, true);
+        assert!(
+            ans_a.derived_words.iter().any(|w| w == "大捷")
+                && ans_a
+                    .trace
+                    .hops
+                    .iter()
+                    .any(|h| h.kind == HopKind::AssembledJointDiscovery),
+            "Part A direct jump failed: {:?}",
+            ans_a
+        );
+        assert_eq!(ma.rooms_checksum(), ck_a);
+
+        // --- Part B: B1 已知推未知 -> 跨房自动发现潜伏同构桥「提拔 -> 任命」，解锁 Tier 2 Q6 双后果且严拒反义词「贬」与陌生词「打发」！ ---
+        let ev_paras: Vec<String> = std::fs::read_to_string("../data/event_stories.txt")
+            .expect("read event_stories.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let se_all = load_unique_clauses("../data/self_explanation.txt");
+        // 独立背景底子房（绝不出现「仪式」或「名册」，仅提供「提拔/任命 -> 职级提高了」与反义对照「贬 -> 职级降低了」，主被动自然均衡！）
+        let bg_paras: Vec<String> = vec![
+            "王五被任命为掌柜。职级提高了。",
+            "老赵任命孙七为厂长。职级提高了。",
+            "李四被提拔为掌柜。职级提高了。",
+            "老赵提拔赵六为厂长。职级提高了。",
+            "陈平被提拔为船长。职级提高了。",
+            "张三被贬为学徒。职级降低了。",
+            "老赵贬钱八为水手。职级降低了。",
+            "周明被贬为学徒。职级降低了。",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let mut hippo_corpus = se_all.clone();
+        for p in ev_paras.iter().chain(bg_paras.iter()) {
+            for part in p.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 3 {
+                    hippo_corpus.push(format!("{}。", t));
+                }
+            }
+        }
+        let mut cfg_b = HermitCrabModelConfig::default();
+        cfg_b.seed = 31;
+        let mut mb = HermitCrabModel::new(cfg_b);
+        mb.train_hippocampus_foundation(&hippo_corpus, &hippo_corpus, 8, 12);
+        let h_ck_b = mb.hippocampus_checksum();
+
+        let _ = mb.learn_paragraphs(&ev_paras);
+        mb.freeze_all_rooms();
+        let _ = mb.learn_stream_batch(&se_all);
+        mb.freeze_all_rooms();
+        let _ = mb.learn_paragraphs(&bg_paras);
+        mb.freeze_all_rooms();
+        let r_ck_b = mb.rooms_checksum();
+        mb.refresh_generic_templates();
+
+        // 1. 验证 B1 自动发现了 `提拔 -> 任命`（绝不把反义词 `贬` 或人名/职称桥到 `任命`！）
+        assert!(
+            mb.b1_latent_bridges
+                .iter()
+                .any(|b| b.source_word == "提拔" && b.target_word == "任命"),
+            "Part B expected B1 latent bridge 提拔 -> 任命, got {:?}",
+            mb.b1_latent_bridges
+        );
+        assert!(
+            !mb.b1_latent_bridges
+                .iter()
+                .any(|b| b.source_word == "贬" || b.source_word == "王五" || b.source_word == "掌柜"),
+            "Part B must NOT bridge antonym/entity: {:?}",
+            mb.b1_latent_bridges
+        );
+
+        // 2. 用从未见过「提拔+仪式」的盲考题「韩信被刘邦提拔为队长」验证双后果全亮！
+        let q_toks = mb.tokenize_content("韩信被刘邦提拔为队长");
+        let mut active_conseqs = Vec::new();
+        let mut used_bridge = false;
+        for op in &mb.local_qk_operators {
+            if let Some((_, hits, brs)) =
+                op.query_dynamic_with_bridges(&q_toks, &mb.r0_sponge_vocab, &mb.b1_latent_bridges)
+            {
+                if !brs.is_empty() {
+                    used_bridge = true;
+                }
+                for (cid, _, _) in hits {
+                    if let Some(rs) = mb.rooms[cid].raw_sents.first() {
+                        active_conseqs.push(format!("{}。", rs.concat()));
+                    }
+                }
+            }
+        }
+        assert!(
+            used_bridge,
+            "expected B1LatentRoleBridge to fire on 提拔; q_toks={:?}, bridges={:?}",
+            q_toks, mb.b1_latent_bridges
+        );
+        assert!(
+            active_conseqs.iter().any(|s| s == "仪式结束了。")
+                && !active_conseqs
+                    .iter()
+                    .any(|s| s == "仪式取消了。" || s == "名册还是原样。"),
+            "expected 仪式结束了 without false negative consequences on 提拔 via B1 bridge, got {:?}",
+            active_conseqs
+        );
+        let ans_b = mb.infer_closed_loop("韩信被刘邦提拔为队长", 4, true);
+        assert!(
+            ans_b
+                .trace
+                .hops
+                .iter()
+                .any(|h| h.kind == HopKind::B1LatentRoleBridge),
+            "expected B1LatentRoleBridge in DescentTrace: {:?}",
+            ans_b.trace.summary()
+        );
+
+        // 3. 反义词对照（贬）与无底子陌生词对照（打发）：绝不得误亮「仪式结束了。」！
+        for ctrl in ["韩信被刘邦贬为队长", "韩信被刘邦打发为队长"] {
+            let ctoks = mb.tokenize_content(ctrl);
+            let mut c_hit_ceremony = false;
+            for op in &mb.local_qk_operators {
+                if let Some((_, hits, _)) = op.query_dynamic_with_bridges(
+                    &ctoks,
+                    &mb.r0_sponge_vocab,
+                    &mb.b1_latent_bridges,
+                ) {
+                    for (cid, _, _) in hits {
+                        if mb.rooms[cid]
+                            .raw_sents
+                            .first()
+                            .map(|rs| rs.concat() == "仪式结束了")
+                            .unwrap_or(false)
+                        {
+                            c_hit_ceremony = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                !c_hit_ceremony,
+                "control '{}' (toks={:?}, bridges={:?}) must NOT fire 仪式结束了!",
+                ctrl, ctoks, mb.b1_latent_bridges
+            );
+        }
+        assert_eq!(mb.hippocampus_checksum(), h_ck_b);
+        assert_eq!(mb.rooms_checksum(), r_ck_b);
     }
 
     /// 正式串联模型整体训练与留出盲测基准（全量 96 段 event_stories + 全量 137 句 self_explanation + 全量 16 段 transfer_stories，

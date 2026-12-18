@@ -13,6 +13,7 @@
 //!    - 显式检查每项前提守卫（轨迹连贯、顺序自洽、海马体核验通过），任意前提破损立刻报出具体破损项并拒写记忆。
 
 use crate::hermitcrab_model::galaxy_room::{dist3, dot3, norm3, normalize3, sub3, GalaxyRoom3D};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssemblyGrade {
@@ -270,6 +271,227 @@ pub fn assess_se3_assembly(
     }
 }
 
+/// 在已通过 `SE(3)` 边/面刚体拼装的两间房构成的临时联合 3D 空间里，经联合力学拉扯主动发现的全新跨房关系。
+/// （原两间房均保持 0-bit 冻结不动，严格排除单锚点 `Point` 拼装与单房已有旧共现！）
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct AssembledJointRelation {
+    pub room_a: usize,
+    pub room_b: usize,
+    pub from_star: String,
+    pub to_star: String,
+    pub via_anchors: Vec<String>,
+    pub initial_dist: f64,
+    pub pulled_dist: f64,
+    pub dipole_align: f64,
+    pub delta_3d: [f64; 3],
+}
+
+/// 主动找关系（通道 1：拼装空间联合拉扯）：
+/// 将已通过 `Edge/Face` 刚体 `SE(3)` 校验的两间房 `(room_a, room_b)` 展开到同一临时 3D 相对空间，
+/// 钉住共享接口锚点并沿跨锚传递流做 40 步联合 3D 力学拉扯与偶极对齐，
+/// 自动发现原本从未在任何单房共现过的潜伏跨房关系 `u (∈ A\B) → v (∈ B\A)`（或反向 `B\A → A\B`）。
+pub fn discover_joint_space_relations(
+    room_a: &GalaxyRoom3D,
+    room_b: &GalaxyRoom3D,
+    report: &Se3AssemblyReport,
+    r0_vocab: &FxHashSet<String>,
+) -> Vec<AssembledJointRelation> {
+    if !matches!(report.grade, AssemblyGrade::Edge | AssemblyGrade::Face) {
+        return Vec::new();
+    }
+    let Some(tf) = report.transform_b_to_a else {
+        return Vec::new();
+    };
+    let anchor_set: FxHashSet<&str> = report.shared_stars.iter().map(|s| s.as_str()).collect();
+    if anchor_set.len() < 2 {
+        return Vec::new();
+    }
+
+    // 1. 将 room_a 与经 SE(3) 变换后的 room_b 放入同一临时 3D 空间（绝不修改原房 1 比特！）
+    let mut joint_pos: FxHashMap<String, [f64; 3]> = FxHashMap::default();
+    let mut joint_vel: FxHashMap<String, [f64; 3]> = FxHashMap::default();
+    for (w, &id) in &room_a.id_of {
+        joint_pos.insert(w.clone(), room_a.pos[id]);
+        joint_vel.insert(w.clone(), room_a.vel[id]);
+    }
+    for (w, &id) in &room_b.id_of {
+        if !joint_pos.contains_key(w) {
+            joint_pos.insert(w.clone(), tf.apply_point(&room_b.pos[id]));
+            joint_vel.insert(w.clone(), tf.rotate_vec(&room_b.vel[id]));
+        }
+    }
+    let init_pos = joint_pos.clone();
+
+    // 2. 在两个方向上分别收集经由共享锚点连通的有向传递对 `(u -> v)`（u 与 v 均不在 R_0 且从未同房共现！）
+    let collect_dir = |src_rm: &GalaxyRoom3D,
+                           dst_rm: &GalaxyRoom3D,
+                           src_id: usize,
+                           dst_id: usize|
+     -> Vec<(String, String, Vec<String>, usize, usize)> {
+        let mut upstream_to_anchors: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+        for s in &src_rm.sents {
+            for i in 0..s.len() {
+                let u = &s[i];
+                if r0_vocab.contains(u)
+                    || anchor_set.contains(u.as_str())
+                    || dst_rm.contains_word(u)
+                {
+                    continue;
+                }
+                for j in (i + 1)..s.len() {
+                    if anchor_set.contains(s[j].as_str()) {
+                        upstream_to_anchors
+                            .entry(u.clone())
+                            .or_default()
+                            .insert(s[j].clone());
+                    }
+                }
+            }
+        }
+        let mut anchor_to_downstream: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+        for s in &dst_rm.sents {
+            for i in 0..s.len() {
+                if !anchor_set.contains(s[i].as_str()) {
+                    continue;
+                }
+                for j in (i + 1)..s.len() {
+                    let v = &s[j];
+                    if r0_vocab.contains(v)
+                        || anchor_set.contains(v.as_str())
+                        || src_rm.contains_word(v)
+                    {
+                        continue;
+                    }
+                    anchor_to_downstream
+                        .entry(s[i].clone())
+                        .or_default()
+                        .insert(v.clone());
+                }
+            }
+        }
+        let mut pairs: Vec<(String, String, Vec<String>, usize, usize)> = Vec::new();
+        for (u, u_ancs) in &upstream_to_anchors {
+            let mut v_map: FxHashMap<String, Vec<String>> = FxHashMap::default();
+            for anc in u_ancs {
+                if let Some(vs) = anchor_to_downstream.get(anc) {
+                    for v in vs {
+                        let e = v_map.entry(v.clone()).or_default();
+                        if !e.contains(anc) {
+                            e.push(anc.clone());
+                        }
+                    }
+                }
+            }
+            for (v, mut via) in v_map {
+                via.sort();
+                // 至少经由 2 颗一致 SE(3) 锚点支撑（或整套 Edge/Face 刚体接口连通），严防单锚点假传递！
+                if via.len() >= 2 {
+                    pairs.push((u.clone(), v, via, src_id, dst_id));
+                }
+            }
+        }
+        pairs
+    };
+
+    let mut cand_pairs = collect_dir(room_a, room_b, room_a.id, room_b.id);
+    cand_pairs.extend(collect_dir(room_b, room_a, room_b.id, room_a.id));
+    if cand_pairs.is_empty() {
+        return Vec::new();
+    }
+
+    // 3. 在临时联合 3D 空间里钉住共享锚点，对有向跨房传递对做 40 步联合 3D 力学拉扯 + 偶极流向对齐！
+    for _ in 0..40 {
+        let mut dp: FxHashMap<String, [f64; 3]> = FxHashMap::default();
+        let mut dv: FxHashMap<String, [f64; 3]> = FxHashMap::default();
+        for (u, v, via, _, _) in &cand_pairs {
+            let (Some(&pu), Some(&pv), Some(&vu)) =
+                (joint_pos.get(u), joint_pos.get(v), joint_vel.get(u))
+            else {
+                continue;
+            };
+            // 拉扯力：沿共享锚点桥将下游星与上游星拉近至作用半径内（同时把上游偶极顺向对齐到下游星）
+            let diff = sub3(&pv, &pu);
+            let d = norm3(&diff).max(1e-8);
+            let dir = [diff[0] / d, diff[1] / d, diff[2] / d];
+            let strength = (0.045 * (via.len() as f64).min(3.0)).min(0.12);
+            if d > 0.85 {
+                let pull = strength * (d - 0.85);
+                let eu = dp.entry(u.clone()).or_insert([0.0; 3]);
+                eu[0] += pull * dir[0];
+                eu[1] += pull * dir[1];
+                eu[2] += pull * dir[2];
+                let ev = dp.entry(v.clone()).or_insert([0.0; 3]);
+                ev[0] -= pull * dir[0];
+                ev[1] -= pull * dir[1];
+                ev[2] -= pull * dir[2];
+            }
+            let align_err = [dir[0] - vu[0], dir[1] - vu[1], dir[2] - vu[2]];
+            let evu = dv.entry(u.clone()).or_insert([0.0; 3]);
+            evu[0] += 0.08 * align_err[0];
+            evu[1] += 0.08 * align_err[1];
+            evu[2] += 0.08 * align_err[2];
+        }
+        for (w, g) in dp {
+            if anchor_set.contains(w.as_str()) {
+                continue;
+            }
+            if let Some(p) = joint_pos.get_mut(&w) {
+                p[0] += g[0];
+                p[1] += g[1];
+                p[2] += g[2];
+            }
+        }
+        for (w, g) in dv {
+            if let Some(v) = joint_vel.get_mut(&w) {
+                v[0] += g[0];
+                v[1] += g[1];
+                v[2] += g[2];
+                *v = normalize3(*v);
+            }
+        }
+    }
+
+    // 4. 筛选真正被联合空间拉近且偶极方向自洽的新跨房关系！
+    let mut out = Vec::new();
+    for (u, v, via, ra_id, rb_id) in cand_pairs {
+        let (Some(&p0u), Some(&p0v), Some(&pu), Some(&pv), Some(&vu)) = (
+            init_pos.get(&u),
+            init_pos.get(&v),
+            joint_pos.get(&u),
+            joint_pos.get(&v),
+            joint_vel.get(&u),
+        ) else {
+            continue;
+        };
+        let d0 = dist3(&p0u, &p0v);
+        let d1 = dist3(&pu, &pv);
+        let delta = sub3(&pv, &pu);
+        let dir = normalize3(delta);
+        let align = dot3(&normalize3(vu), &dir);
+        if d1 < d0 && d1 <= 2.25 && align >= 0.25 {
+            out.push(AssembledJointRelation {
+                room_a: ra_id,
+                room_b: rb_id,
+                from_star: u,
+                to_star: v,
+                via_anchors: via,
+                initial_dist: d0,
+                pulled_dist: d1,
+                dipole_align: align,
+                delta_3d: delta,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.via_anchors
+            .len()
+            .cmp(&a.via_anchors.len())
+            .then_with(|| a.pulled_dist.total_cmp(&b.pulled_dist))
+    });
+    out
+}
+
 /// 单步 3D 连线下潜/推理记录（既可直观可视化，又便于闭环精确反哺与未来连线方程抽取）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HopKind {
@@ -277,7 +499,9 @@ pub enum HopKind {
     AscentToMixed,
     DescentIntoChild,
     Se3CrossRoomBridge,
+    AssembledJointDiscovery,
     B1RoleVectorBridge,
+    B1LatentRoleBridge,
     LocalQkDynamicMove,
     CrossDomainAnalogy,
     GenericHubAxis,

@@ -1312,6 +1312,9 @@ pub struct QkHead3D {
     pub word_id: FxHashMap<String, usize>,
     /// 待发态 3D 坐标（经留一「去成分找不同」剪枝，非本轴因果决定词自然归 0 静默）
     pub word_pos: Vec<[f64; 3]>,
+    /// 纯数据统计：该词是否仅在正例中出现且从未在全假负例（如「误认/错认」无仪式后果）里出现（零硬编码！）
+    pub causal_specific: Vec<bool>,
+    pub has_neg_examples: bool,
     /// 本头负责的后果子房 `@R_cons` 列表及其 3D 目标星坐标（均保持 ||t_c|| >= 1.65 > action_radius）
     pub target_rooms: Vec<usize>,
     pub target_pos: Vec<[f64; 3]>,
@@ -1388,17 +1391,21 @@ impl QkHead3D {
         let mut active_ids = Vec::new();
         let mut seen = FxHashSet::default();
         let mut strong_non_r0 = 0usize;
+        let mut has_causal_specific = !self.has_neg_examples;
         for tok in tokens {
             if let Some(&id) = self.word_id.get(tok) {
                 if seen.insert(id) && norm3(&self.word_pos[id]) > 0.05 {
                     active_ids.push(id);
                     if !r0_vocab.contains(tok) && norm3(&self.word_pos[id]) > 0.12 {
                         strong_non_r0 += 1;
+                        if self.causal_specific.get(id).copied().unwrap_or(false) {
+                            has_causal_specific = true;
+                        }
                     }
                 }
             }
         }
-        if active_ids.is_empty() || strong_non_r0 == 0 {
+        if active_ids.is_empty() || strong_non_r0 == 0 || !has_causal_specific {
             return None;
         }
         let s2 = self.forward_state_ids(&active_ids);
@@ -1435,6 +1442,7 @@ impl QkHead3D {
         }
 
         let mut encoded: Vec<(Vec<usize>, Vec<bool>)> = Vec::with_capacity(examples.len());
+        let mut pos_examples = 0usize;
         for (prem, cons) in examples {
             let mut ids = Vec::new();
             let mut seen = FxHashSet::default();
@@ -1456,16 +1464,51 @@ impl QkHead3D {
                     any_t = true;
                 }
             }
-            if !ids.is_empty() && any_t {
+            if any_t {
+                pos_examples += 1;
+            }
+            // 保留全假负例（如「误认/错认」不含任何仪式后果！），把「被+头衔」无真谓词的样本拉回原点真空，严防懒惰误触！
+            if !ids.is_empty() {
                 encoded.push((ids, mask));
             }
         }
-        if encoded.len() < 6 {
+        if encoded.len() < 6 || pos_examples < 4 {
             return None;
         }
 
         let nw = word_names.len();
         let nt = target_rooms.len();
+        let mut target_seen: Vec<Vec<bool>> = vec![vec![false; nt]; nw];
+        let mut pos_occ = vec![0usize; nw];
+        let mut neg_occ = vec![0usize; nw];
+        let mut neg_examples = 0usize;
+        for (ids, mask) in &encoded {
+            let is_pos = mask.iter().any(|&b| b);
+            if !is_pos {
+                neg_examples += 1;
+            }
+            for &id in ids {
+                if is_pos {
+                    pos_occ[id] += 1;
+                    for ci in 0..nt {
+                        if mask[ci] {
+                            target_seen[id][ci] = true;
+                        }
+                    }
+                } else {
+                    neg_occ[id] += 1;
+                }
+            }
+        }
+        // 纯数据统计：当本头含 >= 3 个互斥目标（如 4 仪式 + 误会解开）时，覆盖全部 nt 个目标的词（如「被/队长/将军」）
+        // 属于不区分结果的背景载体词；推理时必须至少激活 1 颗真正区分目标的因果算子词（target_spread < nt 且 neg_occ == 0）！
+        let causal_specific: Vec<bool> = (0..nw)
+            .map(|u| {
+                let spread = target_seen[u].iter().filter(|&&b| b).count();
+                pos_occ[u] > 0 && neg_occ[u] == 0 && (nt < 3 || spread < nt)
+            })
+            .collect();
+        let has_neg_examples = neg_examples >= 2 || nt >= 3;
         let mut word_pos = Vec::with_capacity(nw);
         for _ in 0..nw {
             word_pos.push([
@@ -1497,6 +1540,8 @@ impl QkHead3D {
             word_names,
             word_id,
             word_pos,
+            causal_specific,
+            has_neg_examples,
             target_rooms,
             target_pos,
             w_q1: init_mat(),
@@ -1587,6 +1632,7 @@ impl QkHead3D {
                     }
 
                     let mut ds2 = [0.0f64; 3];
+                    let has_pos = mask.iter().any(|&b| b);
                     for ci in 0..nt {
                         let tc = op.target_pos[ci];
                         let diff = sub3(&s2, &tc);
@@ -1606,6 +1652,16 @@ impl QkHead3D {
                             for k in 0..3 {
                                 ds2[k] += coeff * diff[k];
                                 g_tp[ci][k] -= coeff * diff[k];
+                            }
+                        }
+                    }
+                    // 全假负例额外拉向原点真空，避免仅有「被+职称」却无真动作词时滑进任何后果圈！
+                    if !has_pos {
+                        let dn = norm3(&s2);
+                        if dn > 0.35 {
+                            let coeff = 2.0 * (dn - 0.35) / dn;
+                            for k in 0..3 {
+                                ds2[k] += coeff * s2[k];
                             }
                         }
                     }
@@ -1795,9 +1851,39 @@ pub struct LocalQkOperator3D {
     pub train_f1: f64,
 }
 
+/// 主动找关系（通道 2：B1「已知推未知」潜伏角色同构桥）：
+/// 当未直接进入局部 Q/K 算子的候选词 `source_word`（如「提拔」）与既有活跃因果算子 `target_word`（如「任命」）
+/// 在其他独立 `Mixed` 因果房里共同驱动同一汇聚后果（如 `@R(职级提高了)`）、具有一致的 `SE(3)` 角色向量与相对句位，
+/// 且无任何反义/互斥 V-冲突后果时，由 B1 跨列交叉自动发现此潜伏角色同构桥（绝不硬编码同义词表！）。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct B1LatentRoleBridge {
+    pub source_word: String,
+    pub target_word: String,
+    pub shared_outcome_rooms: Vec<usize>,
+    pub role_cosine: f64,
+    pub score: f64,
+}
+
 impl LocalQkOperator3D {
     pub fn head_count(&self) -> usize {
         self.heads.len()
+    }
+
+    /// 返回经留一「去成分找不同」剪枝后仍在本多头 Q/K 算子里真实起作用的非 `R_0` 因果算子词。
+    pub fn active_operator_words(&self, r0_vocab: &FxHashSet<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for head in &self.heads {
+            for (idx, w) in head.word_names.iter().enumerate() {
+                if !r0_vocab.contains(w)
+                    && norm3(&head.word_pos[idx]) > 0.12
+                    && !out.contains(w)
+                {
+                    out.push(w.clone());
+                }
+            }
+        }
+        out
     }
 
     /// 跨多头独立推演并汇聚全部落入各自作用半径 `r` 内的真后果（零跨头平均稀释、零硬编码）。
@@ -1806,18 +1892,83 @@ impl LocalQkOperator3D {
         tokens: &[String],
         r0_vocab: &FxHashSet<String>,
     ) -> Option<([f64; 3], Vec<(usize, f64, f64)>)> {
+        self.query_dynamic_with_bridges(tokens, r0_vocab, &[])
+            .map(|(s2, hits, _)| (s2, hits))
+    }
+
+    /// 带 B1 潜伏角色同构桥的多头 3×3 动态 Q/K 推演（零改写原头权重，仅在推理态将已验证同构词投影到目标算子坐标）：
+    /// 若 `tokens` 中某陌生谓词 `u`（如「提拔」）有 B1 自动发现的潜伏同构桥 `u -> v`（如 `提拔 -> 任命`），
+    /// 则在临时工作态中将其借位投向 `v` 参与 3×3 Q/K 挪动，并返回实际触发的桥清单记入 `DescentTrace`！
+    pub fn query_dynamic_with_bridges(
+        &self,
+        tokens: &[String],
+        r0_vocab: &FxHashSet<String>,
+        bridges: &[B1LatentRoleBridge],
+    ) -> Option<([f64; 3], Vec<(usize, f64, f64)>, Vec<(String, String, f64)>)> {
         if tokens.len() < 2 {
             return None;
         }
         let last_tok = tokens.last()?;
-        if !self.terminal_stars.contains(last_tok) {
-            return None;
+        let matched_terminal = self.terminal_stars.iter().find(|ts| {
+            last_tok == *ts || (ts.chars().count() >= 2 && last_tok.ends_with(ts.as_str()))
+        })?;
+        let mut eff_tokens: Vec<String> = tokens.to_vec();
+        if last_tok != matched_terminal {
+            eff_tokens.push(matched_terminal.clone());
+        }
+        let mut fired_bridges: Vec<(String, String, f64)> = Vec::new();
+        if !bridges.is_empty() {
+            let is_known_in_head = |w: &str| -> bool {
+                self.heads.iter().any(|h| {
+                    h.word_id
+                        .get(w)
+                        .map(|&id| norm3(&h.word_pos[id]) > 0.05)
+                        .unwrap_or(false)
+                })
+            };
+            // 收集单词与未入头的相邻双词拼接候选（防未见上下文把低频复合谓词拆成单字如 ["提","拔"]）
+            let mut query_cands: Vec<String> = Vec::with_capacity(tokens.len() * 2);
+            for i in 0..tokens.len() {
+                if !is_known_in_head(&tokens[i]) {
+                    query_cands.push(tokens[i].clone());
+                    if i + 1 < tokens.len() && !is_known_in_head(&tokens[i + 1]) {
+                        let merged2 = format!("{}{}", tokens[i], tokens[i + 1]);
+                        if !is_known_in_head(&merged2) {
+                            query_cands.push(merged2);
+                        }
+                    }
+                }
+            }
+            for cand in &query_cands {
+                if let Some(br) = bridges
+                    .iter()
+                    .filter(|b| {
+                        &b.source_word == cand
+                            && self.heads.iter().any(|h| {
+                                h.word_id
+                                    .get(&b.target_word)
+                                    .map(|&id| norm3(&h.word_pos[id]) > 0.12)
+                                    .unwrap_or(false)
+                            })
+                    })
+                    .max_by(|a, b| a.score.total_cmp(&b.score))
+                {
+                    if !eff_tokens.contains(&br.target_word) {
+                        eff_tokens.push(br.target_word.clone());
+                        fired_bridges.push((
+                            br.source_word.clone(),
+                            br.target_word.clone(),
+                            br.role_cosine,
+                        ));
+                    }
+                }
+            }
         }
         let mut best_s2 = [0.0; 3];
         let mut best_act = -1.0f64;
         let mut merged: FxHashMap<usize, (f64, f64)> = FxHashMap::default();
         for head in &self.heads {
-            if let Some((s2, hits)) = head.query_head(tokens, r0_vocab) {
+            if let Some((s2, hits)) = head.query_head(&eff_tokens, r0_vocab) {
                 for (cid, act, dist) in hits {
                     if act > best_act {
                         best_act = act;
@@ -1841,7 +1992,7 @@ impl LocalQkOperator3D {
             .map(|(cid, (a, d))| (cid, a, d))
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        Some((best_s2, out))
+        Some((best_s2, out, fired_bridges))
     }
 
     /// 端到端按需生长训练：先试 1 对 3×3 Q/K；若 `f1 < 0.995` 则自动检测后果互斥正交轴并长出独立多头 3×3 Q/K！
