@@ -402,6 +402,33 @@ impl HippocampusV2 {
         id
     }
 
+    /// 零遗忘批量增量追加背诵新句（仅 1 次批量更新开放词表统计 + 1 次重建骨架，消除逐句调用 `rebuild_skeletons()` 的 `O(N²)` 开销，绝不改写编码器权重！）。
+    pub fn memorize_new_sentences_batch(&mut self, sentences: &[String]) -> usize {
+        let trimmed: Vec<String> = sentences
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if let Some(ref mut boot) = self.bootstrapper {
+            boot.observe_sentences(&trimmed);
+        } else {
+            self.bootstrapper = Some(UnsupervisedBootstrapper::fit(
+                &trimmed,
+                self.cfg.bootstrap_cfg.clone(),
+            ));
+        }
+        let before = self.episodic.len();
+        for s in &trimmed {
+            let (tokens, _) = self.segment_text(s);
+            let _ = self.episodic.memorize(s, tokens);
+        }
+        self.episodic.rebuild_skeletons();
+        self.episodic.len().saturating_sub(before)
+    }
+
     /// 海马体 → 关系网络单向读句接口（只读，不接受反哺，不暴露内部 64 维向量）。
     pub fn read_sentence(&self, sentence: &str) -> ReadOutput {
         let trimmed = sentence.trim();
