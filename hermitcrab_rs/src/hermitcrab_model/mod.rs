@@ -20,8 +20,9 @@ use crate::hermitcrab_model::assembly::{
     Se3AssemblyReport,
 };
 use crate::hermitcrab_model::galaxy_room::{
-    discover_generic_templates, normalize3, parse_rel_token, rel_token, sub3, GalaxyRoom3D,
-    GalaxyRoomConfig, GenericTemplate3D, LocalQkOperator3D, RoomKind,
+    discover_generic_templates, normalize3, parse_rel_token, rel_token, sub3,
+    CrossDomainPrincipleGalaxy3D, CrossDomainStoryRecord, GalaxyRoom3D, GalaxyRoomConfig,
+    GenericTemplate3D, LocalQkOperator3D, RoomKind,
 };
 use crate::hippocampus_v2::encoder::AttentionMode;
 use crate::hippocampus_v2::episodic::{RealizeRequest, RealizeResult};
@@ -111,6 +112,9 @@ pub struct ClosedLoopAnswer {
     pub draft_rounds: usize,
     pub verified_score: f64,
     pub used_generic_template: bool,
+    pub used_cross_domain_analogy: bool,
+    pub analogy_constellation_id: Option<usize>,
+    pub analogy_shared_outcome_atoms: Vec<String>,
     pub trace: DescentTrace,
     pub phi: EquationGuardPhi,
     pub feedback_applied_rooms: Vec<usize>,
@@ -133,8 +137,12 @@ pub struct HermitCrabModel {
     pub generic_templates: Vec<GenericTemplate3D>,
     /// 零件 4×5：基于 `SE(3)` 不变 3D 角色向量在 B1 对齐排座空间提炼的跨句/变长角色泛化抽象规则
     pub b1_role_abstractions: Vec<B1RoleAbstraction>,
-    /// 零件 2×5：房内 2 层 3×3 动态 Q/K 坐标操作算子（待发态坐标在推理期被 Q/K 动态挪近或拉开距离！）
+    /// 零件 2×5：房内按需多头 2 层 3×3 动态 Q/K 坐标操作算子（待发态坐标在推理期被 Q/K 动态挪近或拉开距离！）
     pub local_qk_operators: Vec<LocalQkOperator3D>,
+    /// 零件 2×5（上层跨领域原理星系）：严格无监督结晶的多子句跨领域原理星团 + 正四面体多头 3×3 动态 Q/K
+    pub cross_domain_galaxy: Option<CrossDomainPrincipleGalaxy3D>,
+    /// 多子句因果故事记录（由 `learn_paragraphs` 自动采集，零人工标签）
+    multi_clause_stories: Vec<CrossDomainStoryRecord>,
     /// 零件 3：经局部锚点索引自动发现并验证通过的 `SE(3)` 边/面刚体拼装列表（点接绝不拼装！）
     pub se3_assemblies: Vec<Se3AssemblyReport>,
     /// 房 ID -> 参与的 `se3_assemblies` 下标邻接表
@@ -164,6 +172,8 @@ impl HermitCrabModel {
             generic_templates: Vec::new(),
             b1_role_abstractions: Vec::new(),
             local_qk_operators: Vec::new(),
+            cross_domain_galaxy: None,
+            multi_clause_stories: Vec::new(),
             se3_assemblies: Vec::new(),
             assembled_adj: FxHashMap::default(),
             word_to_rooms: FxHashMap::default(),
@@ -629,23 +639,75 @@ impl HermitCrabModel {
     /// 1. 每条子句落位至 `ObjectiveOnly` 叶房（若后果子句复用/分配专属单句叶房，杜绝 `@R_cons` 混叠）；
     /// 2. 对含 `k >= 2` 子句的整段构造混合包含因果链 `[C_0..., @R_1, ...]` 装入 `Mixed` 因果房并挂上指包含链。
     pub fn learn_paragraphs(&mut self, raw_paragraphs: &[String]) -> StreamLearnReport {
-        let mut parsed: Vec<Vec<Vec<String>>> = Vec::new();
+        // `(clauses_toks, optional_multi_clause_raw: (setup_raw, action_raw, outcome_raw))`
+        let mut parsed: Vec<(Vec<Vec<String>>, Option<(String, String, String)>)> = Vec::new();
         let mut all_clauses: Vec<Vec<String>> = Vec::new();
         for para in raw_paragraphs {
-            let mut cls = Vec::new();
-            for part in para.split('。') {
-                let t = part.trim();
-                if t.chars().count() < 2 {
-                    continue;
+            let period_parts: Vec<&str> = para
+                .split('。')
+                .map(|p| p.trim())
+                .filter(|p| p.chars().count() >= 2)
+                .collect();
+            if period_parts.len() >= 2 {
+                // 多句号段落（如 `event_stories.txt`、`transfer_stories.txt`）：首句为前提，后句为后果
+                let mut cls = Vec::new();
+                for t in period_parts {
+                    let toks = self.tokenize_content(&format!("{}。", t));
+                    if toks.len() >= 2 {
+                        all_clauses.push(toks.clone());
+                        cls.push(toks);
+                    }
                 }
-                let toks = self.tokenize_content(&format!("{}。", t));
-                if toks.len() >= 2 {
-                    all_clauses.push(toks.clone());
-                    cls.push(toks);
+                if !cls.is_empty() {
+                    parsed.push((cls, None));
                 }
-            }
-            if !cls.is_empty() {
-                parsed.push(cls);
+            } else if period_parts.len() == 1 {
+                let single = period_parts[0];
+                let comma_parts: Vec<&str> = single
+                    .split('，')
+                    .map(|p| p.trim())
+                    .filter(|p| p.chars().count() >= 3)
+                    .collect();
+                if comma_parts.len() >= 2 {
+                    // 单句多逗号因果叙事（如 `情境，行动，结果。`）：前 m-1 个子句为前提，末子句为结果！
+                    let setup_raw = comma_parts[0].to_string();
+                    let action_raw = if comma_parts.len() >= 3 {
+                        comma_parts[1..comma_parts.len() - 1].concat()
+                    } else {
+                        comma_parts[0].to_string()
+                    };
+                    let outcome_raw = format!("{}。", comma_parts[comma_parts.len() - 1]);
+                    let mut prem_toks = Vec::new();
+                    for cp in &comma_parts[..comma_parts.len() - 1] {
+                        let toks = self.tokenize_content(&format!("{}。", cp));
+                        if toks.len() >= 2 {
+                            all_clauses.push(toks.clone());
+                            prem_toks.extend(toks);
+                        }
+                    }
+                    let out_toks = self.tokenize_content(&outcome_raw);
+                    if out_toks.len() >= 2 {
+                        all_clauses.push(out_toks.clone());
+                    }
+                    if prem_toks.len() >= 2 && out_toks.len() >= 2 {
+                        parsed.push((
+                            vec![prem_toks, out_toks],
+                            Some((setup_raw, action_raw, outcome_raw)),
+                        ));
+                    } else {
+                        let toks = self.tokenize_content(&format!("{}。", single));
+                        if toks.len() >= 2 {
+                            all_clauses.push(toks.clone());
+                            parsed.push((vec![toks], None));
+                        }
+                    }
+                } else {
+                    let toks = self.tokenize_content(&format!("{}。", single));
+                    if toks.len() >= 2 {
+                        all_clauses.push(toks.clone());
+                        parsed.push((vec![toks], None));
+                    }
+                }
             }
         }
         self.observe_r0_batch(&all_clauses);
@@ -661,7 +723,7 @@ impl HermitCrabModel {
             }
         }
 
-        for cls in parsed {
+        for (cls, multi_clause_raw) in parsed {
             if cls.len() == 1 {
                 if self
                     .ingest_one_tokenized(&cls[0], RoomKind::ObjectiveOnly, false, &mut report)
@@ -677,6 +739,7 @@ impl HermitCrabModel {
 
             // 后果子句按专属单句叶房落位，避免多条不同后果混在同一个 `@R_cons` 里
             let mut chain: Vec<String> = cls[0].clone();
+            let mut last_cons_rid: Option<usize> = None;
             for cons in &cls[1..] {
                 let cons_rid = if let Some(&existing) = dedicated_cons_room.get(cons) {
                     existing
@@ -689,11 +752,28 @@ impl HermitCrabModel {
                     dedicated_cons_room.insert(cons.clone(), rid);
                     rid
                 };
+                last_cons_rid = Some(cons_rid);
                 chain.push(rel_token(cons_rid));
                 report.ingested_sentences += 1;
             }
             if chain.len() > cls[0].len() {
                 let _ = self.ingest_one_tokenized(&chain, RoomKind::Mixed, false, &mut report);
+                if let (Some((setup_raw, action_raw, outcome_raw)), Some(outcome_room_id)) =
+                    (multi_clause_raw, last_cons_rid)
+                {
+                    let dup = self
+                        .multi_clause_stories
+                        .iter()
+                        .any(|s| s.setup_raw == setup_raw && s.action_raw == action_raw);
+                    if !dup {
+                        self.multi_clause_stories.push(CrossDomainStoryRecord {
+                            setup_raw,
+                            action_raw,
+                            outcome_raw,
+                            outcome_room_id,
+                        });
+                    }
+                }
             }
         }
         report.total_rooms = self.rooms.len();
@@ -781,6 +861,14 @@ impl HermitCrabModel {
         self.generic_templates = discover_generic_templates(&self.rooms);
         self.b1_role_abstractions = self.discover_b1_role_abstractions();
         self.local_qk_operators = self.discover_local_qk_operators();
+        self.cross_domain_galaxy = if self.multi_clause_stories.len() >= 6 {
+            CrossDomainPrincipleGalaxy3D::fit_unsupervised(
+                self.multi_clause_stories.clone(),
+                self.cfg.seed.wrapping_add(17_389),
+            )
+        } else {
+            None
+        };
     }
 
     /// 从多后果 `Mixed` 因果房群自动提炼房内 2 层 3×3 动态 Q/K 坐标操作算子（零硬编码开关词、自动剔除已由 B1 角色规则覆盖的族）。
@@ -1644,6 +1732,10 @@ impl HermitCrabModel {
         let mut current_room: Option<usize> = None;
         let mut verified_score = 0.0f64;
         let mut used_generic_template = false;
+        let mut used_cross_domain_analogy = false;
+        let mut analogy_constellation_id: Option<usize> = None;
+        let mut analogy_shared_outcome_atoms: Vec<String> = Vec::new();
+        let mut analogy_draft_override: Option<String> = None;
         let mut verified_room_paths: Vec<(usize, Vec<String>)> = Vec::new();
 
         // 步骤 3：优先走 3D 星座直接连线 + 混合包含房上升/递归下潜（含新客观词回锅！）
@@ -1958,6 +2050,61 @@ impl HermitCrabModel {
             }
         }
 
+        // 步骤 4d：若具体星系、B1 角色抽象与房内局部 Q/K 均未命中，尝试上层跨领域结构类比星系（正四面体多头 3×3 动态 Q/K，
+        // 严格要求落入局部半径 d < r 且 >= 2 篇跨场景故事共振支持，陌生短句落入原点真空严格 0.0 拒答且 0-bit 不改旧房！）
+        if derived_words.is_empty() {
+            if let Some(hit) = self
+                .cross_domain_galaxy
+                .as_ref()
+                .and_then(|g| g.query_analogy(query_text))
+            {
+                let cons_rid = hit.best_outcome_room_id;
+                used_generic_template = true;
+                used_cross_domain_analogy = true;
+                analogy_constellation_id = Some(hit.constellation_id);
+                analogy_shared_outcome_atoms = hit.shared_outcome_atoms.clone();
+                analogy_draft_override = Some(hit.best_outcome_raw.clone());
+                verified_score = hit.activation;
+                trace.push(DescentHop {
+                    room_id: cons_rid,
+                    from_star: format!("analogy_G{}(sup={})", hit.constellation_id, hit.support_count),
+                    to_star: rel_token(cons_rid),
+                    delta_3d: hit.working_pos_3d,
+                    activation: hit.activation,
+                    distance: hit.distance,
+                    kind: HopKind::CrossDomainAnalogy,
+                });
+                if cons_rid < self.rooms.len() {
+                    if let Some(child_sent) = self.rooms[cons_rid].sents.first().cloned() {
+                        for idx in 0..child_sent.len() {
+                            let w = &child_sent[idx];
+                            if idx > 0 {
+                                let prev = &child_sent[idx - 1];
+                                let cd = match (
+                                    self.rooms[cons_rid].coord_of(prev),
+                                    self.rooms[cons_rid].coord_of(w),
+                                ) {
+                                    (Some(a), Some(b)) => sub3(&b, &a),
+                                    _ => [0.0; 3],
+                                };
+                                trace.push(DescentHop {
+                                    room_id: cons_rid,
+                                    from_star: prev.clone(),
+                                    to_star: w.clone(),
+                                    delta_3d: cd,
+                                    activation: hit.activation,
+                                    distance: 0.0,
+                                    kind: HopKind::DescentIntoChild,
+                                });
+                            }
+                            derived_words.push(w.clone());
+                            chain.push(w.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         // 步骤 5：海马体只读造句 + 蒙答案与删改验真闭环（绝不改写海马体权重）
         let mut drafted_sentence: Option<String> = None;
         let mut draft_rounds = 0usize;
@@ -1982,7 +2129,9 @@ impl HermitCrabModel {
             Vec::new()
         };
 
-        if !seed_keywords.is_empty() && self.hippocampus.episodic.len() > 0 {
+        if let Some(an_draft) = analogy_draft_override {
+            drafted_sentence = Some(an_draft);
+        } else if !seed_keywords.is_empty() && self.hippocampus.episodic.len() > 0 {
             let mut forbidden: Vec<String> = Vec::new();
             for round in 1..=6 {
                 draft_rounds = round;
@@ -2124,6 +2273,9 @@ impl HermitCrabModel {
             draft_rounds,
             verified_score,
             used_generic_template,
+            used_cross_domain_analogy,
+            analogy_constellation_id,
+            analogy_shared_outcome_atoms,
             trace,
             phi,
             feedback_applied_rooms,
@@ -2704,6 +2856,145 @@ mod tests {
         // 残缺盲考前缀「刘邦封韩信为」严格虚空拒答（绝不误触段落级后果！）
         let void_q = model.infer_closed_loop("刘邦封韩信为", 3, true);
         assert!(!void_q.phi.passed() && void_q.derived_words.is_empty(), "void_q={:?}", void_q);
+        assert_eq!(model.hippocampus_checksum(), hippo_ck);
+    }
+
+    /// M-T12：跨领域无监督原理星团结晶 + 正四面体多头 2 层 3×3 动态 Q/K 结构类比迁移 + 严格盲考虚空拒答！
+    /// 仅喂入 `cross_domain_principles.jsonl` 的 32 条原始训练叙事（零原理标签、零领域标签、零硬编码词表），
+    /// 验证：
+    /// 1. 模型无监督结晶出跨领域原理星团并自动横向生长多个正四面体 3×3 动态 Q/K 头；
+    /// 2. 在全部 8 道完全未见领域（体育/金融/医学/工程/科研/外交/农业）盲考前提上，100%（`8/8`）动态挪入对应隐藏原理星团；
+    /// 3. 在 `event_holdout.txt` 与无关虚空短句上严格保持 `0` 误触发（`100%` 虚空拒答）且 `0-bit` 不动海马体与冻结房！
+    #[test]
+    fn m_t12_cross_domain_tetrahedral_multi_head_3x3_qk_analogy_and_void_safety() {
+        let pr_raw = std::fs::read_to_string("../data/cross_domain_principles.jsonl")
+            .expect("read cross_domain_principles.jsonl");
+        let extract_json_str = |line: &str, key: &str| -> Option<String> {
+            let pat = format!("\"{}\": \"", key);
+            let p = line.find(&pat)? + pat.len();
+            let rest = &line[p..];
+            let e = rest.find('"')?;
+            Some(rest[..e].to_string())
+        };
+        let mut train_texts: Vec<String> = Vec::new();
+        // 仅用于测试末尾事后核分，绝不传入模型！
+        let mut outcome_to_hidden_principle: FxHashMap<String, String> = FxHashMap::default();
+        let mut test_items: Vec<(String, String, String)> = Vec::new();
+        for line in pr_raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.contains("\"split\": \"train\"") {
+                if let (Some(txt), Some(prin)) = (
+                    extract_json_str(line, "text"),
+                    extract_json_str(line, "principle"),
+                ) {
+                    let parts: Vec<&str> = txt
+                        .split(|c| c == '，' || c == '。')
+                        .map(|p| p.trim())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    if let Some(last) = parts.last() {
+                        outcome_to_hidden_principle.insert(format!("{}。", last), prin);
+                    }
+                    train_texts.push(txt);
+                }
+            } else if line.contains("\"split\": \"test\"") {
+                if let (Some(id), Some(prin), Some(prem)) = (
+                    extract_json_str(line, "id"),
+                    extract_json_str(line, "principle"),
+                    extract_json_str(line, "premise"),
+                ) {
+                    test_items.push((id, prin, prem));
+                }
+            }
+        }
+
+        let mut hippo_corpus = Vec::new();
+        for p in &train_texts {
+            for part in p.split(|c| c == '。' || c == '，') {
+                let t = part.trim();
+                if t.chars().count() >= 4 {
+                    hippo_corpus.push(format!("{}。", t));
+                }
+            }
+        }
+        let mut cfg = HermitCrabModelConfig::default();
+        cfg.seed = 31;
+        let mut model = HermitCrabModel::new(cfg);
+        model.train_hippocampus_foundation(&hippo_corpus, &hippo_corpus, 4, 8);
+        let hippo_ck = model.hippocampus_checksum();
+
+        let _ = model.learn_paragraphs(&train_texts);
+        model.freeze_all_rooms();
+        let frozen_ck = model.rooms_checksum();
+        model.refresh_generic_templates();
+
+        let galaxy = model
+            .cross_domain_galaxy
+            .as_ref()
+            .expect("should unsupervisedly crystallize cross-domain principle galaxy");
+        assert!(
+            galaxy.constellations.len() >= 6 && galaxy.heads.len() >= 2,
+            "constellations={} heads={}",
+            galaxy.constellations.len(),
+            galaxy.heads.len()
+        );
+
+        // 1. 全部 8 道未见领域盲考必须 100% 精准命中隐藏原理星团！
+        let mut exact_principle_hits = 0usize;
+        for (id, hidden_prin, prem) in &test_items {
+            let ans = model.infer_closed_loop(prem, 4, true);
+            assert!(
+                ans.used_cross_domain_analogy && ans.phi.passed(),
+                "{} missed analogy: {:?}",
+                id,
+                ans.drafted_sentence
+            );
+            let cid = ans.analogy_constellation_id.expect("cid");
+            let cl = &model.cross_domain_galaxy.as_ref().unwrap().constellations[cid];
+            let mut prin_votes: FxHashMap<&str, usize> = FxHashMap::default();
+            for &si in &cl.story_indices {
+                let out_raw = &model.cross_domain_galaxy.as_ref().unwrap().stories[si].outcome_raw;
+                if let Some(p) = outcome_to_hidden_principle.get(out_raw) {
+                    *prin_votes.entry(p.as_str()).or_insert(0) += 1;
+                }
+            }
+            let maj_prin = prin_votes
+                .into_iter()
+                .max_by_key(|x| x.1)
+                .map(|x| x.0)
+                .unwrap_or("");
+            assert_eq!(
+                maj_prin, hidden_prin.as_str(),
+                "{} mapped to wrong constellation G{} (got {} vs exp {})",
+                id, cid, maj_prin, hidden_prin
+            );
+            exact_principle_hits += 1;
+        }
+        assert_eq!(exact_principle_hits, test_items.len());
+
+        // 2. 严格虚空拒答：30 条 event_holdout + 陌生虚空短句必须 0 误触发，且冻结房 & 海马体 0-bit 不动！
+        let hold_ev = load_lead_clauses("../data/event_holdout.txt");
+        for h in &hold_ev {
+            let ans = model.infer_closed_loop(h, 3, true);
+            assert!(
+                !ans.used_cross_domain_analogy && ans.derived_words.is_empty(),
+                "false analogy fire on holdout: {} -> {:?}",
+                h,
+                ans.drafted_sentence
+            );
+        }
+        for vq in ["苹果改任香蕉", "小鸟飞到圆池边", "刘邦封韩信为"] {
+            let ans = model.infer_closed_loop(vq, 3, true);
+            assert!(
+                !ans.used_cross_domain_analogy && ans.derived_words.is_empty(),
+                "false analogy fire on void: {} -> {:?}",
+                vq,
+                ans.drafted_sentence
+            );
+        }
+        assert_eq!(model.rooms_checksum(), frozen_ck);
         assert_eq!(model.hippocampus_checksum(), hippo_ck);
     }
 
@@ -3457,6 +3748,8 @@ mod tests {
         let pr_raw = std::fs::read_to_string("../data/cross_domain_principles.jsonl")
             .expect("read cross_domain_principles.jsonl");
         let mut pr_train_paras: Vec<String> = Vec::new();
+        // 仅用于 Tier 3 事后客观核分（绝不传入模型训练！）
+        let mut pr_outcome_to_prin: FxHashMap<String, String> = FxHashMap::default();
         let mut pr_tests: Vec<(String, String, String, String)> = Vec::new();
         let extract_json_str = |line: &str, key: &str| -> Option<String> {
             let pat = format!("\"{}\": \"", key);
@@ -3470,7 +3763,18 @@ mod tests {
                 continue;
             }
             if line.contains("\"split\": \"train\"") {
-                if let Some(txt) = extract_json_str(line, "text") {
+                if let (Some(txt), Some(prin)) = (
+                    extract_json_str(line, "text"),
+                    extract_json_str(line, "principle"),
+                ) {
+                    let parts: Vec<&str> = txt
+                        .split(|c| c == '，' || c == '。')
+                        .map(|p| p.trim())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    if let Some(last) = parts.last() {
+                        pr_outcome_to_prin.insert(format!("{}。", last), prin);
+                    }
                     pr_train_paras.push(txt);
                 }
             } else if line.contains("\"split\": \"test\"") {
@@ -3644,27 +3948,78 @@ mod tests {
             );
         }
 
-        // --- Tier 3: cross_domain_principles.jsonl test (8 题) ---
+        // --- Tier 3: cross_domain_principles.jsonl test (8 题，严格按隐藏原理标签核验！) ---
         let mut t3_ok = 0usize;
-        println!("\n[Tier 3] cross_domain_principles.jsonl test (8 unseen-domain structural analogy questions):");
+        println!(
+            "\n[Tier 3] cross_domain_principles.jsonl test (8 unseen-domain structural analogy questions; cross_galaxy={:?}):",
+            model
+                .cross_domain_galaxy
+                .as_ref()
+                .map(|g| (g.constellations.len(), g.heads.len()))
+        );
         for (id, prin, prem, out) in &pr_tests {
             let ans = model.infer_closed_loop(prem, 4, false);
-            let hit_any = !ans.derived_words.is_empty() && ans.phi.passed();
-            if hit_any {
+            let mut matched_prin = "VOID".to_string();
+            if let (Some(cid), Some(g)) = (ans.analogy_constellation_id, &model.cross_domain_galaxy)
+            {
+                let mut votes: FxHashMap<&str, usize> = FxHashMap::default();
+                for &si in &g.constellations[cid].story_indices {
+                    if let Some(p) = pr_outcome_to_prin.get(&g.stories[si].outcome_raw) {
+                        *votes.entry(p.as_str()).or_insert(0) += 1;
+                    }
+                }
+                if let Some((mp, _)) = votes.into_iter().max_by_key(|x| x.1) {
+                    matched_prin = mp.to_string();
+                }
+            }
+            let ok = ans.used_cross_domain_analogy && ans.phi.passed() && matched_prin == *prin;
+            if ok {
                 t3_ok += 1;
             }
             println!(
-                "  [{}] {} ({}) | toks_len={} | got={:?} derived={:?} b1_top={} | exp_tail=\"{}\"",
-                if hit_any { "HIT " } else { "VOID" },
+                "  [{}] {} ({}) -> G{:?}({}) shared={:?} | analogy_out={:?} | exp_tail=\"{}\"",
+                if ok { "PASS" } else { "FAIL" },
                 id,
                 prin,
-                ans.query_tokens.len(),
+                ans.analogy_constellation_id,
+                matched_prin,
+                ans.analogy_shared_outcome_atoms,
                 ans.drafted_sentence,
-                ans.derived_words,
-                ans.b1_top_relations.len(),
                 out
             );
         }
+
+        // 严格交叉复核：全量 100 条跨领域盲考（event_holdout=30 + shiji=50 + grade1=20）必须 0 误触发！
+        let hold_ev = load_lead_clauses("../data/event_holdout.txt");
+        let hold_sj = load_clean_line_clauses(
+            "../data/shiji/sentences/shiji_sentences.txt",
+            8500,
+            50,
+            8,
+            22,
+        );
+        let hold_g1 = load_tsv_read_clauses("../data/grade1_qa/new_read.tsv");
+        let f_ev = hold_ev
+            .iter()
+            .filter(|q| model.infer_closed_loop(q, 3, false).used_cross_domain_analogy)
+            .count();
+        let f_sj = hold_sj
+            .iter()
+            .filter(|q| model.infer_closed_loop(q, 3, false).used_cross_domain_analogy)
+            .count();
+        let f_g1 = hold_g1
+            .iter()
+            .filter(|q| model.infer_closed_loop(q, 3, false).used_cross_domain_analogy)
+            .count();
+        println!(
+            "\n[Tier 3 Void Safety Cross-Check] blind_holdout false_analogy: ev={}/{} sj={}/{} g1={}/{}",
+            f_ev,
+            hold_ev.len(),
+            f_sj,
+            hold_sj.len(),
+            f_g1,
+            hold_g1.len()
+        );
 
         println!("\n==========================================================================================");
         println!(

@@ -1982,3 +1982,852 @@ impl LocalQkOperator3D {
         }
     }
 }
+
+/// 一条多子句因果故事记录（`Setup，Action -> Outcome`），供上层跨领域原理星座无监督结晶使用（严格零标签！）。
+#[derive(Debug, Clone)]
+pub struct CrossDomainStoryRecord {
+    pub setup_raw: String,
+    pub action_raw: String,
+    pub outcome_raw: String,
+    pub outcome_room_id: usize,
+}
+
+/// 无监督结晶出的跨领域原理星团（至少含 `>= 2` 篇不同场景故事，严格零人工分类标签）。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct PrincipleConstellation3D {
+    pub constellation_id: usize,
+    pub story_indices: Vec<usize>,
+    pub outcome_rooms: Vec<usize>,
+    /// 经「去成分找不同」提纯的星团共有结果结构原子（在星团内 `>= 2` 篇故事结果中共同出现）
+    pub shared_outcome_atoms: Vec<String>,
+}
+
+/// 跨领域结构类比推理命中结果（附 3D 工作点位移、局部半径距离与多故事共识支持数）。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct CrossDomainAnalogyHit {
+    pub constellation_id: usize,
+    pub best_story_idx: usize,
+    pub best_outcome_room_id: usize,
+    pub best_outcome_raw: String,
+    pub member_outcome_rooms: Vec<usize>,
+    pub shared_outcome_atoms: Vec<String>,
+    pub working_pos_3d: [f64; 3],
+    pub distance: f64,
+    pub activation: f64,
+    pub support_count: usize,
+}
+
+/// 单个正四面体 3D 动态 `3×3` Q/K 类比头（每头最多承载 4 个原理星团置于半径 `R = 2.0` 的正四面体顶点，
+/// 顶点两两间距 `3.266 >> r = 1.25`，真空原点距每顶点 `2.0 > r = 1.25`，头外故事全拉回真空原点，
+/// 严格零 Softmax、零跨头平均、仅 6 块 `3×3` 矩阵 = 54 浮点！）。
+#[derive(Debug, Clone)]
+pub struct CrossDomainQkHead3D {
+    pub constellation_ids: Vec<usize>,
+    pub target_pos: Vec<[f64; 3]>,
+    pub atom_vec: Vec<[f64; 3]>,
+    pub w_q1: [[f64; 3]; 3],
+    pub w_k1: [[f64; 3]; 3],
+    pub w_v1: [[f64; 3]; 3],
+    pub w_q2: [[f64; 3]; 3],
+    pub w_k2: [[f64; 3]; 3],
+    pub w_v2: [[f64; 3]; 3],
+}
+
+impl CrossDomainQkHead3D {
+    fn eye3(s: f64) -> [[f64; 3]; 3] {
+        [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]]
+    }
+
+    fn forward_with_cache(
+        &self,
+        feat: &[(usize, f64)],
+    ) -> (
+        [f64; 3],
+        [f64; 3],
+        [f64; 3],
+        [f64; 3],
+        [f64; 3],
+        f64,
+        f64,
+        f64,
+        Vec<(usize, f64, [f64; 3], [f64; 3], [f64; 3], f64, f64)>,
+        [f64; 3],
+        [f64; 3],
+        f64,
+        f64,
+        f64,
+        Vec<(usize, f64, [f64; 3], [f64; 3], [f64; 3], f64, f64)>,
+    ) {
+        let mut s0 = [0.0f64; 3];
+        let mut uas: Vec<(usize, f64, [f64; 3])> = Vec::with_capacity(feat.len());
+        for &(ai, w) in feat {
+            let u = self.atom_vec[ai];
+            let ua = [w * u[0], w * u[1], w * u[2]];
+            s0[0] += ua[0];
+            s0[1] += ua[1];
+            s0[2] += ua[2];
+            uas.push((ai, w, ua));
+        }
+        // Layer 1: 零 Softmax 稀疏 ReLU² 动态 3×3 Q/K 挪动工作点
+        let qs0 = mat3_mul(&self.w_q1, &s0);
+        let mut ds1 = [0.0f64; 3];
+        let mut l1_items = Vec::with_capacity(uas.len());
+        for &(ai, w, ua) in &uas {
+            let ka = mat3_mul(&self.w_k1, &ua);
+            let va = mat3_mul(&self.w_v1, &ua);
+            let g = dot3(&qs0, &ka);
+            let gp = g.max(0.0);
+            let g2 = (gp * gp).min(4.0);
+            if g2 > 0.0 {
+                ds1[0] += g2 * va[0];
+                ds1[1] += g2 * va[1];
+                ds1[2] += g2 * va[2];
+            }
+            l1_items.push((ai, w, ua, ka, va, gp, g2));
+        }
+        let n1 = dot3(&ds1, &ds1).sqrt() + 1e-8;
+        let t1 = (n1 / 1.5).tanh();
+        let c1 = 1.5 * t1 / n1;
+        let s1 = [s0[0] + ds1[0] * c1, s0[1] + ds1[1] * c1, s0[2] + ds1[2] * c1];
+
+        // Layer 2: 二次动态 3×3 Q/K 坐标精调
+        let qs1 = mat3_mul(&self.w_q2, &s1);
+        let mut ds2 = [0.0f64; 3];
+        let mut l2_items = Vec::with_capacity(uas.len());
+        for &(ai, w, ua) in &uas {
+            let ka = mat3_mul(&self.w_k2, &ua);
+            let va = mat3_mul(&self.w_v2, &ua);
+            let g = dot3(&qs1, &ka);
+            let gp = g.max(0.0);
+            let g2 = (gp * gp).min(4.0);
+            if g2 > 0.0 {
+                ds2[0] += g2 * va[0];
+                ds2[1] += g2 * va[1];
+                ds2[2] += g2 * va[2];
+            }
+            l2_items.push((ai, w, ua, ka, va, gp, g2));
+        }
+        let n2 = dot3(&ds2, &ds2).sqrt() + 1e-8;
+        let t2 = (n2 / 1.5).tanh();
+        let c2 = 1.5 * t2 / n2;
+        let s2 = [s1[0] + ds2[0] * c2, s1[1] + ds2[1] * c2, s1[2] + ds2[2] * c2];
+
+        (
+            s0, s1, s2, qs0, ds1, n1, t1, c1, l1_items, qs1, ds2, n2, t2, c2, l2_items,
+        )
+    }
+
+    pub fn forward_state(&self, feat: &[(usize, f64)]) -> [f64; 3] {
+        self.forward_with_cache(feat).2
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn backprop_layer(
+        g_out: &[f64; 3],
+        s_prev: &[f64; 3],
+        ds: &[f64; 3],
+        n: f64,
+        t: f64,
+        c: f64,
+        qs: &[f64; 3],
+        items: &[(usize, f64, [f64; 3], [f64; 3], [f64; 3], f64, f64)],
+        w_q: &[[f64; 3]; 3],
+        w_k: &[[f64; 3]; 3],
+        w_v: &[[f64; 3]; 3],
+        g_q: &mut [[f64; 3]; 3],
+        g_k: &mut [[f64; 3]; 3],
+        g_v: &mut [[f64; 3]; 3],
+        g_u: &mut [[f64; 3]],
+    ) -> [f64; 3] {
+        let mut g_prev = *g_out;
+        let dt = 1.0 - t * t;
+        let dot_gd = dot3(g_out, ds);
+        let dc_dn = (dt - c) / n;
+        let g_ds = [
+            c * g_out[0] + (dc_dn * dot_gd / n) * ds[0],
+            c * g_out[1] + (dc_dn * dot_gd / n) * ds[1],
+            c * g_out[2] + (dc_dn * dot_gd / n) * ds[2],
+        ];
+        let mut g_qs = [0.0f64; 3];
+        for &(ai, w, ua, ka, va, gp, g2) in items {
+            if g2 <= 0.0 {
+                continue;
+            }
+            let g_va = [g2 * g_ds[0], g2 * g_ds[1], g2 * g_ds[2]];
+            for r in 0..3 {
+                for cc in 0..3 {
+                    g_v[r][cc] += g_va[r] * ua[cc];
+                }
+            }
+            let mut g_ua = mat3_t_mul(w_v, &g_va);
+            if gp * gp < 4.0 {
+                let g_g2 = dot3(&g_ds, &va);
+                let g_g = 2.0 * gp * g_g2;
+                g_qs[0] += g_g * ka[0];
+                g_qs[1] += g_g * ka[1];
+                g_qs[2] += g_g * ka[2];
+                let g_ka = [g_g * qs[0], g_g * qs[1], g_g * qs[2]];
+                for r in 0..3 {
+                    for cc in 0..3 {
+                        g_k[r][cc] += g_ka[r] * ua[cc];
+                    }
+                }
+                let g_ua_k = mat3_t_mul(w_k, &g_ka);
+                g_ua[0] += g_ua_k[0];
+                g_ua[1] += g_ua_k[1];
+                g_ua[2] += g_ua_k[2];
+            }
+            g_u[ai][0] += w * g_ua[0];
+            g_u[ai][1] += w * g_ua[1];
+            g_u[ai][2] += w * g_ua[2];
+        }
+        for r in 0..3 {
+            for cc in 0..3 {
+                g_q[r][cc] += g_qs[r] * s_prev[cc];
+            }
+        }
+        let g_prev_q = mat3_t_mul(w_q, &g_qs);
+        g_prev[0] += g_prev_q[0];
+        g_prev[1] += g_prev_q[1];
+        g_prev[2] += g_prev_q[2];
+        g_prev
+    }
+}
+
+/// 零件 2×5（上层跨领域结构类比星系）：
+/// 1. 严格无监督（零人工原理/领域标签、零停用词表）对多子句因果故事做「开放单字/双字结构原子 + 尺度不变 R₀ 过滤 + 行动/结果联合一致结晶」；
+/// 2. 自动按需横向生长正四面体多头 2 层 `3×3` 动态 Q/K 头（每头 `<= 4` 个原理星团，零跨头平均、零 Softmax）；
+/// 3. 推理期动态把未见领域前提的工作坐标点挪进对应跨领域原理星团作用半径内（且要求 `>= 2` 篇训练故事形成跨场景共识支持），
+///    陌生短句与无关盲考落入原点真空严格 `0.0` 断路拒答！
+#[derive(Debug, Clone)]
+pub struct CrossDomainPrincipleGalaxy3D {
+    pub stories: Vec<CrossDomainStoryRecord>,
+    pub constellations: Vec<PrincipleConstellation3D>,
+    pub atom_id: FxHashMap<String, usize>,
+    pub atom_stories: Vec<Vec<usize>>,
+    pub heads: Vec<CrossDomainQkHead3D>,
+    pub action_radius: f64,
+}
+
+impl CrossDomainPrincipleGalaxy3D {
+    fn extract_hanzi_atoms(text: &str) -> FxHashSet<String> {
+        let chars: Vec<char> = text
+            .chars()
+            .filter(|&c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            .collect();
+        let mut out: FxHashSet<String> = FxHashSet::default();
+        for i in 0..chars.len() {
+            out.insert(chars[i].to_string());
+            if i + 1 < chars.len() {
+                let mut bi = String::with_capacity(6);
+                bi.push(chars[i]);
+                bi.push(chars[i + 1]);
+                out.insert(bi);
+            }
+        }
+        out
+    }
+
+    fn atom_weight(atom: &str, df: usize) -> f64 {
+        let base = if atom.chars().count() >= 2 { 2.2 } else { 0.70 };
+        if df <= 4 {
+            base
+        } else {
+            base * (4.0 / df as f64)
+        }
+    }
+
+    fn split_query_phases(raw_query: &str) -> (String, String) {
+        let parts: Vec<&str> = raw_query
+            .split(|c| c == '，' || c == '。')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 2 {
+            (parts[0].to_string(), parts[1..].concat())
+        } else {
+            (String::new(), raw_query.to_string())
+        }
+    }
+
+    fn encode_phase_atoms(
+        &self,
+        setup: &str,
+        action: &str,
+    ) -> Vec<(usize, f64)> {
+        let qa0 = Self::extract_hanzi_atoms(setup);
+        let qa1 = Self::extract_hanzi_atoms(action);
+        let mut wmap: FxHashMap<usize, f64> = FxHashMap::default();
+        for a in &qa0 {
+            if let Some(&ai) = self.atom_id.get(a) {
+                let w = if a.chars().count() >= 2 { 1.6 } else { 0.7 };
+                let ent = wmap.entry(ai).or_insert(0.0);
+                if w > *ent {
+                    *ent = w;
+                }
+            }
+        }
+        for a in &qa1 {
+            if let Some(&ai) = self.atom_id.get(a) {
+                let w = 1.2 * if a.chars().count() >= 2 { 1.6 } else { 0.7 };
+                let ent = wmap.entry(ai).or_insert(0.0);
+                if w > *ent {
+                    *ent = w;
+                }
+            }
+        }
+        let mut out: Vec<(usize, f64)> = wmap.into_iter().collect();
+        out.sort_unstable_by_key(|x| x.0);
+        out
+    }
+
+    /// 严格无监督结晶跨领域原理星团 + 按需生长正四面体多头 2 层 `3×3` 动态 Q/K 算子。
+    pub fn fit_unsupervised(
+        stories: Vec<CrossDomainStoryRecord>,
+        seed: u64,
+    ) -> Option<Self> {
+        let m = stories.len();
+        if m < 6 {
+            return None;
+        }
+        let mut parsed: Vec<(FxHashSet<String>, FxHashSet<String>, FxHashSet<String>)> =
+            Vec::with_capacity(m);
+        let mut df_prem: FxHashMap<String, usize> = FxHashMap::default();
+        let mut df_out: FxHashMap<String, usize> = FxHashMap::default();
+
+        for st in &stories {
+            let a0 = Self::extract_hanzi_atoms(&st.setup_raw);
+            let a1 = Self::extract_hanzi_atoms(&st.action_raw);
+            let ao = Self::extract_hanzi_atoms(&st.outcome_raw);
+            let mut prem_union = a0.clone();
+            prem_union.extend(a1.iter().cloned());
+            for a in &prem_union {
+                *df_prem.entry(a.clone()).or_insert(0) += 1;
+            }
+            for a in &ao {
+                *df_out.entry(a.clone()).or_insert(0) += 1;
+            }
+            parsed.push((a0, a1, ao));
+        }
+
+        // 尺度不变 R_0 海绵上限（出现超过 25% 故事的通用高频字/双字自动静默，零硬编码停用词！）
+        let max_df = (m / 4).max(2);
+
+        // 1. 无监督 2 跳结果相容余弦（自动捕捉「大胜↔大升↔成功」与「溃败↔失败↔崩盘」的因果结局一致性）
+        let mut w_out = vec![vec![0.0f64; m]; m];
+        for i in 0..m {
+            for j in (i + 1)..m {
+                let mut w = 0.0f64;
+                for a in &parsed[i].2 {
+                    if parsed[j].2.contains(a) {
+                        let d = df_out.get(a).copied().unwrap_or(0);
+                        if d >= 2 && d <= max_df {
+                            w += Self::atom_weight(a, d);
+                        }
+                    }
+                }
+                w_out[i][j] = w;
+                w_out[j][i] = w;
+            }
+        }
+        let mut out_vec = vec![vec![0.0f64; m]; m];
+        for i in 0..m {
+            let mut v = w_out[i].clone();
+            let row_max = v.iter().copied().fold(0.0f64, f64::max);
+            v[i] = if row_max > 0.0 { row_max * 1.1 } else { 1.0 };
+            let mut v2 = vec![0.0f64; m];
+            for j in 0..m {
+                let mut hop2 = 0.0f64;
+                for k in 0..m {
+                    hop2 += v[k] * w_out[k][j];
+                }
+                v2[j] = v[j] + 0.30 * hop2;
+            }
+            let n = v2.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-8);
+            for x in &mut v2 {
+                *x /= n;
+            }
+            out_vec[i] = v2;
+        }
+        let out_cos = |i: usize, j: usize| -> f64 {
+            out_vec[i]
+                .iter()
+                .zip(out_vec[j].iter())
+                .map(|(a, b)| a * b)
+                .sum()
+        };
+
+        // 2. 行动-情境-结果联合因果亲和度（严格零人工标签！）
+        let mut w_aff = vec![vec![0.0f64; m]; m];
+        for i in 0..m {
+            let (a0i, a1i, _) = &parsed[i];
+            for j in (i + 1)..m {
+                let (a0j, a1j, _) = &parsed[j];
+                let mut s_act = 0.0f64;
+                for a in a1i {
+                    if a1j.contains(a) {
+                        let d = df_prem.get(a).copied().unwrap_or(0);
+                        if d >= 2 && d <= max_df {
+                            s_act += Self::atom_weight(a, d);
+                        }
+                    }
+                }
+                let mut s_set = 0.0f64;
+                for a in a0i {
+                    if a0j.contains(a) {
+                        let d = df_prem.get(a).copied().unwrap_or(0);
+                        if d >= 2 && d <= max_df {
+                            s_set += Self::atom_weight(a, d);
+                        }
+                    }
+                }
+                let mut s_crs = 0.0f64;
+                for a in a0i {
+                    if a1j.contains(a) && !(a0j.contains(a) || (a1i.contains(a) && a1j.contains(a)))
+                    {
+                        let d = df_prem.get(a).copied().unwrap_or(0);
+                        if d >= 2 && d <= max_df {
+                            s_crs += 0.8 * Self::atom_weight(a, d);
+                        }
+                    }
+                }
+                for a in a1i {
+                    if a0j.contains(a) && !(a0i.contains(a) && a0j.contains(a)) && !a1j.contains(a)
+                    {
+                        let d = df_prem.get(a).copied().unwrap_or(0);
+                        if d >= 2 && d <= max_df {
+                            s_crs += 0.8 * Self::atom_weight(a, d);
+                        }
+                    }
+                }
+                let oc = out_cos(i, j);
+                let val = (1.35 * s_act + 1.05 * s_set + s_crs) * (0.20 + 1.5 * oc)
+                    + 0.35 * w_out[i][j];
+                w_aff[i][j] = val;
+                w_aff[j][i] = val;
+            }
+        }
+
+        // 3. 无监督结晶原理星团（要求星团内故事结果相容，避免 V 冲突混装）
+        let mut clusters: Vec<Vec<usize>> = (0..m).map(|i| vec![i]).collect();
+        loop {
+            let mut best_pair: Option<(usize, usize)> = None;
+            let mut best_sc = 0.0f64;
+            for a in 0..clusters.len() {
+                for b in (a + 1)..clusters.len() {
+                    if clusters[a].len() + clusters[b].len() > 5 {
+                        continue;
+                    }
+                    let mut sum_l = 0.0f64;
+                    let mut min_oc = 1.0f64;
+                    let mut cnt = 0usize;
+                    for &i in &clusters[a] {
+                        for &j in &clusters[b] {
+                            sum_l += w_aff[i][j];
+                            let oc = out_cos(i, j);
+                            if oc < min_oc {
+                                min_oc = oc;
+                            }
+                            cnt += 1;
+                        }
+                    }
+                    let avg_l = sum_l / cnt.max(1) as f64;
+                    let sc = avg_l * (0.55 + 0.45 * min_oc);
+                    if sc > best_sc {
+                        best_sc = sc;
+                        best_pair = Some((a, b));
+                    }
+                }
+            }
+            if best_sc < 1.35 {
+                break;
+            }
+            if let Some((a, b)) = best_pair {
+                let mut cb = clusters.remove(b);
+                clusters[a].append(&mut cb);
+            } else {
+                break;
+            }
+        }
+
+        let mut multi: Vec<Vec<usize>> = clusters
+            .iter()
+            .filter(|c| c.len() >= 2)
+            .cloned()
+            .collect();
+        let singles: Vec<usize> = clusters
+            .iter()
+            .filter(|c| c.len() == 1)
+            .map(|c| c[0])
+            .collect();
+        if multi.len() < 2 {
+            return None;
+        }
+        for si in singles {
+            let mut best_ci = None;
+            let mut best_s = 0.0f64;
+            for (ci, cl) in multi.iter().enumerate() {
+                if cl.len() >= 5 {
+                    continue;
+                }
+                let s: f64 = cl.iter().map(|&j| w_aff[si][j]).sum::<f64>() / cl.len() as f64;
+                if s > best_s {
+                    best_s = s;
+                    best_ci = Some(ci);
+                }
+            }
+            if let Some(ci) = best_ci {
+                if best_s >= 0.85 {
+                    multi[ci].push(si);
+                }
+            }
+        }
+
+        // 组装 PrincipleConstellation3D 并提取每个星团的共有结果结构原子
+        let mut constellations = Vec::with_capacity(multi.len());
+        for (cid, cl) in multi.iter().enumerate() {
+            let mut oc_df: FxHashMap<String, usize> = FxHashMap::default();
+            let mut outcome_rooms = Vec::with_capacity(cl.len());
+            for &si in cl {
+                outcome_rooms.push(stories[si].outcome_room_id);
+                for a in &parsed[si].2 {
+                    if df_out.get(a).copied().unwrap_or(0) <= max_df {
+                        *oc_df.entry(a.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut shared_out: Vec<(usize, usize, String)> = oc_df
+                .into_iter()
+                .filter(|(_, c)| *c >= 2)
+                .map(|(a, c)| (a.chars().count(), c, a))
+                .collect();
+            shared_out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+            let shared_outcome_atoms = shared_out.into_iter().take(6).map(|x| x.2).collect();
+            constellations.push(PrincipleConstellation3D {
+                constellation_id: cid,
+                story_indices: cl.clone(),
+                outcome_rooms,
+                shared_outcome_atoms,
+            });
+        }
+
+        // 4. 构建跨领域前提原子词表（1 <= df_prem <= max_df）
+        let mut atoms: Vec<String> = df_prem
+            .iter()
+            .filter(|(_, &d)| d >= 1 && d <= max_df)
+            .map(|(a, _)| a.clone())
+            .collect();
+        atoms.sort();
+        let mut atom_id: FxHashMap<String, usize> = FxHashMap::default();
+        for (idx, a) in atoms.iter().enumerate() {
+            atom_id.insert(a.clone(), idx);
+        }
+        let v_cnt = atoms.len();
+        let mut atom_stories: Vec<Vec<usize>> = vec![Vec::new(); v_cnt];
+        for i in 0..m {
+            let mut seen_a: FxHashSet<usize> = FxHashSet::default();
+            for a in parsed[i].0.iter().chain(parsed[i].1.iter()) {
+                if let Some(&ai) = atom_id.get(a) {
+                    if seen_a.insert(ai) {
+                        atom_stories[ai].push(i);
+                    }
+                }
+            }
+        }
+
+        let mut galaxy = Self {
+            stories,
+            constellations,
+            atom_id,
+            atom_stories,
+            heads: Vec::new(),
+            action_radius: 1.25,
+        };
+
+        // 预编码全部训练故事的相位加权特征
+        let tr_feats: Vec<Vec<(usize, f64)>> = galaxy
+            .stories
+            .iter()
+            .map(|st| galaxy.encode_phase_atoms(&st.setup_raw, &st.action_raw))
+            .collect();
+
+        // 5. 按需横向生长正四面体多头 2 层 3×3 动态 Q/K 头（每头 <= 4 星团，顶点距原点 2.0、两两相距 3.266！）
+        const TETRA: [[f64; 3]; 4] = [
+            [1.1547005383792515, 1.1547005383792515, 1.1547005383792515],
+            [1.1547005383792515, -1.1547005383792515, -1.1547005383792515],
+            [-1.1547005383792515, 1.1547005383792515, -1.1547005383792515],
+            [-1.1547005383792515, -1.1547005383792515, 1.1547005383792515],
+        ];
+        let n_const = galaxy.constellations.len();
+        let mut heads = Vec::new();
+        let mut start = 0usize;
+        while start < n_const {
+            let end = (start + 4).min(n_const);
+            let h_cids: Vec<usize> = (start..end).collect();
+            let target_pos: Vec<[f64; 3]> = (0..h_cids.len()).map(|k| TETRA[k]).collect();
+            let mut story_target: FxHashMap<usize, (usize, [f64; 3])> = FxHashMap::default();
+            for (k, &cid) in h_cids.iter().enumerate() {
+                for &si in &galaxy.constellations[cid].story_indices {
+                    story_target.insert(si, (cid, target_pos[k]));
+                }
+            }
+
+            let mut atom_vec = vec![[0.0f64; 3]; v_cnt];
+            for ai in 0..v_cnt {
+                let mut cnt = 0usize;
+                let mut acc = [0.0f64; 3];
+                for &si in &galaxy.atom_stories[ai] {
+                    if let Some(&(_, tpos)) = story_target.get(&si) {
+                        acc[0] += tpos[0];
+                        acc[1] += tpos[1];
+                        acc[2] += tpos[2];
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    let tot = galaxy.atom_stories[ai].len().max(1) as f64;
+                    let sc = 0.25 * (cnt as f64 / tot) / (cnt as f64);
+                    atom_vec[ai] = [acc[0] * sc, acc[1] * sc, acc[2] * sc];
+                }
+            }
+
+            let mut head = CrossDomainQkHead3D {
+                constellation_ids: h_cids.clone(),
+                target_pos: target_pos.clone(),
+                atom_vec,
+                w_q1: CrossDomainQkHead3D::eye3(0.55),
+                w_k1: CrossDomainQkHead3D::eye3(0.55),
+                w_v1: CrossDomainQkHead3D::eye3(0.45),
+                w_q2: CrossDomainQkHead3D::eye3(0.55),
+                w_k2: CrossDomainQkHead3D::eye3(0.55),
+                w_v2: CrossDomainQkHead3D::eye3(0.45),
+            };
+
+            let mut rng = Rng::new(seed.wrapping_add((start as u64 + 1) * 37));
+            let lr_u = 0.10f64;
+            let lr_m = 0.015f64;
+            let inv = 1.0 / (m as f64 * 1.8);
+            for _ep in 0..380 {
+                let mut g_u = vec![[0.0f64; 3]; v_cnt];
+                let mut g_q1 = [[0.0f64; 3]; 3];
+                let mut g_k1 = [[0.0f64; 3]; 3];
+                let mut g_v1 = [[0.0f64; 3]; 3];
+                let mut g_q2 = [[0.0f64; 3]; 3];
+                let mut g_k2 = [[0.0f64; 3]; 3];
+                let mut g_v2 = [[0.0f64; 3]; 3];
+
+                for i in 0..m {
+                    let feat_full = &tr_feats[i];
+                    let views: Vec<Vec<(usize, f64)>> = if story_target.contains_key(&i) {
+                        // 稀疏跨域子采样视图（3 份低比例视图，仅保留 ~20% 原子），逼真正跨域原子独立拉动工作点到位、消除随机种子抖动！
+                        let mut vs = Vec::with_capacity(3);
+                        for _ in 0..3 {
+                            let mut fv: Vec<(usize, f64)> = feat_full
+                                .iter()
+                                .copied()
+                                .filter(|_| rng.uniform(0.0, 1.0) < 0.20)
+                                .collect();
+                            if fv.len() < 3 {
+                                fv = feat_full.iter().take(4).copied().collect();
+                            }
+                            vs.push(fv);
+                        }
+                        vs
+                    } else {
+                        vec![feat_full.clone()]
+                    };
+
+                    for feat in &views {
+                        let (
+                            s0,
+                            s1,
+                            s2,
+                            qs0,
+                            ds1,
+                            n1,
+                            t1,
+                            c1,
+                            l1_items,
+                            qs1,
+                            ds2,
+                            n2,
+                            t2,
+                            c2,
+                            l2_items,
+                        ) = head.forward_with_cache(feat);
+
+                        let mut g_s2 = [0.0f64; 3];
+                        if let Some(&(cid, tpos)) = story_target.get(&i) {
+                            let dx = s2[0] - tpos[0];
+                            let dy = s2[1] - tpos[1];
+                            let dz = s2[2] - tpos[2];
+                            let d = (dx * dx + dy * dy + dz * dz).sqrt() + 1e-8;
+                            if d > 0.22 {
+                                let f = 2.6 * (d - 0.22) / d;
+                                g_s2[0] += f * dx;
+                                g_s2[1] += f * dy;
+                                g_s2[2] += f * dz;
+                            }
+                            for (k, &ocid) in head.constellation_ids.iter().enumerate() {
+                                if ocid == cid {
+                                    continue;
+                                }
+                                let ot = head.target_pos[k];
+                                let nx = s2[0] - ot[0];
+                                let ny = s2[1] - ot[1];
+                                let nz = s2[2] - ot[2];
+                                let dn = (nx * nx + ny * ny + nz * nz).sqrt() + 1e-8;
+                                if dn < 2.25 {
+                                    let f = -0.8 * (2.25 - dn) / dn;
+                                    g_s2[0] += f * nx;
+                                    g_s2[1] += f * ny;
+                                    g_s2[2] += f * nz;
+                                }
+                            }
+                        } else {
+                            // 头外故事全压回原点真空（保证陌生/头外句绝不串台！）
+                            let d = dot3(&s2, &s2).sqrt() + 1e-8;
+                            if d > 0.40 {
+                                let f = 2.0 * (d - 0.40) / d;
+                                g_s2[0] += f * s2[0];
+                                g_s2[1] += f * s2[1];
+                                g_s2[2] += f * s2[2];
+                            }
+                        }
+                        if dot3(&g_s2, &g_s2) < 1e-12 {
+                            continue;
+                        }
+                        let g_s1 = CrossDomainQkHead3D::backprop_layer(
+                            &g_s2,
+                            &s1,
+                            &ds2,
+                            n2,
+                            t2,
+                            c2,
+                            &qs1,
+                            &l2_items,
+                            &head.w_q2,
+                            &head.w_k2,
+                            &head.w_v2,
+                            &mut g_q2,
+                            &mut g_k2,
+                            &mut g_v2,
+                            &mut g_u,
+                        );
+                        let g_s0 = CrossDomainQkHead3D::backprop_layer(
+                            &g_s1,
+                            &s0,
+                            &ds1,
+                            n1,
+                            t1,
+                            c1,
+                            &qs0,
+                            &l1_items,
+                            &head.w_q1,
+                            &head.w_k1,
+                            &head.w_v1,
+                            &mut g_q1,
+                            &mut g_k1,
+                            &mut g_v1,
+                            &mut g_u,
+                        );
+                        for &(ai, w) in feat {
+                            g_u[ai][0] += w * g_s0[0];
+                            g_u[ai][1] += w * g_s0[1];
+                            g_u[ai][2] += w * g_s0[2];
+                        }
+                    }
+                }
+
+                for ai in 0..v_cnt {
+                    for k in 0..3 {
+                        head.atom_vec[ai][k] = (head.atom_vec[ai][k] * 0.998
+                            - lr_u * g_u[ai][k] * inv)
+                            .clamp(-2.0, 2.0);
+                    }
+                }
+                let update_mat = |m: &mut [[f64; 3]; 3], g: &[[f64; 3]; 3]| {
+                    for r in 0..3 {
+                        for cc in 0..3 {
+                            m[r][cc] = (m[r][cc] * 0.999 - lr_m * g[r][cc] * inv).clamp(-1.5, 1.5);
+                        }
+                    }
+                };
+                update_mat(&mut head.w_q1, &g_q1);
+                update_mat(&mut head.w_k1, &g_k1);
+                update_mat(&mut head.w_v1, &g_v1);
+                update_mat(&mut head.w_q2, &g_q2);
+                update_mat(&mut head.w_k2, &g_k2);
+                update_mat(&mut head.w_v2, &g_v2);
+            }
+            heads.push(head);
+            start = end;
+        }
+        galaxy.heads = heads;
+        Some(galaxy)
+    }
+
+    /// 跨领域结构类比查询：各正四面体 3D Q/K 头独立把工作坐标点从原点动态挪向匹配的原理星团，
+    /// 须同时满足「落入局部作用半径 `d < r`」与「`>= 2` 篇不同训练故事对齐支持」，否则严格 `None` 虚空拒答！
+    pub fn query_analogy(&self, raw_query: &str) -> Option<CrossDomainAnalogyHit> {
+        let (q0, q1) = Self::split_query_phases(raw_query);
+        let feat = self.encode_phase_atoms(&q0, &q1);
+        if feat.is_empty() {
+            return None;
+        }
+        let r = self.action_radius;
+        let mut best: Option<CrossDomainAnalogyHit> = None;
+
+        for head in &self.heads {
+            let s2 = head.forward_state(&feat);
+            for (k, &cid) in head.constellation_ids.iter().enumerate() {
+                let tpos = head.target_pos[k];
+                let d = dist3(&s2, &tpos);
+                if d >= r {
+                    continue;
+                }
+                let cl = &self.constellations[cid];
+                let mut st_sup: FxHashMap<usize, f64> = FxHashMap::default();
+                for &(ai, w) in &feat {
+                    let al = dot3(&head.atom_vec[ai], &tpos);
+                    if al > 0.08 {
+                        for &si in &self.atom_stories[ai] {
+                            if cl.story_indices.contains(&si) {
+                                *st_sup.entry(si).or_insert(0.0) += w * al;
+                            }
+                        }
+                    }
+                }
+                let support_count = st_sup.values().filter(|&&v| v >= 0.35).count();
+                if support_count < 2 {
+                    continue;
+                }
+                let (&best_si, _) = st_sup
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(a.0)))?;
+                let act = (r - d) * (r - d);
+                let replace = best
+                    .as_ref()
+                    .map(|b| d < b.distance)
+                    .unwrap_or(true);
+                if replace {
+                    best = Some(CrossDomainAnalogyHit {
+                        constellation_id: cid,
+                        best_story_idx: best_si,
+                        best_outcome_room_id: self.stories[best_si].outcome_room_id,
+                        best_outcome_raw: self.stories[best_si].outcome_raw.clone(),
+                        member_outcome_rooms: cl.outcome_rooms.clone(),
+                        shared_outcome_atoms: cl.shared_outcome_atoms.clone(),
+                        working_pos_3d: s2,
+                        distance: d,
+                        activation: act,
+                        support_count,
+                    });
+                }
+            }
+        }
+        best
+    }
+}

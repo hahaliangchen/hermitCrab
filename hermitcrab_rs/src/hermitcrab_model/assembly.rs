@@ -279,6 +279,7 @@ pub enum HopKind {
     Se3CrossRoomBridge,
     B1RoleVectorBridge,
     LocalQkDynamicMove,
+    CrossDomainAnalogy,
     GenericHubAxis,
     HippocampusDraftVerify,
 }

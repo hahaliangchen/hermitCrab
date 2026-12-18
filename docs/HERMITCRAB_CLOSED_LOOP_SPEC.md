@@ -1277,6 +1277,32 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
    - 复跑 1,589 句 6 大领域 × 3 种子大规模压测：**`300/300 (100.0%)`** 跨领域盲考虚空拒答零回退、跨阶段与盲考严格 **`0-bit` 不动**、6 领域记忆保持维持 **`99.36%`**、10 道经典闭环探针维持 **`10/10`**。
    - **下一步剩余攻关**：**Tier 3（`cross_domain_principles.jsonl` `test` 8 题跨领域结构类比迁移）** 仍为 `0/8`，待攻克跨领域无字面锚点时的结构同构对齐。
 
+### 第三十一轮：Tier 3 跨领域结构类比打穿（`0/8 → 8/8`）—— 三层真·泛化全线达成 `22/22` 且盲考零误触（2026-12-18）
+
+紧承第三十轮（`07f4f0e`）继续攻克最后一层 **Tier 3（`data/cross_domain_principles.jsonl` 8 道完全未见领域结构类比盲考题）**，严格遵守零人工原理/领域标签、零硬编码停用词/同义词表、零 Softmax、零跨头平均原则，复用与 Tier 2 一致的「按需多头 2 层 `3×3` 动态 Q/K」原语完成全线闭环（`task-1568 / task-1578`）：
+
+1. **三项核心结构落位（[galaxy_room.rs](../hermitcrab_rs/src/hermitcrab_model/galaxy_room.rs)、[assembly.rs](../hermitcrab_rs/src/hermitcrab_model/assembly.rs)、[hermitcrab_model/mod.rs](../hermitcrab_rs/src/hermitcrab_model/mod.rs)）**：
+   - **单句多逗号因果子句解析（`learn_paragraphs`）**：保留多句号段落原逻辑 `100%` 不动；对单句号且含 `>= 2` 个逗号子句的叙事（`情境，行动，结果。`），自动切分为前 `m-1` 句前提相位（`Setup + Action`）与末子句专属叶房 `@R_outcome`，同步写入 `Mixed` 因果房并登记 `CrossDomainStoryRecord`（零原理/领域标签）；
+   - **严格无监督跨领域原理星团结晶（`CrossDomainPrincipleGalaxy3D::fit_unsupervised`）**：抽取开放字符级单字/双字结构原子，用尺度不变 `R_0` 上限（`df <= M / 4`）自动静默高频虚字，结合「2 跳结果相容余弦 × 行动-情境-结果联合亲和度」避免同领域异结局串台（如 `p1_hist` vs `p8_hist`），在 32 条原始训练文本上无监督自然结晶出 **8 个跨领域原理星团**（对应全部 8 条隐藏原理，零标签泄漏）及各星团的「去成分找不同」共有结果原子；
+   - **正四面体多头 2 层 `3×3` 动态 Q/K + 真空原点守卫 + 多故事共识支持（`CrossDomainQkHead3D` / Step 4d）**：每头最多承载 `4` 个原理星团置于半径 `R = 2.0` 的正四面体顶点（两两间距 `3.266 >> r = 1.25`，原点距各顶点 `2.0 > r = 1.25`），自动横向生长 **2 组独立 3D 头**（零跨头平均），用精确反传训练原子 3D 向量与 6 块 `3×3` 矩阵（头内稀疏 20% 跨域子采样视图 + 头外故事全压回原点真空）；推理期须同时满足「落入局部半径 `d < 1.25`」与「`>= 2` 篇不同训练故事正向支持」才触发 `HopKind::CrossDomainAnalogy`，且严格只读 `0-bit` 不改任何旧房与海马体。
+2. **三层真·泛化全量战绩（`hermitcrab_model_three_tier_generalization_diagnostic`，`task-1568`）**：
+   - **Tier 1 (`data/transfer_holdout.txt`)**：**`8 / 8 (100.0%)`**（`B1` `SE(3)` 角色向量 `K × K` 跨格）
+   - **Tier 2 (`data/event_composition.txt`)**：**`6 / 6 (100.0%)`**（`exact_both = 5 / 6`，全部已学动词 `5/5 = 100%` 双后果精确全中，按需多头 `3×3` 动态 Q/K）
+   - **Tier 3 (`data/cross_domain_principles.jsonl` `test`，严格按隐藏原理标签事后核分)**：**`8 / 8 (100.0%)`**（`cross_galaxy = (8 constellations, 2 tetrahedral 3×3 heads)`）：
+     - `p1_test_1`（体育·破釜沉舟）→ `G0 (cut_retreat_win)`，`shared=["全力","大胜",...]`
+     - `p2_test_1`（金融·骄傲轻敌）→ `G1 (hubris_collapse)`，`shared=["突袭","败",...]`
+     - `p3_test_1`（体育·以退为进）→ `G3 (retreat_to_advance)`，`shared=["再","扩","胜"]`
+     - `p4_test_1`（医学·疏通堵塞）→ `G4 (unblock_bottleneck)`，`shared=["打通","提速","顺畅",...]`
+     - `p5_test_1`（工程·微裂垮塌）→ `G5 (small_crack_collapse)`，`shared=["崩","溃","痛",...]`
+     - `p6_test_1`（科研·化繁为简）→ `G6 (simplify_to_accelerate)`，`shared=["轻快","迅速","升","清",...]`
+     - `p7_test_1`（外交·借力制衡）→ `G7 (leverage_balance_weak_beats_strong)`，`shared=["反超","稳","破",...]`
+     - `p8_test_1`（农业·贪多分散）→ `G2 (overextend_dilute_fail)`，`shared=["全线","失败","崩",...]`
+   - **Tier 3 盲考防误触交叉复核**：`event_holdout=0/30`、`shiji=0/50`、`grade1=0/20`（**`100 / 100 = 100.0%` 严格零误触发**）。
+3. **全量安全与回归核验（`task-1578`）**：
+   - 全核心单测 **`35 / 35` 全绿**（`hippocampus_v2` `8` + `relation_v2` `15` + `hermitcrab_model` `12`，新增 **`M-T12`**，`0` 新增编译告警）；
+   - 复跑 1,589 句 6 大领域 × 3 种子大规模压测：**`300 / 300 (100.0%)`** 盲考虚空拒答零回退、跨阶段与盲考严格 **`0-bit` 不动 (`f:0, h:0`)**、6 领域记忆保持维持 **`99.36%`**、10 道经典闭环探针维持 **`10 / 10`**。
+   - **诚实边界说明**：当前 Tier 3 已能在完全未见领域下无监督归入正确原理星团、输出跨领域共有结果结构原子与最贴近的类比结局句，但尚**未**把目标新领域的新实体词（如 `血管 / 果树`）经海马体二次造句改写成目标领域新词结局句（这是下一步「跨领域实体替换造句」的天然演进方向，当前不伪造未见领域的领域名词）。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：
