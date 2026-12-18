@@ -101,6 +101,26 @@ pub struct B1RoleAbstraction {
     pub scorers: Vec<B1RoleOutcomeScorer>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstituteVerifyKind {
+    SingleRoom3D,
+    Se3AssembledSpace,
+    B1RoleAbstraction,
+    LocalQk3x3,
+    CrossDomainAnalogy,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SubstituteVerifyResult {
+    pub drafted_sentence: Option<String>,
+    pub guessed_words: Vec<String>,
+    pub rejected_guesses: Vec<String>,
+    pub rounds: usize,
+    pub verified_by: Option<SubstituteVerifyKind>,
+    pub verified_score: f64,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ClosedLoopAnswer {
@@ -110,6 +130,7 @@ pub struct ClosedLoopAnswer {
     pub derived_words: Vec<String>,
     pub drafted_sentence: Option<String>,
     pub draft_rounds: usize,
+    pub rejected_guesses: Vec<String>,
     pub verified_score: f64,
     pub used_generic_template: bool,
     pub used_cross_domain_analogy: bool,
@@ -1711,6 +1732,298 @@ impl HermitCrabModel {
         best
     }
 
+    /// 跨房 `SE(3)` 刚体拼装联合空间验真（Path V2）：
+    /// 若海马体造出的句子横跨两间已通过 `Edge/Face` 刚体拼装的叶房 `(ra, rb)`，
+    /// 检验前半段在 `ra` 连贯、经共享锚点交接后半段在 `rb` 连贯，杜绝单房查表误杀跨房组合新句！
+    fn verify_sentence_in_se3_assemblies(
+        &self,
+        raw_tokens: &[String],
+    ) -> Option<(usize, f64, Vec<String>)> {
+        if raw_tokens.len() < 3 || self.se3_assemblies.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, f64, Vec<String>)> = None;
+        for rep in &self.se3_assemblies {
+            if !matches!(rep.grade, AssemblyGrade::Edge | AssemblyGrade::Face) {
+                continue;
+            }
+            for &(ra, rb) in &[(rep.room_a, rep.room_b), (rep.room_b, rep.room_a)] {
+                let rma = &self.rooms[ra];
+                let rmb = &self.rooms[rb];
+                // 全句非 R_0 实词必须完整落在 `ra ∪ rb` 内（防跨题材拼装串台！）
+                let all_covered = raw_tokens.iter().all(|w| {
+                    self.r0_sponge_vocab.contains(w) || rma.contains_word(w) || rmb.contains_word(w)
+                });
+                if !all_covered {
+                    continue;
+                }
+                // 至少有一个共享锚点作为接力桥，且前半在 ra 连贯、后半在 rb 连贯
+                for split in 1..(raw_tokens.len() - 1) {
+                    if !rep.shared_stars.iter().any(|s| s == &raw_tokens[split]) {
+                        continue;
+                    }
+                    let left = self.filter_query_for_existing_room(&raw_tokens[..=split], rma);
+                    let right = self.filter_query_for_existing_room(&raw_tokens[split..], rmb);
+                    if left.len() < 2
+                        || right.len() < 2
+                        || !left.iter().all(|w| rma.contains_word(w))
+                        || !right.iter().all(|w| rmb.contains_word(w))
+                    {
+                        continue;
+                    }
+                    let ids_l: Vec<usize> =
+                        left.iter().filter_map(|w| rma.id_of.get(w).copied()).collect();
+                    let ids_r: Vec<usize> =
+                        right.iter().filter_map(|w| rmb.id_of.get(w).copied()).collect();
+                    let act_l = rma.trajectory_min_act_ids(&ids_l);
+                    let act_r = rmb.trajectory_min_act_ids(&ids_r);
+                    if act_l > 0.0 && act_r > 0.0 {
+                        let sc = act_l.min(act_r);
+                        if best.as_ref().map(|b| sc > b.1).unwrap_or(true) {
+                            best = Some((rb, sc, right));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// 统一多引擎反代入验真器（「海马体造句蒙答案 → 新词反代入关系层验真」核心裁判）：
+    /// 支持 4 条真实关系通道（零硬编码词表、零 Softmax、零平均）：
+    /// - Path V4（指定跨领域原理星团）：校验零旧领域串台实体（`df == 1`）+ 结局结构吻合激活星团；
+    /// - Path V3（指定目标后果房）：反代入 B1 `SE(3)` 角色跨格矩阵 或 房内多头 `3×3` 动态 Q/K，确认推出目标后果；
+    /// - Path V1（单间 3D 星座叶房）+ Path V2（`SE(3)` 刚体拼装联合空间）+ Path V3（开放组合泛化验真）。
+    /// 返回 `Ok((room_id, score, eff_path, kind))` 表示闭环成立；返回 `Err(bad_words)` 列出须拉黑重造的错误蒙词！
+    fn verify_draft_in_relation_layer(
+        &self,
+        draft_text: &str,
+        draft_tokens: &[String],
+        guessed_words: &[String],
+        expected_outcome_room: Option<usize>,
+        expected_analogy: Option<(usize, &str)>,
+    ) -> Result<(usize, f64, Vec<String>, SubstituteVerifyKind), Vec<String>> {
+        // Path V4：跨领域类比结局反代入校验（先抓旧领域串台词拉黑，再检结果极性与星团吻合度）
+        if let Some((cid, raw_query)) = expected_analogy {
+            if let Some(g) = &self.cross_domain_galaxy {
+                let foreign = g.detect_foreign_domain_tokens(draft_tokens, raw_query, cid);
+                if !foreign.is_empty() {
+                    return Err(foreign);
+                }
+                let sc = g.verify_outcome_constellation(draft_text, cid);
+                if sc > 0.0 {
+                    let rep_rid = g.constellations[cid]
+                        .outcome_rooms
+                        .first()
+                        .copied()
+                        .unwrap_or(0);
+                    return Ok((rep_rid, sc, draft_tokens.to_vec(), SubstituteVerifyKind::CrossDomainAnalogy));
+                }
+            }
+            return Err(guessed_words.to_vec());
+        }
+
+        // Path V3（目标后果约束）：将海马体蒙词后的完整句反代入 B1 角色矩阵与多头 3×3 动态 Q/K！
+        if let Some(exp_rid) = expected_outcome_room {
+            if let Some((pred_rid, sc, _, _)) = self.query_b1_role_abstraction(draft_tokens) {
+                if pred_rid == exp_rid {
+                    return Ok((
+                        pred_rid,
+                        sc,
+                        draft_tokens.to_vec(),
+                        SubstituteVerifyKind::B1RoleAbstraction,
+                    ));
+                }
+            }
+            for op in &self.local_qk_operators {
+                if let Some((_, hits)) = op.query_dynamic(draft_tokens, &self.r0_sponge_vocab) {
+                    if let Some(&(_, act, _)) = hits.iter().find(|(cid, _, _)| *cid == exp_rid) {
+                        return Ok((
+                            exp_rid,
+                            act,
+                            draft_tokens.to_vec(),
+                            SubstituteVerifyKind::LocalQk3x3,
+                        ));
+                    }
+                }
+            }
+            return Err(guessed_words.to_vec());
+        }
+
+        // Path V1：单间 3D 星座叶房精确连贯验真
+        if let Some((rid, act, eff)) = self.verify_sentence_in_rooms(draft_tokens) {
+            return Ok((rid, act, eff, SubstituteVerifyKind::SingleRoom3D));
+        }
+        // Path V2：`SE(3)` 刚体拼装跨房联合空间验真
+        if let Some((rid, act, eff)) = self.verify_sentence_in_se3_assemblies(draft_tokens) {
+            return Ok((rid, act, eff, SubstituteVerifyKind::Se3AssembledSpace));
+        }
+        // Path V3（无目标约束泛化验真）：B1 角色跨格或房内多头 3×3 Q/K 能稳定推出后果
+        if let Some((pred_rid, sc, _, _)) = self.query_b1_role_abstraction(draft_tokens) {
+            return Ok((
+                pred_rid,
+                sc,
+                draft_tokens.to_vec(),
+                SubstituteVerifyKind::B1RoleAbstraction,
+            ));
+        }
+        for op in &self.local_qk_operators {
+            if let Some((_, hits)) = op.query_dynamic(draft_tokens, &self.r0_sponge_vocab) {
+                if let Some(&(cid, act, _)) = hits.first() {
+                    return Ok((
+                        cid,
+                        act,
+                        draft_tokens.to_vec(),
+                        SubstituteVerifyKind::LocalQk3x3,
+                    ));
+                }
+            }
+        }
+        Err(guessed_words.to_vec())
+    }
+
+    /// 显式「定位关键词 → 海马体造句蒙答案 → 反代入关系层多引擎验真 → 错词拉黑重造」闭环入口（全程严格只读 `0-bit` 不改权重！）。
+    pub fn draft_and_verify_with_goal(
+        &self,
+        seed_keywords: &[String],
+        expected_outcome_room: Option<usize>,
+        directed_hints: &[(String, String)],
+        max_rounds: usize,
+    ) -> SubstituteVerifyResult {
+        let mut forbidden: Vec<String> = Vec::new();
+        let mut rejected_guesses: Vec<String> = Vec::new();
+        let mut rounds = 0usize;
+        if seed_keywords.is_empty() || self.hippocampus.episodic.len() == 0 {
+            return SubstituteVerifyResult {
+                drafted_sentence: None,
+                guessed_words: Vec::new(),
+                rejected_guesses,
+                rounds,
+                verified_by: None,
+                verified_score: 0.0,
+            };
+        }
+
+        // 仅当某词本身不是骨架锚点、但其海马体切分后的每个子词都是骨架锚点时（如 "改任" -> ["改", "任"]）才展开，
+        // 实体槽位词（如 "小兵"、"大将军"）保持整词入槽，避免被拆成碎字占位！
+        let mut norm_seeds: Vec<String> = Vec::new();
+        for kw in seed_keywords {
+            if self.hippocampus.episodic.has_skeleton_anchor(kw) {
+                if !norm_seeds.contains(kw) {
+                    norm_seeds.push(kw.clone());
+                }
+            } else {
+                let toks = self.tokenize_content(kw);
+                if toks.len() >= 2
+                    && toks
+                        .iter()
+                        .all(|t| self.hippocampus.episodic.has_skeleton_anchor(t))
+                {
+                    for t in toks {
+                        if !norm_seeds.contains(&t) {
+                            norm_seeds.push(t);
+                        }
+                    }
+                } else if !norm_seeds.contains(kw) {
+                    norm_seeds.push(kw.clone());
+                }
+            }
+        }
+        let mut protected_tokens: FxHashSet<String> = FxHashSet::default();
+        for kw in seed_keywords.iter().chain(norm_seeds.iter()) {
+            protected_tokens.insert(kw.clone());
+            for t in self.tokenize_content(kw) {
+                protected_tokens.insert(t);
+            }
+        }
+
+        let expand_hint_tok = |s: &str| -> String {
+            if self.hippocampus.episodic.has_skeleton_anchor(s) {
+                s.to_string()
+            } else {
+                let toks = self.tokenize_content(s);
+                if toks.len() >= 2
+                    && toks
+                        .iter()
+                        .all(|t| self.hippocampus.episodic.has_skeleton_anchor(t))
+                {
+                    toks[0].clone()
+                } else {
+                    s.to_string()
+                }
+            }
+        };
+        let norm_hints: Vec<(String, String)> = directed_hints
+            .iter()
+            .map(|(a, b)| (expand_hint_tok(a), expand_hint_tok(b)))
+            .collect();
+
+        for round in 1..=max_rounds.max(1) {
+            rounds = round;
+            let draft = self.hippocampus.realize_sentence(&RealizeRequest {
+                key_words: norm_seeds.clone(),
+                forbidden_words: forbidden.clone(),
+                directed_hints: norm_hints.clone(),
+                frame_hint: None,
+            });
+            if draft.sentence.is_empty() {
+                break;
+            }
+            let draft_toks = self.tokenize_content(&draft.sentence);
+            match self.verify_draft_in_relation_layer(
+                &draft.sentence,
+                &draft_toks,
+                &draft.guessed_words,
+                expected_outcome_room,
+                None,
+            ) {
+                Ok((_, sc, _, kind)) => {
+                    return SubstituteVerifyResult {
+                        drafted_sentence: Some(draft.sentence),
+                        guessed_words: draft.guessed_words,
+                        rejected_guesses,
+                        rounds,
+                        verified_by: Some(kind),
+                        verified_score: sc,
+                    };
+                }
+                Err(bad_words) => {
+                    let mut added_any = false;
+                    // 1. 优先拉黑海马体本次蒙进来的槽位实词（绝不拉黑保护种子词与固定句法锚点！）
+                    let candidates: Vec<String> = bad_words
+                        .into_iter()
+                        .filter(|w| !protected_tokens.contains(w))
+                        .collect();
+                    for bad in candidates {
+                        if !forbidden.contains(&bad) {
+                            forbidden.push(bad.clone());
+                            rejected_guesses.push(bad);
+                            added_any = true;
+                        }
+                    }
+                    // 2. 若本次草稿不含可拉黑的槽位蒙词（例如原句召回缺少修饰词，仅多出固定骨架锚点「为」），
+                    //    则精确跳过该整句本身，绝不误杀固定骨架锚点，让海马体顺移尝试下一条候选句！
+                    if !added_any && !forbidden.contains(&draft.sentence) {
+                        forbidden.push(draft.sentence.clone());
+                        rejected_guesses.push(draft.sentence.clone());
+                        added_any = true;
+                    }
+                    if !added_any {
+                        break;
+                    }
+                }
+            }
+        }
+        SubstituteVerifyResult {
+            drafted_sentence: None,
+            guessed_words: Vec::new(),
+            rejected_guesses,
+            rounds,
+            verified_by: None,
+            verified_score: 0.0,
+        }
+    }
+
     /// 正式 6 步闭环推理入口（完全对齐 `HERMITCRAB_MODEL_DESIGN.md` 第四节）：
     /// 1. 只读海马体精准分词；
     /// 2. 沿上指链表唤醒顶层 3D 关系词进 B1 临时大矩阵定大框（算完立刻清场）；
@@ -1735,7 +2048,8 @@ impl HermitCrabModel {
         let mut used_cross_domain_analogy = false;
         let mut analogy_constellation_id: Option<usize> = None;
         let mut analogy_shared_outcome_atoms: Vec<String> = Vec::new();
-        let mut analogy_draft_override: Option<String> = None;
+        let mut analogy_fallback_outcome: Option<String> = None;
+        let mut rejected_guesses: Vec<String> = Vec::new();
         let mut verified_room_paths: Vec<(usize, Vec<String>)> = Vec::new();
 
         // 步骤 3：优先走 3D 星座直接连线 + 混合包含房上升/递归下潜（含新客观词回锅！）
@@ -2063,7 +2377,7 @@ impl HermitCrabModel {
                 used_cross_domain_analogy = true;
                 analogy_constellation_id = Some(hit.constellation_id);
                 analogy_shared_outcome_atoms = hit.shared_outcome_atoms.clone();
-                analogy_draft_override = Some(hit.best_outcome_raw.clone());
+                analogy_fallback_outcome = Some(hit.best_outcome_raw.clone());
                 verified_score = hit.activation;
                 trace.push(DescentHop {
                     room_id: cons_rid,
@@ -2105,80 +2419,203 @@ impl HermitCrabModel {
             }
         }
 
-        // 步骤 5：海马体只读造句 + 蒙答案与删改验真闭环（绝不改写海马体权重）
+        // 步骤 5：海马体只读造句 + 蒙答案与多引擎反代入验真闭环（绝不改写海马体权重）
         let mut drafted_sentence: Option<String> = None;
         let mut draft_rounds = 0usize;
         let mut draft_verified = !derived_words.is_empty() && verified_score > 0.0;
 
-        // 构造造句关键客观词：若为因果下潜后果则用后果词造句，否则用问句核心词+推出词造句
-        let seed_keywords: Vec<String> = if trace
-            .hops
-            .iter()
-            .any(|h| h.kind == HopKind::DescentIntoChild)
-        {
-            derived_words.clone()
-        } else if !derived_words.is_empty() {
-            let mut kw = query_tokens.clone();
-            for w in &derived_words {
-                if !kw.contains(w) {
-                    kw.push(w.clone());
+        if let Some(cid) = analogy_constellation_id {
+            // Tier 3 跨领域类比正式接入「关键词定位 → 海马体造句蒙词 → 反代入原理星团验真 + 拉黑旧领域串台词重造」闭环！
+            let mut target_anchors: Vec<String> = Vec::new();
+            for tok in &query_tokens {
+                if tok.chars().count() >= 2
+                    && !self.r0_sponge_vocab.contains(tok)
+                    && !self.word_to_rooms.contains_key(tok)
+                    && !target_anchors.contains(tok)
+                {
+                    target_anchors.push(tok.clone());
+                    if target_anchors.len() >= 2 {
+                        break;
+                    }
                 }
             }
-            kw
-        } else {
-            Vec::new()
-        };
+            if target_anchors.is_empty() {
+                if let Some(first_c) = query_tokens
+                    .iter()
+                    .find(|t| t.chars().count() >= 2 && !self.r0_sponge_vocab.contains(*t))
+                {
+                    target_anchors.push(first_c.clone());
+                }
+            }
+            let mut outcome_keys: Vec<String> = analogy_shared_outcome_atoms
+                .iter()
+                .filter(|a| a.chars().count() >= 2)
+                .take(2)
+                .cloned()
+                .collect();
+            if outcome_keys.is_empty() {
+                outcome_keys.extend(analogy_shared_outcome_atoms.iter().take(2).cloned());
+            }
+            let mut analogy_seeds: Vec<String> = target_anchors.clone();
+            for okw in &outcome_keys {
+                if !analogy_seeds.contains(okw) {
+                    analogy_seeds.push(okw.clone());
+                }
+            }
+            let mut directed_hints: Vec<(String, String)> = Vec::new();
+            if let (Some(subj), Some(out_k)) = (target_anchors.first(), outcome_keys.first()) {
+                directed_hints.push((subj.clone(), out_k.clone()));
+            }
 
-        if let Some(an_draft) = analogy_draft_override {
-            drafted_sentence = Some(an_draft);
-        } else if !seed_keywords.is_empty() && self.hippocampus.episodic.len() > 0 {
-            let mut forbidden: Vec<String> = Vec::new();
-            for round in 1..=6 {
-                draft_rounds = round;
-                let draft: RealizeResult = self.hippocampus.realize_sentence(&RealizeRequest {
-                    key_words: seed_keywords.clone(),
-                    forbidden_words: forbidden.clone(),
-                    directed_hints: Vec::new(),
-                    frame_hint: None,
-                });
-                if draft.sentence.is_empty() {
-                    break;
-                }
-                let draft_toks = self.tokenize_content(&draft.sentence);
-                // 若海马体顺手蒙了新词，拉回 3D 星座房验真；不匹配就删掉该蒙词重造！
-                if draft.guessed_words.is_empty() {
-                    drafted_sentence = Some(draft.sentence);
-                    break;
-                }
-                if let Some((v_rid, v_act, v_eff)) = self.verify_sentence_in_rooms(&draft_toks) {
-                    drafted_sentence = Some(draft.sentence);
-                    verified_score = verified_score.max(v_act);
-                    draft_verified = true;
-                    trace.push(DescentHop {
-                        room_id: v_rid,
-                        from_star: "hippo_draft".to_string(),
-                        to_star: draft.guessed_words.join("+"),
-                        delta_3d: [0.0; 3],
-                        activation: v_act,
-                        distance: 0.0,
-                        kind: HopKind::HippocampusDraftVerify,
+            if !analogy_seeds.is_empty() && self.hippocampus.episodic.len() > 0 {
+                let mut forbidden: Vec<String> = Vec::new();
+                for round in 1..=6 {
+                    draft_rounds = round;
+                    let draft = self.hippocampus.realize_sentence(&RealizeRequest {
+                        key_words: analogy_seeds.clone(),
+                        forbidden_words: forbidden.clone(),
+                        directed_hints: directed_hints.clone(),
+                        frame_hint: None,
                     });
-                    verified_room_paths.push((v_rid, v_eff));
-                    break;
-                } else {
-                    for bad in draft.guessed_words {
-                        if !forbidden.contains(&bad) {
-                            forbidden.push(bad);
+                    if draft.sentence.is_empty() {
+                        break;
+                    }
+                    let draft_toks = self.tokenize_content(&draft.sentence);
+                    match self.verify_draft_in_relation_layer(
+                        &draft.sentence,
+                        &draft_toks,
+                        &draft.guessed_words,
+                        None,
+                        Some((cid, query_text)),
+                    ) {
+                        Ok((v_rid, v_sc, _, _)) => {
+                            drafted_sentence = Some(draft.sentence);
+                            verified_score = verified_score.max(v_sc);
+                            draft_verified = true;
+                            trace.push(DescentHop {
+                                room_id: v_rid,
+                                from_star: format!("hippo_analogy_r{}", round),
+                                to_star: if draft.guessed_words.is_empty() {
+                                    outcome_keys.join("+")
+                                } else {
+                                    draft.guessed_words.join("+")
+                                },
+                                delta_3d: [0.0; 3],
+                                activation: v_sc,
+                                distance: 0.0,
+                                kind: HopKind::HippocampusDraftVerify,
+                            });
+                            break;
+                        }
+                        Err(bad_words) => {
+                            let mut added = false;
+                            for bad in bad_words {
+                                if !forbidden.contains(&bad) {
+                                    forbidden.push(bad.clone());
+                                    rejected_guesses.push(bad);
+                                    added = true;
+                                }
+                            }
+                            if !added {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if drafted_sentence.is_none() {
+                drafted_sentence = analogy_fallback_outcome;
+            }
+        } else {
+            // 构造造句关键客观词：若为因果下潜后果则用后果词造句，否则用问句核心词+推出词造句
+            let seed_keywords: Vec<String> = if trace
+                .hops
+                .iter()
+                .any(|h| h.kind == HopKind::DescentIntoChild)
+            {
+                derived_words.clone()
+            } else if !derived_words.is_empty() {
+                let mut kw = query_tokens.clone();
+                for w in &derived_words {
+                    if !kw.contains(w) {
+                        kw.push(w.clone());
+                    }
+                }
+                kw
+            } else {
+                Vec::new()
+            };
+
+            if !seed_keywords.is_empty() && self.hippocampus.episodic.len() > 0 {
+                let mut forbidden: Vec<String> = Vec::new();
+                for round in 1..=6 {
+                    draft_rounds = round;
+                    let draft: RealizeResult = self.hippocampus.realize_sentence(&RealizeRequest {
+                        key_words: seed_keywords.clone(),
+                        forbidden_words: forbidden.clone(),
+                        directed_hints: Vec::new(),
+                        frame_hint: None,
+                    });
+                    if draft.sentence.is_empty() {
+                        break;
+                    }
+                    let draft_toks = self.tokenize_content(&draft.sentence);
+                    // 若海马体顺手蒙了新词，拉回关系层多引擎（3D 星座 / SE(3) 拼装 / B1 / 3×3 Q/K）反代入验真；不匹配就拉黑重造！
+                    if draft.guessed_words.is_empty() {
+                        drafted_sentence = Some(draft.sentence);
+                        break;
+                    }
+                    match self.verify_draft_in_relation_layer(
+                        &draft.sentence,
+                        &draft_toks,
+                        &draft.guessed_words,
+                        None,
+                        None,
+                    ) {
+                        Ok((v_rid, v_act, v_eff, kind)) => {
+                            drafted_sentence = Some(draft.sentence);
+                            verified_score = verified_score.max(v_act);
+                            draft_verified = true;
+                            trace.push(DescentHop {
+                                room_id: v_rid,
+                                from_star: format!("hippo_draft:{:?}", kind),
+                                to_star: draft.guessed_words.join("+"),
+                                delta_3d: [0.0; 3],
+                                activation: v_act,
+                                distance: 0.0,
+                                kind: HopKind::HippocampusDraftVerify,
+                            });
+                            if matches!(
+                                kind,
+                                SubstituteVerifyKind::SingleRoom3D
+                                    | SubstituteVerifyKind::Se3AssembledSpace
+                            ) {
+                                verified_room_paths.push((v_rid, v_eff));
+                            }
+                            break;
+                        }
+                        Err(bad_words) => {
+                            let mut added = false;
+                            for bad in bad_words {
+                                if !forbidden.contains(&bad) {
+                                    forbidden.push(bad.clone());
+                                    rejected_guesses.push(bad);
+                                    added = true;
+                                }
+                            }
+                            if !added {
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 若直接推出为空但问句含多个已知客观词（例如残缺线索 `{刘邦, 封, 赵王}`），启动海马体主动蒙词试探 + 3D 星座验真闭环！
+        // 若直接推出为空但问句含多个已知客观词（例如残缺线索 `{刘邦, 封, 赵王}`），启动海马体主动蒙词试探 + 关系层多引擎验真闭环！
         if derived_words.is_empty() && query_tokens.len() >= 2 && self.hippocampus.episodic.len() > 0
         {
-            // 仅当问句所有非 R_0 实词均至少出现在同一间底层星座房里时才允许海马体蒙词（严格防跨题材/留出幻觉！）
+            // 仅当问句所有非 R_0 实词均至少出现在同一间底层星座房或同一对已验证 SE(3) 拼装房里时才允许海马体蒙词（严格防跨题材/留出幻觉！）
             let non_r0_q: Vec<&String> = query_tokens
                 .iter()
                 .filter(|w| !self.r0_sponge_vocab.contains(*w))
@@ -2194,8 +2631,17 @@ impl HermitCrabModel {
                         })
                     })
                     .unwrap_or(false);
+            let has_assembled_pair = !has_common_room
+                && !non_r0_q.is_empty()
+                && self.se3_assemblies.iter().any(|rep| {
+                    matches!(rep.grade, AssemblyGrade::Edge | AssemblyGrade::Face)
+                        && non_r0_q.iter().all(|w| {
+                            self.rooms[rep.room_a].contains_word(w)
+                                || self.rooms[rep.room_b].contains_word(w)
+                        })
+                });
 
-            if has_common_room {
+            if has_common_room || has_assembled_pair {
                 let mut forbidden: Vec<String> = Vec::new();
                 for round in 1..=6 {
                     draft_rounds = round;
@@ -2209,33 +2655,51 @@ impl HermitCrabModel {
                         break;
                     }
                     let draft_toks = self.tokenize_content(&draft.sentence);
-                    if let Some((v_rid, v_act, v_eff)) = self.verify_sentence_in_rooms(&draft_toks)
-                    {
-                        drafted_sentence = Some(draft.sentence);
-                        for gw in &draft.guessed_words {
-                            derived_words.push(gw.clone());
+                    match self.verify_draft_in_relation_layer(
+                        &draft.sentence,
+                        &draft_toks,
+                        &draft.guessed_words,
+                        None,
+                        None,
+                    ) {
+                        Ok((v_rid, v_act, v_eff, kind)) => {
+                            drafted_sentence = Some(draft.sentence);
+                            for gw in &draft.guessed_words {
+                                derived_words.push(gw.clone());
+                            }
+                            verified_score = v_act;
+                            draft_verified = true;
+                            trace.push(DescentHop {
+                                room_id: v_rid,
+                                from_star: format!("hippo_guess:{:?}", kind),
+                                to_star: draft.guessed_words.join("+"),
+                                delta_3d: [0.0; 3],
+                                activation: v_act,
+                                distance: 0.0,
+                                kind: HopKind::HippocampusDraftVerify,
+                            });
+                            if matches!(
+                                kind,
+                                SubstituteVerifyKind::SingleRoom3D
+                                    | SubstituteVerifyKind::Se3AssembledSpace
+                            ) {
+                                verified_room_paths.push((v_rid, v_eff));
+                            }
+                            break;
                         }
-                        verified_score = v_act;
-                        draft_verified = true;
-                        trace.push(DescentHop {
-                            room_id: v_rid,
-                            from_star: "hippo_guess".to_string(),
-                            to_star: draft.guessed_words.join("+"),
-                            delta_3d: [0.0; 3],
-                            activation: v_act,
-                            distance: 0.0,
-                            kind: HopKind::HippocampusDraftVerify,
-                        });
-                        verified_room_paths.push((v_rid, v_eff));
-                        break;
-                    } else if !draft.guessed_words.is_empty() {
-                        for bad in draft.guessed_words {
-                            if !forbidden.contains(&bad) {
-                                forbidden.push(bad);
+                        Err(bad_words) => {
+                            let mut added = false;
+                            for bad in bad_words {
+                                if !forbidden.contains(&bad) {
+                                    forbidden.push(bad.clone());
+                                    rejected_guesses.push(bad);
+                                    added = true;
+                                }
+                            }
+                            if !added {
+                                break;
                             }
                         }
-                    } else {
-                        break;
                     }
                 }
             }
@@ -2271,6 +2735,7 @@ impl HermitCrabModel {
             derived_words,
             drafted_sentence,
             draft_rounds,
+            rejected_guesses,
             verified_score,
             used_generic_template,
             used_cross_domain_analogy,
@@ -2996,6 +3461,254 @@ mod tests {
         }
         assert_eq!(model.rooms_checksum(), frozen_ck);
         assert_eq!(model.hippocampus_checksum(), hippo_ck);
+    }
+
+    /// M-T13：完整「关系定位关键词 → 海马体造句顺手蒙答案 → 新词反代入关系层多引擎验真 → 错词拉黑重造」闭环！
+    /// 覆盖全部 4 条非单房死记验真通道：
+    /// 1. B1 角色矩阵反代入验真（给定残缺词 `[小兵, 改任]` + 目标 `职级提高了` → 海马体蒙出低位词被 B1 拉黑重造 → 最终蒙出高位词闭环通过！）；
+    /// 2. 房内多头 `3×3` 动态 Q/K 反代入验真（给定残缺词 + 目标 `仪式取消了` → 蒙错修饰词被 3×3 Q/K 拉黑重造 → 蒙出 `没有` 闭环通过！）；
+    /// 3. `SE(3)` 刚体拼装联合空间验真（横跨两间拼装房的组合句不再被单房查表误杀！）；
+    /// 4. Tier 3 跨领域类比造句循环（医学前提 `血管堵塞→支架撑开通道` 经海马体造句 + 反代入原理星团验真、自动拉黑旧领域串台词、0-bit 不动海马体与冻结房！）。
+    #[test]
+    fn m_t13_hippocampus_guess_and_relation_substitute_verify_loop_across_b1_qk_se3_and_analogy() {
+        // --- Part A & B: B1 角色矩阵 + 多头 3×3 Q/K 反代入验真闭环（使用仓库真实语料，零手写特例！） ---
+        let base_sents = load_unique_clauses("../data/self_explanation.txt");
+        let tr_paras: Vec<String> = std::fs::read_to_string("../data/transfer_stories.txt")
+            .expect("read transfer_stories.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let ev_paras: Vec<String> = std::fs::read_to_string("../data/event_stories.txt")
+            .expect("read event_stories.txt")
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        let mut hippo_corpus = base_sents.clone();
+        for p in &tr_paras {
+            for part in p.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 3 {
+                    hippo_corpus.push(format!("{}。", t));
+                }
+            }
+        }
+        for p in &ev_paras {
+            for part in p.split('。') {
+                let t = part.trim();
+                if t.chars().count() >= 3 {
+                    hippo_corpus.push(format!("{}。", t));
+                }
+            }
+        }
+        let mut cfg = HermitCrabModelConfig::default();
+        cfg.seed = 31;
+        let mut model = HermitCrabModel::new(cfg);
+        model.train_hippocampus_foundation(&hippo_corpus, &hippo_corpus, 8, 12);
+
+        let _ = model.learn_stream_batch(&base_sents);
+        model.freeze_all_rooms();
+        let _ = model.learn_paragraphs(&tr_paras);
+        model.freeze_all_rooms();
+        let _ = model.learn_paragraphs(&ev_paras);
+        model.freeze_all_rooms();
+        model.refresh_generic_templates();
+        let hippo_ck = model.hippocampus_checksum();
+        let rooms_ck = model.rooms_checksum();
+
+        // 找到「职级提高了。」的专属叶房 ID
+        let up_rid = model
+            .rooms
+            .iter()
+            .find(|r| {
+                r.kind == RoomKind::ObjectiveOnly
+                    && r.raw_sents
+                        .first()
+                        .map(|s| s.concat() == "职级提高了")
+                        .unwrap_or(false)
+            })
+            .expect("up room")
+            .id;
+
+        // Part A: 给出残缺词 ["小兵", "改任"] + 目标「职级提高了。」（限定「小兵」在前！）
+        // 即使海马体首轮蒙出低位词（如学徒/见习工/水手），B1 跨格验真会立刻判定不对、拉黑重造，直到蒙出高位词（掌柜/厂长/船长/大将军）通过！
+        let seed_a: Vec<String> = vec!["小兵", "改任"].into_iter().map(String::from).collect();
+        let res_a = model.draft_and_verify_with_goal(
+            &seed_a,
+            Some(up_rid),
+            &[("小兵".to_string(), "改任".to_string())],
+            10,
+        );
+        assert_eq!(
+            res_a.verified_by,
+            Some(SubstituteVerifyKind::B1RoleAbstraction),
+            "Part A failed: {:?}",
+            res_a
+        );
+        let draft_a = res_a.drafted_sentence.as_deref().unwrap_or("");
+        assert!(
+            draft_a.contains("小兵")
+                && (draft_a.contains("掌柜")
+                    || draft_a.contains("厂长")
+                    || draft_a.contains("船长")
+                    || draft_a.contains("大将军")),
+            "Part A expected high-rank completion, got {:?}",
+            res_a
+        );
+
+        // Part B: 给出目标「仪式取消了。」+ 残缺事件词 ["周宁", "任命", "林青", "队长"]（缺「没有」！）
+        // 海马体若先蒙出「正在/已经/准备」，多头 3×3 动态 Q/K 会立刻判错并拉黑重造，直到蒙出「没有」闭环成立！
+        let cancel_rid = model
+            .rooms
+            .iter()
+            .find(|r| {
+                r.kind == RoomKind::ObjectiveOnly
+                    && r.raw_sents
+                        .first()
+                        .map(|s| s.concat() == "仪式取消了")
+                        .unwrap_or(false)
+            })
+            .expect("cancel room")
+            .id;
+        let seed_b: Vec<String> = vec!["周宁", "任命", "林青", "队长"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let hints_b = vec![
+            ("周宁".to_string(), "任命".to_string()),
+            ("任命".to_string(), "林青".to_string()),
+            ("林青".to_string(), "队长".to_string()),
+        ];
+        let res_b = model.draft_and_verify_with_goal(&seed_b, Some(cancel_rid), &hints_b, 24);
+        assert_eq!(
+            res_b.verified_by,
+            Some(SubstituteVerifyKind::LocalQk3x3),
+            "Part B failed: {:?}",
+            res_b
+        );
+        assert!(
+            !res_b.rejected_guesses.is_empty(),
+            "Part B expected wrong guesses rejected before hitting '没有': {:?}",
+            res_b
+        );
+        assert!(
+            res_b
+                .drafted_sentence
+                .as_deref()
+                .unwrap_or("")
+                .contains("没有"),
+            "Part B expected '没有' modifier, got {:?}",
+            res_b
+        );
+        assert_eq!(model.hippocampus_checksum(), hippo_ck);
+        assert_eq!(model.rooms_checksum(), rooms_ck);
+
+        // --- Part C: SE(3) 跨房刚体拼装联合空间验真（Path V2） ---
+        let mut cfg_c = HermitCrabModelConfig::default();
+        cfg_c.seed = 31;
+        let mut mc = HermitCrabModel::new(cfg_c);
+        let se3_s1 = vec!["甲队", "经", "桥头", "渡河", "入城"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let se3_s2 = vec!["桥头", "渡河", "入城", "大捷"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let _ = mc.learn_tokenized_batch(&[se3_s1]);
+        mc.freeze_all_rooms();
+        let _ = mc.learn_tokenized_batch(&[se3_s2]);
+        mc.freeze_all_rooms();
+        let se3_st = mc.discover_se3_assemblies(1e-4);
+        assert!(
+            se3_st.edge_count + se3_st.face_count >= 1,
+            "Part C expected SE(3) assembly: {:?}",
+            se3_st
+        );
+        let cross_toks: Vec<String> = vec!["甲队", "经", "桥头", "渡河", "入城", "大捷"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let ver_c = mc.verify_draft_in_relation_layer(
+            "甲队经桥头渡河入城大捷。",
+            &cross_toks,
+            &["大捷".to_string()],
+            None,
+            None,
+        );
+        assert!(
+            matches!(ver_c, Ok((_, _, _, SubstituteVerifyKind::Se3AssembledSpace))),
+            "Part C expected Se3AssembledSpace verification, got {:?}",
+            ver_c
+        );
+
+        // --- Part D: Tier 3 跨领域类比正式走海马体造句 + 反代入拉黑旧领域串台词闭环 ---
+        let pr_raw = std::fs::read_to_string("../data/cross_domain_principles.jsonl")
+            .expect("read cross_domain_principles.jsonl");
+        let extract_json_str = |line: &str, key: &str| -> Option<String> {
+            let pat = format!("\"{}\": \"", key);
+            let p = line.find(&pat)? + pat.len();
+            let rest = &line[p..];
+            let e = rest.find('"')?;
+            Some(rest[..e].to_string())
+        };
+        let mut pr_trains = Vec::new();
+        for line in pr_raw.lines() {
+            if line.contains("\"split\": \"train\"") {
+                if let Some(txt) = extract_json_str(line, "text") {
+                    pr_trains.push(txt);
+                }
+            }
+        }
+        let mut pr_hippo = Vec::new();
+        for p in &pr_trains {
+            for part in p.split(|c| c == '。' || c == '，') {
+                let t = part.trim();
+                if t.chars().count() >= 4 {
+                    pr_hippo.push(format!("{}。", t));
+                }
+            }
+        }
+        let mut cfg_d = HermitCrabModelConfig::default();
+        cfg_d.seed = 31;
+        let mut md = HermitCrabModel::new(cfg_d);
+        md.train_hippocampus_foundation(&pr_hippo, &pr_hippo, 4, 8);
+        let h_ck_d = md.hippocampus_checksum();
+        let _ = md.learn_paragraphs(&pr_trains);
+        md.freeze_all_rooms();
+        let r_ck_d = md.rooms_checksum();
+        md.refresh_generic_templates();
+
+        let med_ans = md.infer_closed_loop(
+            "患者血管局部狭窄堵塞供血不足胸闷危急，医生精准定位阻塞点植入支架撑开通道，",
+            4,
+            true,
+        );
+        assert!(med_ans.used_cross_domain_analogy && med_ans.phi.passed());
+        assert!(med_ans.draft_rounds >= 1, "expected Hippocampus draft loop");
+        assert!(
+            med_ans
+                .trace
+                .hops
+                .iter()
+                .any(|h| h.kind == HopKind::HippocampusDraftVerify),
+            "expected HippocampusDraftVerify in trace: {:?}",
+            med_ans.trace.summary()
+        );
+        let med_draft = med_ans.drafted_sentence.as_deref().unwrap_or("");
+        // 绝不得携带旧领域独有串台实体（如 瓶颈锁 / 河道 / 产线 / 航运）！
+        for foreign in ["瓶颈锁", "河道", "产线", "航运", "水患"] {
+            assert!(
+                !med_draft.contains(foreign),
+                "Part D leaked foreign domain token '{}' in draft={:?}",
+                foreign,
+                med_draft
+            );
+        }
+        assert_eq!(md.hippocampus_checksum(), h_ck_d);
+        assert_eq!(md.rooms_checksum(), r_ck_d);
     }
 
     /// 正式串联模型整体训练与留出盲测基准（全量 96 段 event_stories + 全量 137 句 self_explanation + 全量 16 段 transfer_stories，
@@ -3977,13 +4690,15 @@ mod tests {
                 t3_ok += 1;
             }
             println!(
-                "  [{}] {} ({}) -> G{:?}({}) shared={:?} | analogy_out={:?} | exp_tail=\"{}\"",
+                "  [{}] {} ({}) -> G{:?}({}) shared={:?} | r={} rej={:?} draft={:?} | exp_tail=\"{}\"",
                 if ok { "PASS" } else { "FAIL" },
                 id,
                 prin,
                 ans.analogy_constellation_id,
                 matched_prin,
                 ans.analogy_shared_outcome_atoms,
+                ans.draft_rounds,
+                ans.rejected_guesses,
                 ans.drafted_sentence,
                 out
             );

@@ -450,6 +450,12 @@ impl SparseEpisodicBank {
         }
     }
 
+    pub fn has_skeleton_anchor(&self, token: &str) -> bool {
+        self.skeletons
+            .iter()
+            .any(|s| s.anchor_tokens.iter().any(|a| a == token))
+    }
+
     /// 快速造句 + 蒙答案：
     /// 接收推理层定位出的关键客观词（可以还不全）+ 被删掉的 `forbidden_words`，
     /// 一次性排座出句；若缺槽位则顺手从死记库/骨架槽位池里蒙出候选词并在 `guessed_words` 中回报。
@@ -489,10 +495,11 @@ impl SparseEpisodicBank {
         for hit in &hits {
             if hit.matched_cues == unique_keys.len() {
                 let entry = &self.entries[hit.entry_id];
-                if entry
-                    .content_tokens
-                    .iter()
-                    .any(|t| forbidden.contains(t.as_str()))
+                if forbidden.contains(entry.raw_text.as_str())
+                    || entry
+                        .content_tokens
+                        .iter()
+                        .any(|t| forbidden.contains(t.as_str()))
                 {
                     continue;
                 }
@@ -607,6 +614,9 @@ impl SparseEpisodicBank {
                     }
 
                     let sent: String = assembled_tokens.concat();
+                    if forbidden.contains(sent.as_str()) {
+                        continue;
+                    }
                     let mut energy = encoder.score_swap(&sent).fluency_energy;
                     if !self.check_order_conflicts(&assembled_tokens).is_empty() {
                         energy += 10.0;
@@ -698,6 +708,9 @@ impl SparseEpisodicBank {
                         }
 
                         let sent: String = assembled_tokens.concat();
+                        if forbidden.contains(sent.as_str()) {
+                            continue;
+                        }
                         let mut energy = encoder.score_swap(&sent).fluency_energy;
                         if !self.check_order_conflicts(&assembled_tokens).is_empty() {
                             energy += 10.0;
@@ -747,15 +760,142 @@ impl SparseEpisodicBank {
             };
         }
 
-        // 3. 保底直接拼接
-        let fallback = unique_keys.join("");
-        let score = encoder.score_swap(&fallback);
+        // 2b. 跨场景/新实体替槽造句：当推理层给出了新领域实体词 + 已知结果/动作锚点词，
+        //     而死记原句的旧实体词被关系层拉黑（或不在 key_words 中）时，海马体借最相近的已背句骨架
+        //     把新实体替入槽位、用 64 维编码器评顺口度，并将句中多出来的未点名实词回报为 `guessed_words` 供关系层反代入验真！
+        let mut best_swap: Option<(usize, f64, String, Vec<String>, Vec<String>, Vec<String>)> =
+            None;
+        let partial_hits = self.recall(&unique_keys, 12);
+        for hit in &partial_hits {
+            let entry = &self.entries[hit.entry_id];
+            if entry.content_tokens.len() < 2 {
+                continue;
+            }
+            let unmatched_keys: Vec<String> = unique_keys
+                .iter()
+                .filter(|k| !entry.content_tokens.iter().any(|t| t == *k))
+                .cloned()
+                .collect();
+            if unmatched_keys.is_empty() {
+                continue;
+            }
+            // 找到原句中可被替换掉的旧槽位（优先替换已被 forbidden 拉黑的词，其次替换首个不在 unique_keys 里的实词）
+            let mut replace_positions: Vec<usize> = Vec::new();
+            for (pos, tok) in entry.content_tokens.iter().enumerate() {
+                if forbidden.contains(tok.as_str()) {
+                    replace_positions.push(pos);
+                }
+            }
+            // 若原句里被拉黑的旧领域词比待填的新实体词还多，说明整条旧句属于异域模板，直接跳过绝不硬拼接碎词！
+            if replace_positions.len() > unmatched_keys.len() {
+                continue;
+            }
+            if replace_positions.is_empty() {
+                let slot_set = self.slot_tokens_of_entry(entry);
+                for (pos, tok) in entry.content_tokens.iter().enumerate() {
+                    if !unique_keys.iter().any(|k| k == tok)
+                        && (slot_set.is_empty() || slot_set.contains(tok.as_str()))
+                    {
+                        replace_positions.push(pos);
+                        if replace_positions.len() >= unmatched_keys.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if replace_positions.is_empty() {
+                continue;
+            }
+            let mut cand_toks = entry.content_tokens.clone();
+            let mut used_new = 0usize;
+            for &pos in &replace_positions {
+                if used_new < unmatched_keys.len() {
+                    cand_toks[pos] = unmatched_keys[used_new].clone();
+                    used_new += 1;
+                } else {
+                    cand_toks[pos].clear();
+                }
+            }
+            cand_toks.retain(|t| !t.is_empty());
+            // 若仍有被关系层拉黑的旧词残留在句中，跳过此模板（逼海马体避开所有黑名单词！）
+            if cand_toks.iter().any(|t| forbidden.contains(t.as_str())) {
+                continue;
+            }
+            if !obeys_directed_hints(&cand_toks, &req.directed_hints) {
+                continue;
+            }
+            let sent = format!("{}。", cand_toks.concat());
+            let energy = encoder.score_swap(&sent).fluency_energy;
+            let used_words: Vec<String> = unique_keys
+                .iter()
+                .filter(|k| cand_toks.iter().any(|t| t == *k))
+                .cloned()
+                .collect();
+            let unused_words: Vec<String> = unique_keys
+                .iter()
+                .filter(|k| !cand_toks.iter().any(|t| t == *k))
+                .cloned()
+                .collect();
+            let guessed_words: Vec<String> = cand_toks
+                .iter()
+                .filter(|t| !unique_keys.iter().any(|k| k == *t))
+                .cloned()
+                .collect();
+            let cov = used_words.len();
+            let better = match &best_swap {
+                None => true,
+                Some((b_cov, b_e, _, _, _, _)) => cov > *b_cov || (cov == *b_cov && energy < *b_e),
+            };
+            if better {
+                best_swap = Some((cov, energy, sent, used_words, unused_words, guessed_words));
+            }
+        }
+        if let Some((_, energy, sentence, used_words, unused_words, guessed_words)) = best_swap {
+            return RealizeResult {
+                sentence,
+                used_words,
+                unused_words,
+                guessed_words,
+                fluency_energy: energy,
+                source: RealizeSource::SkeletonRealized,
+            };
+        }
+
+        // 3. 保底按 64 维编码器顺口度排座（尊重 directed_hints，带句号收口）
+        let mut best_fb_sent = if unique_keys.is_empty() {
+            String::new()
+        } else {
+            format!("{}。", unique_keys.concat())
+        };
+        let mut best_fb_energy = if best_fb_sent.is_empty() {
+            0.0
+        } else {
+            encoder.score_swap(&best_fb_sent).fluency_energy
+        };
+        if unique_keys.len() >= 2 && unique_keys.len() <= 5 {
+            let mut perms: Vec<Vec<usize>> = Vec::new();
+            let mut used = vec![false; unique_keys.len()];
+            let mut cur = Vec::with_capacity(unique_keys.len());
+            gen_k_permutations(unique_keys.len(), unique_keys.len(), &mut used, &mut cur, &mut perms, 48);
+            for perm in perms {
+                let seq: Vec<String> = perm.iter().map(|&i| unique_keys[i].clone()).collect();
+                if !obeys_directed_hints(&seq, &req.directed_hints) {
+                    continue;
+                }
+                let s = format!("{}。", seq.concat());
+                let e = encoder.score_swap(&s).fluency_energy;
+                if e < best_fb_energy {
+                    best_fb_energy = e;
+                    best_fb_sent = s;
+                }
+            }
+        }
         RealizeResult {
-            sentence: fallback,
+            sentence: best_fb_sent,
             used_words: unique_keys,
             unused_words: Vec::new(),
             guessed_words: Vec::new(),
-            fluency_energy: score.fluency_energy,
+            fluency_energy: best_fb_energy,
             source: RealizeSource::FallbackDirect,
         }
     }

@@ -2830,4 +2830,97 @@ impl CrossDomainPrincipleGalaxy3D {
         }
         best
     }
+
+    /// 检验海马体新造出的跨领域结局句中，哪些新填入的词属于「旧训练领域独有串台实体」（纯统计 `df == 1` 且未出现在新领域前提里，零硬编码词表！）。
+    pub fn detect_foreign_domain_tokens(
+        &self,
+        draft_tokens: &[String],
+        raw_query: &str,
+        constellation_id: usize,
+    ) -> Vec<String> {
+        let Some(cl) = self.constellations.get(constellation_id) else {
+            return Vec::new();
+        };
+        let q_atoms = Self::extract_hanzi_atoms(raw_query);
+        // 统计各汉字双字/单字在全部训练故事中的文档频次，识别旧领域独有词（df == 1 且不在本星团共有结果原子里）
+        let mut story_df: FxHashMap<String, usize> = FxHashMap::default();
+        for st in &self.stories {
+            let mut u = Self::extract_hanzi_atoms(&st.setup_raw);
+            u.extend(Self::extract_hanzi_atoms(&st.action_raw));
+            u.extend(Self::extract_hanzi_atoms(&st.outcome_raw));
+            for a in u {
+                *story_df.entry(a).or_insert(0) += 1;
+            }
+        }
+        let shared_set: FxHashSet<&str> = cl
+            .shared_outcome_atoms
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        let mut foreign = Vec::new();
+        for tok in draft_tokens {
+            let t_atoms = Self::extract_hanzi_atoms(tok);
+            if t_atoms.is_empty() {
+                continue;
+            }
+            // 若该词来自当前新领域前提，或命中星团共有跨领域结果原子，绝不判串台！
+            if tok.chars().all(|c| !('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                continue;
+            }
+            if raw_query.contains(tok.as_str())
+                || t_atoms.iter().any(|a| shared_set.contains(a.as_str()))
+            {
+                continue;
+            }
+            // 若该词包含任何仅出现在单一旧训练故事（df == 1）且未在新前提里出现的字/双字，判为旧领域串台词！
+            let has_unique_old_domain = t_atoms.iter().any(|a| {
+                !q_atoms.contains(a) && story_df.get(a).copied().unwrap_or(0) == 1
+            });
+            if has_unique_old_domain && !foreign.contains(tok) {
+                foreign.push(tok.clone());
+            }
+        }
+        foreign
+    }
+
+    /// 将海马体新造出的候选结局句反代入跨领域原理星团，校验其结果结构是否与激活星团 `constellation_id` 吻合且未反转极性。
+    pub fn verify_outcome_constellation(&self, draft_text: &str, constellation_id: usize) -> f64 {
+        let Some(cl) = self.constellations.get(constellation_id) else {
+            return 0.0;
+        };
+        let d_atoms = Self::extract_hanzi_atoms(draft_text);
+        if d_atoms.is_empty() {
+            return 0.0;
+        }
+        // 统计全部训练故事结果的 df，用于过滤高频虚字
+        let m = self.stories.len().max(1);
+        let max_df = (m / 4).max(2);
+        let mut df_out: FxHashMap<String, usize> = FxHashMap::default();
+        let mut story_out_atoms: Vec<FxHashSet<String>> = Vec::with_capacity(m);
+        for st in &self.stories {
+            let ao = Self::extract_hanzi_atoms(&st.outcome_raw);
+            for a in &ao {
+                *df_out.entry(a.clone()).or_insert(0) += 1;
+            }
+            story_out_atoms.push(ao);
+        }
+        // 计算候选句与目标星团内故事结果 + 共有结果原子的稀疏共鸣分（零平均！）
+        let mut score = 0.0f64;
+        for a in &cl.shared_outcome_atoms {
+            if d_atoms.contains(a) {
+                score += if a.chars().count() >= 2 { 2.0 } else { 0.8 };
+            }
+        }
+        for &si in &cl.story_indices {
+            for a in &story_out_atoms[si] {
+                if d_atoms.contains(a) {
+                    let d = df_out.get(a).copied().unwrap_or(0);
+                    if d >= 2 && d <= max_df {
+                        score += if a.chars().count() >= 2 { 0.9 } else { 0.3 };
+                    }
+                }
+            }
+        }
+        score
+    }
 }
