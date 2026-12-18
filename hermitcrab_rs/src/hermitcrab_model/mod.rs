@@ -16,8 +16,9 @@ pub mod assembly;
 pub mod galaxy_room;
 
 use crate::hermitcrab_model::assembly::{
-    assess_se3_assembly, discover_joint_space_relations, AssembledJointRelation, AssemblyGrade,
-    DescentHop, DescentTrace, EquationGuardPhi, HopKind, Se3AssemblyReport,
+    assess_se3_assembly, discover_joint_space_relations, discover_multihop_joint_space_relations,
+    AssembledJointRelation, AssemblyGrade, DescentHop, DescentTrace, EquationGuardPhi, HopKind,
+    Se3AssemblyReport,
 };
 use crate::hermitcrab_model::galaxy_room::{
     discover_generic_templates, dot3, normalize3, parse_rel_token, rel_token, sub3,
@@ -1700,11 +1701,43 @@ impl HermitCrabModel {
         stats
     }
 
-    /// 主动找关系（通道 1：在全部已验证 `SE(3)` 边/面刚体拼装联合 3D 空间里重新拉扯，主动发现全新跨房关系！）。
+    /// 主动找关系（通道 1：在全部已验证 `SE(3)` 边/面刚体拼装联合 3D 空间里重新拉扯——既含 2 房邻接对，也含 3 房及以上刚体链式连通块统一展开，“三生万物”！）。
     pub fn discover_assembled_joint_relations(&mut self) -> usize {
         self.assembled_joint_relations.clear();
         let mut best_by_pair: FxHashMap<(String, String), AssembledJointRelation> =
             FxHashMap::default();
+        let mut insert_rel = |rel: AssembledJointRelation| {
+            // 严格核验「真正全新」：不得已在任何既有单房中共现过！
+            let already_same_room = self
+                .word_to_rooms
+                .get(&rel.from_star)
+                .map(|rids| {
+                    rids.iter().any(|&rid| {
+                        self.rooms[rid].kind == RoomKind::ObjectiveOnly
+                            && self.rooms[rid].contains_word(&rel.to_star)
+                    })
+                })
+                .unwrap_or(false);
+            if already_same_room {
+                return;
+            }
+            let key = (rel.from_star.clone(), rel.to_star.clone());
+            let replace = best_by_pair
+                .get(&key)
+                .map(|old| {
+                    rel.room_path.len() < old.room_path.len()
+                        || (rel.room_path.len() == old.room_path.len()
+                            && (rel.via_anchors.len() > old.via_anchors.len()
+                                || (rel.via_anchors.len() == old.via_anchors.len()
+                                    && rel.pulled_dist < old.pulled_dist)))
+                })
+                .unwrap_or(true);
+            if replace {
+                best_by_pair.insert(key, rel);
+            }
+        };
+
+        // 1a. 2 房刚体邻接对联合拉扯（1 跳跨 2 房）
         for rep in &self.se3_assemblies {
             let discovered = discover_joint_space_relations(
                 &self.rooms[rep.room_a],
@@ -1713,39 +1746,27 @@ impl HermitCrabModel {
                 &self.r0_sponge_vocab,
             );
             for rel in discovered {
-                // 严格核验「真正全新」：不得已在任何既有单房中共现过！
-                let already_same_room = self
-                    .word_to_rooms
-                    .get(&rel.from_star)
-                    .map(|rids| {
-                        rids.iter().any(|&rid| {
-                            self.rooms[rid].kind == RoomKind::ObjectiveOnly
-                                && self.rooms[rid].contains_word(&rel.to_star)
-                        })
-                    })
-                    .unwrap_or(false);
-                if already_same_room {
-                    continue;
-                }
-                let key = (rel.from_star.clone(), rel.to_star.clone());
-                let replace = best_by_pair
-                    .get(&key)
-                    .map(|old| {
-                        rel.via_anchors.len() > old.via_anchors.len()
-                            || (rel.via_anchors.len() == old.via_anchors.len()
-                                && rel.pulled_dist < old.pulled_dist)
-                    })
-                    .unwrap_or(true);
-                if replace {
-                    best_by_pair.insert(key, rel);
-                }
+                insert_rel(rel);
             }
         }
+        // 1b. 3 房及以上刚体链式连通块统一展开 + 多房联合 3D 拉扯（2..=4 跳跨 3..=5 房，内置闭环刚体一致性守卫！）
+        let multihop = discover_multihop_joint_space_relations(
+            &self.rooms,
+            &self.se3_assemblies,
+            &self.r0_sponge_vocab,
+            4,
+            0.05,
+        );
+        for rel in multihop {
+            insert_rel(rel);
+        }
+
         let mut list: Vec<AssembledJointRelation> = best_by_pair.into_values().collect();
         list.sort_by(|a, b| {
-            b.via_anchors
+            a.room_path
                 .len()
-                .cmp(&a.via_anchors.len())
+                .cmp(&b.room_path.len())
+                .then_with(|| b.via_anchors.len().cmp(&a.via_anchors.len()))
                 .then_with(|| a.pulled_dist.total_cmp(&b.pulled_dist))
                 .then_with(|| a.from_star.cmp(&b.from_star))
         });
@@ -2518,7 +2539,7 @@ impl HermitCrabModel {
             }
         }
 
-        // 步骤 3c：若单房与逐步拼装均未命中，但问句全部实词落在某对 `SE(3)` 刚体拼装房内且命中了联合空间主动发现的新跨房捷径 `(u -> v)`，直接接通！
+        // 步骤 3c：若单房与逐步拼装均未命中，但问句全部实词落在某条 `SE(3)` 刚体拼装链（2 房或 3 房及以上！）内且命中了联合空间主动发现的新跨房捷径 `(u -> v)`，直接接通！
         if derived_words.is_empty() && !self.assembled_joint_relations.is_empty() {
             let non_r0_q: Vec<&String> = query_tokens
                 .iter()
@@ -2529,14 +2550,30 @@ impl HermitCrabModel {
                     query_tokens.iter().any(|w| w == &r.from_star)
                         && !query_tokens.iter().any(|w| w == &r.to_star)
                         && non_r0_q.iter().all(|w| {
-                            self.rooms[r.room_a].contains_word(w)
-                                || self.rooms[r.room_b].contains_word(w)
+                            r.room_path
+                                .iter()
+                                .any(|&rid| self.rooms[rid].contains_word(w))
                         })
+                        && (r.room_path.len() <= 2
+                            || (non_r0_q.len() >= 2
+                                && non_r0_q
+                                    .iter()
+                                    .any(|w| self.rooms[r.room_b].contains_word(w))))
                 }) {
-                    let act = (2.5 - rel.pulled_dist).max(0.1) * rel.dipole_align.max(0.1);
+                    let act = (2.8 - rel.pulled_dist).max(0.1) * rel.dipole_align.max(0.1);
+                    let from_label = if rel.room_path.len() >= 3 {
+                        format!(
+                            "{}[{}rooms|via:{}]",
+                            rel.from_star,
+                            rel.room_path.len(),
+                            rel.via_anchors.join("+")
+                        )
+                    } else {
+                        format!("{}[via:{}]", rel.from_star, rel.via_anchors.join("+"))
+                    };
                     trace.push(DescentHop {
                         room_id: rel.room_b,
-                        from_star: format!("{}[via:{}]", rel.from_star, rel.via_anchors.join("+")),
+                        from_star: from_label,
                         to_star: rel.to_star.clone(),
                         delta_3d: rel.delta_3d,
                         activation: act,
@@ -4277,6 +4314,179 @@ mod tests {
         }
         assert_eq!(mb.hippocampus_checksum(), h_ck_b);
         assert_eq!(mb.rooms_checksum(), r_ck_b);
+    }
+
+    /// M-T15（第三十四轮）：3 房及以上 `SE(3)` 链式刚体统一展开与多房联合 3D 力学拉扯（“三生万物”）：
+    /// 1. 4 房流式接力链 `A -> B -> C -> D`（`A ∩ C = ∅, A ∩ D = ∅, B ∩ D = ∅`，非相邻房零共享词！）自动展开到同一临时 3D 空间，
+    ///    经 40 步多房联合力学拉扯主动发现跨 3 房关系 `甲队 -> 升官` 与跨 4 房关系 `甲队 -> 封侯`；
+    /// 2. 闭环推理按最小覆盖链精准作答：`甲队，入城` -> `大捷`（2 房）、`甲队，封赏` -> `升官`（3 房）、`甲队，建府` -> `封侯`（4 房）；
+    /// 3. 单锚点 `Point` 陷阱房 E（仅共享 `升官` 1 词：`升官 -> 采购 -> 苹果`）严格不拼装、零假桥、问 `甲队，采购` 严格虚空拒答；
+    /// 4. 闭环刚体一致性守卫验证：注入一条扭曲的非树环边 `(A, C)` 时自动拦截扭曲边，不污染 3 房统一 3D 坐标系；原冻结房严格 0-bit 不动！
+    #[test]
+    fn m_t15_multihop_3plus_room_se3_chain_unfolding_and_active_pull() {
+        let mut cfg = HermitCrabModelConfig::default();
+        cfg.seed = 31;
+        let mut m = HermitCrabModel::new(cfg);
+
+        // Room A: 甲队 -> 渡河 -> 破门
+        let _ = m.learn_tokenized_batch(&[vec![
+            "甲队".to_string(),
+            "渡河".to_string(),
+            "破门".to_string(),
+        ]]);
+        m.freeze_all_rooms();
+        // Room B: 渡河 -> 破门 -> 入城 -> 大捷（与 A 共享 2 锚点，自动双侧钉住）
+        let _ = m.learn_tokenized_batch(&[vec![
+            "渡河".to_string(),
+            "破门".to_string(),
+            "入城".to_string(),
+            "大捷".to_string(),
+        ]]);
+        m.freeze_all_rooms();
+        // Room C: 入城 -> 大捷 -> 封赏 -> 升官（与 B 共享 2 锚点，与 A 零共享词！）
+        let _ = m.learn_tokenized_batch(&[vec![
+            "入城".to_string(),
+            "大捷".to_string(),
+            "封赏".to_string(),
+            "升官".to_string(),
+        ]]);
+        m.freeze_all_rooms();
+        // Room D: 封赏 -> 升官 -> 建府 -> 封侯（与 C 共享 2 锚点，与 A/B 均零共享词！）
+        let _ = m.learn_tokenized_batch(&[vec![
+            "封赏".to_string(),
+            "升官".to_string(),
+            "建府".to_string(),
+            "封侯".to_string(),
+        ]]);
+        m.freeze_all_rooms();
+        // Room E (单锚点 Point 陷阱): 仅共享 1 词「升官」，绝不得接入刚体链！
+        let _ = m.learn_tokenized_batch(&[vec![
+            "升官".to_string(),
+            "采购".to_string(),
+            "苹果".to_string(),
+        ]]);
+        m.freeze_all_rooms();
+
+        let ck = m.rooms_checksum();
+        let st = m.discover_se3_assemblies(1e-4);
+        assert!(
+            st.edge_count + st.face_count >= 3,
+            "expected >= 3 Edge/Face rigid links across A-B-C-D, got {:?}",
+            st
+        );
+
+        // 1. 验证跨 3 房（甲队 -> 升官）与跨 4 房（甲队 -> 封侯）全部由统一 3D 联合拉扯主动发现！
+        let rel3 = m
+            .assembled_joint_relations
+            .iter()
+            .find(|r| r.from_star == "甲队" && r.to_star == "升官")
+            .cloned()
+            .expect("expected 3-room active discovery 甲队 -> 升官");
+        assert_eq!(rel3.room_path.len(), 3, "expected 3-room path: {:?}", rel3);
+        assert!(
+            rel3.pulled_dist < rel3.initial_dist && rel3.dipole_align >= 0.25,
+            "expected genuine 3-room 3D pull: {:?}",
+            rel3
+        );
+
+        let rel4 = m
+            .assembled_joint_relations
+            .iter()
+            .find(|r| r.from_star == "甲队" && r.to_star == "封侯")
+            .cloned()
+            .expect("expected 4-room active discovery 甲队 -> 封侯");
+        assert_eq!(rel4.room_path.len(), 4, "expected 4-room path: {:?}", rel4);
+        assert!(
+            rel4.pulled_dist < rel4.initial_dist && rel4.dipole_align >= 0.25,
+            "expected genuine 4-room 3D pull: {:?}",
+            rel4
+        );
+
+        // 2. 单锚点 Point 陷阱房 E 绝不得混入任何联合拉扯关系！
+        assert!(
+            !m.assembled_joint_relations
+                .iter()
+                .any(|r| r.to_star == "苹果" || r.to_star == "采购"),
+            "Point-only trap room E must NEVER leak into multi-room joint pull: {:?}",
+            m.assembled_joint_relations
+        );
+
+        // 3. 闭环推理按最小覆盖链精准作答（2 房 / 3 房 / 4 房），且越界进 Point 房严格虚空拒答！
+        let ans2 = m.infer_closed_loop("甲队，入城", 3, true);
+        assert!(
+            ans2.derived_words.iter().any(|w| w == "大捷")
+                && ans2
+                    .trace
+                    .hops
+                    .iter()
+                    .any(|h| h.kind == HopKind::AssembledJointDiscovery),
+            "2-room query failed: {:?}",
+            ans2
+        );
+        let ans3 = m.infer_closed_loop("甲队，封赏", 3, true);
+        assert!(
+            ans3.derived_words.iter().any(|w| w == "升官")
+                && ans3
+                    .trace
+                    .hops
+                    .iter()
+                    .any(|h| h.kind == HopKind::AssembledJointDiscovery
+                        && h.from_star.contains("3rooms")),
+            "3-room query failed: {:?}",
+            ans3
+        );
+        let ans4 = m.infer_closed_loop("甲队，建府", 3, true);
+        assert!(
+            ans4.derived_words.iter().any(|w| w == "封侯")
+                && ans4
+                    .trace
+                    .hops
+                    .iter()
+                    .any(|h| h.kind == HopKind::AssembledJointDiscovery
+                        && h.from_star.contains("4rooms")),
+            "4-room query failed: {:?}",
+            ans4
+        );
+        let ans_trap = m.infer_closed_loop("甲队，采购", 3, true);
+        assert!(
+            ans_trap.derived_words.is_empty() && ans_trap.drafted_sentence.is_none(),
+            "Point trap query must return void refusal, got {:?}",
+            ans_trap
+        );
+
+        // 4. 闭环刚体一致性守卫测试：人为给 A-C 注入一条严重扭曲平移的非树假环边，确认被拦截且不破坏 3/4 房真链！
+        let mut warped_asms = m.se3_assemblies.clone();
+        warped_asms.push(Se3AssemblyReport {
+            room_a: rel3.room_path[0],
+            room_b: rel3.room_path[2],
+            shared_stars: vec!["渡河".to_string(), "破门".to_string()],
+            grade: AssemblyGrade::Edge,
+            max_residual: 0.0,
+            transform_b_to_a: Some(crate::hermitcrab_model::assembly::Se3Transform {
+                rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                trans: [50.0, 0.0, 0.0],
+            }),
+        });
+        let guarded = discover_multihop_joint_space_relations(
+            &m.rooms,
+            &warped_asms,
+            &m.r0_sponge_vocab,
+            4,
+            0.05,
+        );
+        assert!(
+            guarded
+                .iter()
+                .any(|r| r.from_star == "甲队" && r.to_star == "升官" && r.room_path.len() == 3)
+                && guarded
+                    .iter()
+                    .any(|r| r.from_star == "甲队" && r.to_star == "封侯" && r.room_path.len() == 4),
+            "loop-closure guard should reject warped cycle edge while preserving rigid chain: {:?}",
+            guarded
+        );
+
+        // 原冻结房全程 0-bit 不动！
+        assert_eq!(m.rooms_checksum(), ck);
     }
 
     /// 正式串联模型整体训练与留出盲测基准（全量 96 段 event_stories + 全量 137 句 self_explanation + 全量 16 段 transfer_stories，

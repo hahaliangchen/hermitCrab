@@ -59,6 +59,27 @@ impl Se3Transform {
     }
 
     #[inline]
+    pub fn compose(&self, rhs: &Self) -> Self {
+        let mut rot = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                rot[i][j] = self.rot[i][0] * rhs.rot[0][j]
+                    + self.rot[i][1] * rhs.rot[1][j]
+                    + self.rot[i][2] * rhs.rot[2][j];
+            }
+        }
+        let r_t = self.rotate_vec(&rhs.trans);
+        Self {
+            rot,
+            trans: [
+                r_t[0] + self.trans[0],
+                r_t[1] + self.trans[1],
+                r_t[2] + self.trans[2],
+            ],
+        }
+    }
+
+    #[inline]
     pub fn inverse(&self) -> Self {
         let rt = [
             [self.rot[0][0], self.rot[1][0], self.rot[2][0]],
@@ -278,6 +299,8 @@ pub fn assess_se3_assembly(
 pub struct AssembledJointRelation {
     pub room_a: usize,
     pub room_b: usize,
+    /// 按有向接力顺序展开的刚体拼装房链（2 房为 `[A, B]`，3 房以上为 `[A, B, C, ...]`）。
+    pub room_path: Vec<usize>,
     pub from_star: String,
     pub to_star: String,
     pub via_anchors: Vec<String>,
@@ -473,6 +496,7 @@ pub fn discover_joint_space_relations(
             out.push(AssembledJointRelation {
                 room_a: ra_id,
                 room_b: rb_id,
+                room_path: vec![ra_id, rb_id],
                 from_star: u,
                 to_star: v,
                 via_anchors: via,
@@ -490,6 +514,421 @@ pub fn discover_joint_space_relations(
             .then_with(|| a.pulled_dist.total_cmp(&b.pulled_dist))
     });
     out
+}
+
+/// 主动找关系（通道 1 升级：3 房及以上 `SE(3)` 链式连通块统一展开 + 多房联合 3D 力学拉扯，“三生万物”）：
+/// - 仅沿已过 `Edge/Face` 刚体 `SE(3)` 校验的边（严禁单锚点 `Point` 或 `Drifted` 入图！）按连通块展开；
+/// - 复合刚体群变换 `T_{r -> root} = T_{parent -> root} ∘ T_{r -> parent}` 将 `>= 3` 间房投影进同一临时 3D 相对空间（原冻结房严格 `0-bit` 不动！）；
+/// - 内置闭环刚体一致性守卫（若存在环路且非树边共享锚点落点偏差 `> max_loop_tol`，直接拦截扭曲边，绝不污染统一坐标系）；
+/// - 沿无环多房链（每跳均须 `>= 2` 颗共享刚体锚点支撑）收集从未同房共现的跨 `3..=max_room_hops+1` 房传递对，钉住全部接口锚点做 40 步联合 3D 力学拉扯与偶极对齐！
+pub fn discover_multihop_joint_space_relations(
+    rooms: &[GalaxyRoom3D],
+    assemblies: &[Se3AssemblyReport],
+    r0_vocab: &FxHashSet<String>,
+    max_room_hops: usize,
+    max_loop_tol: f64,
+) -> Vec<AssembledJointRelation> {
+    if max_room_hops < 2 || assemblies.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. 构建仅含刚体 Edge/Face 边的邻接表（先逐边自检共享锚点真实存在且刚体残差 <= max_loop_tol，再按精度优先排序防劣质边污染 BFS 树！）
+    let mut adj: FxHashMap<usize, Vec<(usize, Se3Transform, Vec<String>, f64)>> =
+        FxHashMap::default();
+    for rep in assemblies {
+        if !matches!(rep.grade, AssemblyGrade::Edge | AssemblyGrade::Face) {
+            continue;
+        }
+        let Some(tf_b_to_a) = rep.transform_b_to_a else {
+            continue;
+        };
+        if rep.shared_stars.len() < 2
+            || rep.room_a >= rooms.len()
+            || rep.room_b >= rooms.len()
+        {
+            continue;
+        }
+        let edge_consistent = rep.shared_stars.iter().all(|a| {
+            match (rooms[rep.room_a].coord_of(a), rooms[rep.room_b].coord_of(a)) {
+                (Some(pa), Some(pb)) => dist3(&pa, &tf_b_to_a.apply_point(&pb)) <= max_loop_tol,
+                _ => false,
+            }
+        });
+        if !edge_consistent {
+            continue;
+        }
+        adj.entry(rep.room_a).or_default().push((
+            rep.room_b,
+            tf_b_to_a,
+            rep.shared_stars.clone(),
+            rep.max_residual,
+        ));
+        adj.entry(rep.room_b).or_default().push((
+            rep.room_a,
+            tf_b_to_a.inverse(),
+            rep.shared_stars.clone(),
+            rep.max_residual,
+        ));
+    }
+    if adj.len() < 3 {
+        return Vec::new();
+    }
+    for list in adj.values_mut() {
+        list.sort_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    let mut all_nodes: Vec<usize> = adj.keys().copied().collect();
+    all_nodes.sort_unstable();
+    let mut visited_comp: FxHashSet<usize> = FxHashSet::default();
+    let mut all_out: Vec<AssembledJointRelation> = Vec::new();
+    let max_comp_rooms = 16usize;
+
+    // 2. 逐连通块展开统一临时 3D 相对空间（仅处理规模 >= 3 的刚体拼装块）
+    for &seed_root in &all_nodes {
+        if visited_comp.contains(&seed_root) {
+            continue;
+        }
+        // BFS 展开局部刚体树并记录每间房到 `seed_root` 的复合 `SE(3)` 变换
+        let mut tf_to_root: FxHashMap<usize, Se3Transform> = FxHashMap::default();
+        let mut depth_of: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut comp_rooms: Vec<usize> = Vec::new();
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        tf_to_root.insert(seed_root, Se3Transform::identity());
+        depth_of.insert(seed_root, 0);
+        visited_comp.insert(seed_root);
+        queue.push_back(seed_root);
+
+        while let Some(u) = queue.pop_front() {
+            comp_rooms.push(u);
+            let du = depth_of[&u];
+            if du >= max_room_hops || comp_rooms.len() >= max_comp_rooms {
+                continue;
+            }
+            if let Some(nbs) = adj.get(&u) {
+                for (v, tf_v_to_u, _, _) in nbs {
+                    if !tf_to_root.contains_key(v) && !visited_comp.contains(v) {
+                        if comp_rooms.len() + queue.len() >= max_comp_rooms {
+                            break;
+                        }
+                        let tf_v_to_root = tf_to_root[&u].compose(tf_v_to_u);
+                        tf_to_root.insert(*v, tf_v_to_root);
+                        depth_of.insert(*v, du + 1);
+                        visited_comp.insert(*v);
+                        queue.push_back(*v);
+                    }
+                }
+            }
+        }
+        if comp_rooms.len() < 3 {
+            continue;
+        }
+
+        // 3. 闭环刚体一致性守卫：只保留在统一 3D 空间内共享锚点严格对齐（<= max_loop_tol）的无扭曲边！
+        let mut consistent_adj: FxHashMap<usize, Vec<(usize, Vec<String>)>> = FxHashMap::default();
+        let mut interface_anchors: FxHashSet<String> = FxHashSet::default();
+        for &u in &comp_rooms {
+            let tf_u = tf_to_root[&u];
+            if let Some(nbs) = adj.get(&u) {
+                for (v, _, shared, _) in nbs {
+                    let Some(&tf_v) = tf_to_root.get(v) else {
+                        continue;
+                    };
+                    let mut loop_ok = true;
+                    for a in shared {
+                        match (rooms[u].coord_of(a), rooms[*v].coord_of(a)) {
+                            (Some(pu), Some(pv)) => {
+                                let gu = tf_u.apply_point(&pu);
+                                let gv = tf_v.apply_point(&pv);
+                                if dist3(&gu, &gv) > max_loop_tol {
+                                    loop_ok = false;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                loop_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if loop_ok {
+                        consistent_adj
+                            .entry(u)
+                            .or_default()
+                            .push((*v, shared.clone()));
+                        for a in shared {
+                            interface_anchors.insert(a.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 将全部一致房展开到同一临时 3D 空间（零修改原房 1 比特！）
+        let mut joint_pos: FxHashMap<String, [f64; 3]> = FxHashMap::default();
+        let mut joint_vel: FxHashMap<String, [f64; 3]> = FxHashMap::default();
+        for &rid in &comp_rooms {
+            let tf = tf_to_root[&rid];
+            let rm = &rooms[rid];
+            for (w, &id) in &rm.id_of {
+                if !joint_pos.contains_key(w) {
+                    joint_pos.insert(w.clone(), tf.apply_point(&rm.pos[id]));
+                    joint_vel.insert(w.clone(), tf.rotate_vec(&rm.vel[id]));
+                }
+            }
+        }
+        let init_pos = joint_pos.clone();
+
+        // 5. 预计算每间房内的严格有向词序可达表 `intra_out[rid][x] -> Set<y>`
+        let mut intra_out: FxHashMap<usize, FxHashMap<String, FxHashSet<String>>> =
+            FxHashMap::default();
+        for &rid in &comp_rooms {
+            let mut m: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+            for s in &rooms[rid].sents {
+                for i in 0..s.len() {
+                    if r0_vocab.contains(&s[i]) {
+                        continue;
+                    }
+                    for j in (i + 1)..s.len() {
+                        if r0_vocab.contains(&s[j]) || s[i] == s[j] {
+                            continue;
+                        }
+                        m.entry(s[i].clone()).or_default().insert(s[j].clone());
+                    }
+                }
+            }
+            intra_out.insert(rid, m);
+        }
+
+        // 6. 沿无环多房链（>= 3 间房，且每一跳均须 >= 2 颗一致刚体锚点支撑）收集全新多跳传递对 `(u -> v)`
+        type MultiCand = (String, String, Vec<String>, Vec<usize>);
+        let mut best_cand: FxHashMap<(String, String), MultiCand> = FxHashMap::default();
+        let max_cands_per_comp = 256usize;
+
+        for &r_start in &comp_rooms {
+            let rm_start = &rooms[r_start];
+            let Some(start_out) = intra_out.get(&r_start) else {
+                continue;
+            };
+            let mut start_words: Vec<String> = start_out.keys().cloned().collect();
+            start_words.sort();
+
+            for u in start_words {
+                if r0_vocab.contains(&u) {
+                    continue;
+                }
+                // DFS 状态：(当前房路径, 进入当前房的活跃星集合, 累计桥接锚点列表)
+                let mut stack: Vec<(Vec<usize>, Vec<String>, Vec<String>)> =
+                    vec![(vec![r_start], vec![u.clone()], Vec::new())];
+                let mut expansions = 0usize;
+
+                while let Some((path, active_in_cur, via_so_far)) = stack.pop() {
+                    expansions += 1;
+                    if expansions > 96 || best_cand.len() >= max_cands_per_comp {
+                        break;
+                    }
+                    let r_cur = *path.last().unwrap();
+                    let cur_out = intra_out.get(&r_cur);
+                    // 计算在当前房内从 `active_in_cur` 沿正向词序可达的全部星（含活跃星自身）
+                    let mut reached_cur: FxHashSet<String> =
+                        active_in_cur.iter().cloned().collect();
+                    if let Some(co) = cur_out {
+                        for a in &active_in_cur {
+                            if let Some(ys) = co.get(a) {
+                                for y in ys {
+                                    reached_cur.insert(y.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    // 当已跨过 >= 3 间房时，记录落在当前终房且受 >= 2 颗入房锚点正向支撑的全新下游星 `v`
+                    if path.len() >= 3 {
+                        if let Some(co) = cur_out {
+                            let mut support_cnt: FxHashMap<String, usize> = FxHashMap::default();
+                            for a in &active_in_cur {
+                                if let Some(ys) = co.get(a) {
+                                    for y in ys {
+                                        *support_cnt.entry(y.clone()).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                            for (v, scnt) in support_cnt {
+                                if scnt < 2
+                                    || v == u
+                                    || r0_vocab.contains(&v)
+                                    || rm_start.contains_word(&v)
+                                {
+                                    continue;
+                                }
+                                let key = (u.clone(), v.clone());
+                                let replace = best_cand
+                                    .get(&key)
+                                    .map(|old| {
+                                        path.len() < old.3.len()
+                                            || (path.len() == old.3.len()
+                                                && via_so_far.len() > old.2.len())
+                                    })
+                                    .unwrap_or(true);
+                                if replace {
+                                    best_cand.insert(
+                                        key,
+                                        (u.clone(), v, via_so_far.clone(), path.clone()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 继续向下一间未访问的刚体邻居推进（严格要求 >= 2 颗共享接口锚点可达！）
+                    if path.len() <= max_room_hops {
+                        if let Some(nbs) = consistent_adj.get(&r_cur) {
+                            for (r_next, shared) in nbs {
+                                if path.contains(r_next) {
+                                    continue;
+                                }
+                                // 源词 `u` 不应本身就躺在下一间房里（防绕远路把已有同房/2房关系拉成假3房！）
+                                if rooms[*r_next].contains_word(&u) {
+                                    continue;
+                                }
+                                let mut via_edge: Vec<String> = shared
+                                    .iter()
+                                    .filter(|a| reached_cur.contains(*a))
+                                    .cloned()
+                                    .collect();
+                                via_edge.sort();
+                                via_edge.dedup();
+                                if via_edge.len() < 2 {
+                                    continue;
+                                }
+                                let mut next_path = path.clone();
+                                next_path.push(*r_next);
+                                let mut next_via = via_so_far.clone();
+                                for a in &via_edge {
+                                    if !next_via.contains(a) {
+                                        next_via.push(a.clone());
+                                    }
+                                }
+                                stack.push((next_path, via_edge, next_via));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_cand.is_empty() {
+            continue;
+        }
+        let mut cand_list: Vec<MultiCand> = best_cand.into_values().collect();
+        cand_list.sort_by(|a, b| {
+            a.3.len()
+                .cmp(&b.3.len())
+                .then_with(|| b.2.len().cmp(&a.2.len()))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        // 7. 在统一的 N 房临时 3D 空间里钉住全部共享接口锚点，做 40 步饱和短程多房联合力学拉扯！
+        //    （饱和拉力 `(d - 0.85).min(1.25)` + 单步限幅 `0.12`，严防远端 4 跳星的巨大弹性力把源星弹射越过中间 3 跳星！）
+        for _ in 0..40 {
+            let mut dp: FxHashMap<String, [f64; 3]> = FxHashMap::default();
+            for (u, v, via, path) in &cand_list {
+                let (Some(&pu), Some(&pv)) = (joint_pos.get(u), joint_pos.get(v)) else {
+                    continue;
+                };
+                let diff = sub3(&pv, &pu);
+                let d = norm3(&diff).max(1e-8);
+                let dir = [diff[0] / d, diff[1] / d, diff[2] / d];
+                let hop_decay = 1.0 / ((path.len().saturating_sub(1).max(1)) as f64).sqrt();
+                let strength = (0.045 * (via.len() as f64).min(4.0) * hop_decay).min(0.11);
+                if d > 0.85 {
+                    let pull = strength * (d - 0.85).min(1.25);
+                    let eu = dp.entry(u.clone()).or_insert([0.0; 3]);
+                    eu[0] += pull * dir[0];
+                    eu[1] += pull * dir[1];
+                    eu[2] += pull * dir[2];
+                    let ev = dp.entry(v.clone()).or_insert([0.0; 3]);
+                    ev[0] -= pull * dir[0];
+                    ev[1] -= pull * dir[1];
+                    ev[2] -= pull * dir[2];
+                }
+            }
+            for (w, mut g) in dp {
+                if interface_anchors.contains(&w) {
+                    continue;
+                }
+                let gn = norm3(&g);
+                if gn > 0.12 {
+                    let s = 0.12 / gn;
+                    g = [g[0] * s, g[1] * s, g[2] * s];
+                }
+                if let Some(p) = joint_pos.get_mut(&w) {
+                    p[0] += g[0];
+                    p[1] += g[1];
+                    p[2] += g[2];
+                }
+            }
+        }
+
+        // 8. 收割真正被 N 房统一空间拉近且沿链偶极平行移动自洽的跨多房新关系！
+        //    （允许 3~5 房刚体链在 3D 空间中自然弯折：核验首房偶极顺流射向首跳锚点、终房入房锚点偶极顺流射向终星 `v`，零平均稀释！）
+        for (u, v, via, path) in cand_list {
+            let (Some(&p0u), Some(&p0v), Some(&pu), Some(&pv)) = (
+                init_pos.get(&u),
+                init_pos.get(&v),
+                joint_pos.get(&u),
+                joint_pos.get(&v),
+            ) else {
+                continue;
+            };
+            let d0 = dist3(&p0u, &p0v);
+            let d1 = dist3(&pu, &pv);
+            let delta = sub3(&pv, &pu);
+            let ra_id = path[0];
+            let rb_id = *path.last().unwrap();
+            let start_align = joint_vel
+                .get(&u)
+                .map(|vu| {
+                    let nu = normalize3(*vu);
+                    via.iter()
+                        .filter(|a| rooms[ra_id].contains_word(a))
+                        .filter_map(|a| init_pos.get(a))
+                        .map(|pa| dot3(&nu, &normalize3(sub3(pa, &p0u))))
+                        .fold(-1.0f64, f64::max)
+                })
+                .unwrap_or(0.0);
+            let end_align = via
+                .iter()
+                .filter(|a| rooms[rb_id].contains_word(a))
+                .filter_map(|a| Some((init_pos.get(a)?, joint_vel.get(a)?)))
+                .map(|(pa, va)| dot3(&normalize3(*va), &normalize3(sub3(&p0v, pa))))
+                .fold(-1.0f64, f64::max);
+            let align = start_align.min(end_align);
+            if d1 < d0 && d1 <= 2.60 && align >= 0.25 {
+                all_out.push(AssembledJointRelation {
+                    room_a: ra_id,
+                    room_b: rb_id,
+                    room_path: path,
+                    from_star: u,
+                    to_star: v,
+                    via_anchors: via,
+                    initial_dist: d0,
+                    pulled_dist: d1,
+                    dipole_align: align,
+                    delta_3d: delta,
+                });
+            }
+        }
+    }
+
+    all_out.sort_by(|a, b| {
+        a.room_path
+            .len()
+            .cmp(&b.room_path.len())
+            .then_with(|| b.via_anchors.len().cmp(&a.via_anchors.len()))
+            .then_with(|| a.pulled_dist.total_cmp(&b.pulled_dist))
+    });
+    all_out
 }
 
 /// 单步 3D 连线下潜/推理记录（既可直观可视化，又便于闭环精确反哺与未来连线方程抽取）。
