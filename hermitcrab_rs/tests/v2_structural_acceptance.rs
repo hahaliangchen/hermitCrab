@@ -141,42 +141,90 @@ fn v2_acc1_all_exact_gradient_checks() {
         err_causal = err_causal.max((num - gc.init_state[i]).abs());
     }
 
-    // 4. DualTrackNarrativeTracker (3-step GL(8) BPTT + L_iso + forward arrow)
+    // 4. DualTrackNarrativeTracker (5-step detour-injected GL(8) BPTT + W_gate/g_w/tau/gamma + L_iso + forward arrow)
     let mut narr = DualTrackNarrativeTracker::new(1104);
+    narr.g_tau = -0.30; // keep z active across both true and detour steps for full finite-diff coverage
+    let gated_seq = vec![
+        vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()],
+        vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()],
+        vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()], // synthetic detour 1
+        vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()], // synthetic detour 2
+        vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()], // return true clause
+    ];
+    let gmask = [true, true, false, false, true];
     let pos = vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()];
     let skip = vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()];
     let neg1 = vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()];
     let negs = vec![neg1.as_slice()];
-    let (_, gn) = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs);
+    let (_, gn) = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true);
     let mut err_narr = 0.0f64;
     let mut mag_narr = 0.0f64;
     for &(i, j) in &[(2, 9), (24, 51), (57, 13)] {
         narr.compressor.c_out[i][j] += eps;
-        let lp = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        let lp = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
         narr.compressor.c_out[i][j] -= 2.0 * eps;
-        let lm = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        let lm = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
         narr.compressor.c_out[i][j] += eps;
         let num = (lp - lm) / (2.0 * eps);
         mag_narr = mag_narr.max(num.abs());
         err_narr = err_narr.max((num - gn.comp.c_out[i][j]).abs());
 
         narr.w_fwd[i][j] += eps;
-        let lp = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        let lp = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
         narr.w_fwd[i][j] -= 2.0 * eps;
-        let lm = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        let lm = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
         narr.w_fwd[i][j] += eps;
         let num = (lp - lm) / (2.0 * eps);
         mag_narr = mag_narr.max(num.abs());
         err_narr = err_narr.max((num - gn.w_fwd[i][j]).abs());
 
         narr.w_step[i][j] += eps;
-        let lp = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        let lp = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
         narr.w_step[i][j] -= 2.0 * eps;
-        let lm = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        let lm = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
         narr.w_step[i][j] += eps;
         let num = (lp - lm) / (2.0 * eps);
         mag_narr = mag_narr.max(num.abs());
         err_narr = err_narr.max((num - gn.w_step[i][j]).abs());
+
+        narr.w_gate[i][j] += eps;
+        let lp = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
+        narr.w_gate[i][j] -= 2.0 * eps;
+        let lm = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
+        narr.w_gate[i][j] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_narr = mag_narr.max(num.abs());
+        err_narr = err_narr.max((num - gn.w_gate[i][j]).abs());
+    }
+    for k in 0..3 {
+        narr.g_w[k] += eps;
+        let lp = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
+        narr.g_w[k] -= 2.0 * eps;
+        let lm = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
+        narr.g_w[k] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_narr = mag_narr.max(num.abs());
+        err_narr = err_narr.max((num - gn.g_w[k]).abs());
+    }
+    {
+        narr.g_tau += eps;
+        let lp = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
+        narr.g_tau -= 2.0 * eps;
+        let lm = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
+        narr.g_tau += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_narr = mag_narr.max(num.abs());
+        err_narr = err_narr.max((num - gn.g_tau).abs());
+    }
+    {
+        narr.g_gamma += eps;
+        let lp = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
+        narr.g_gamma -= 2.0 * eps;
+        let lm = narr.window_loss_and_grad_gated(&gated_seq, &gmask, &pos, Some(&skip), &negs, true).0;
+        narr.g_gamma += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_narr = mag_narr.max(num.abs());
+        err_narr = err_narr.max((num - gn.g_gamma).abs());
     }
 
     println!("  WholeSentenceConverter   max_err={:.3e} (|g|={:.3e})", err_conv, mag_conv);
@@ -692,25 +740,45 @@ fn v2_acc5_e2e_whole_sentence_causal_transfer_and_dual_track_detour_gate() {
     let mod_v2_ok = modern_test.iter().filter(|(s, y)| causal_v2.predict_effect(&enc_story_y(s)).0 == *y).count();
     let mod_ctrl_ok = modern_test.iter().filter(|(s, y)| causal_ctrl.predict_effect(&enc_story_x(s)).0 == *y).count();
 
-    // 4. Dual-Track (`x + y`) Detour Gate check on bombarded narrative paragraphs!
+    // 4. Pure-Relational Learned Dynamic Detour Gate check (ZERO `x_cont` literal word-repeat crutch!)
+    //    Give each ancient story its natural 4th continuation clause so C2 (`天下已定外敌败亡`) is a real
+    //    mid-narrative step (not only a terminal target), then bombard mid-stream with 2 unrelated detours!
     let mut tracker = DualTrackNarrativeTracker::new(5505);
-    let stories_for_narr: Vec<Vec<Vec<&str>>> = ancient_train.iter().map(|(s, _)| s.clone()).collect();
+    let tail_for_effect = |eff: usize| -> Vec<&str> {
+        match eff {
+            0 => vec!["局势", "紧迫"],
+            1 | 2 => vec!["局势", "安定"],
+            3 => vec!["一意孤行"],
+            4 => vec!["从善如流"],
+            5 => vec!["人心", "涣散"],
+            _ => vec!["军心", "稳固"],
+        }
+    };
+    let stories_for_narr: Vec<Vec<Vec<&str>>> = ancient_train
+        .iter()
+        .map(|(s, eff)| {
+            let mut full = s.clone();
+            full.push(tail_for_effect(*eff));
+            full
+        })
+        .collect();
     let stories_y: Vec<Vec<Vec<Vec64>>> = stories_for_narr.iter().map(|s| enc_story_y(s)).collect();
-    tracker.train_paragraphs(&stories_y, 60, 0.025, 5506);
+    tracker.train_paragraphs(&stories_y, 70, 0.025, 5506);
 
-    // Bombarded paragraph: real Chu-Han chain with 2 unrelated Qin-palace/advice detours injected mid-stream!
+    // Bombarded paragraph: real Chu-Han chain with 2 unrelated detours injected mid-stream,
+    // followed by a ZERO-WORD-OVERLAP true return clause (`天下 已定 外敌 败亡`)!
     let bomb_raw: Vec<Vec<String>> = vec![
         vec!["刘邦", "封", "韩信", "为", "齐王"],
         vec!["韩信", "领兵", "破敌", "握重兵"],
-        vec!["秦始皇", "采纳", "优旃", "进谏"], // injected detour 1 (0 entity x overlap + mismatched y!)
-        vec!["王董", "克扣", "薪资", "强制", "加班"], // injected detour 2
-        vec!["天下", "已定", "外敌", "败亡"],
+        vec!["秦始皇", "采纳", "优旃", "进谏"], // injected detour 1
+        vec!["王董", "克扣", "薪资", "强制", "加班"], // injected detour 2 (unseen modern words!)
+        vec!["天下", "已定", "外敌", "败亡"], // ZERO shared words with clauses 0..1!
     ]
     .into_iter()
     .map(|v| v.into_iter().map(|s| s.to_string()).collect())
     .collect();
     let bomb_y: Vec<Vec<Vec64>> = bomb_raw.iter().map(|c| sys.converter.convert_clause_strings(c)).collect();
-    let (_, dual_gates) = tracker.roll_dual_track(&sys.hippo, &bomb_raw, &bomb_y, true, 0.25);
+    let (_, rel_gates) = tracker.roll_relational_gates(&bomb_y, true);
 
     let (macs_tot_8, macs_causal_8) = TwoLayerCausalEngine::estimate_macs(8, 8);
     let macs_pairwise_64 = (64 * 63 / 2) * (2 * D * D);
@@ -719,8 +787,8 @@ fn v2_acc5_e2e_whole_sentence_causal_transfer_and_dual_track_detour_gate() {
     println!("  跨句反义劈开: cos(拒谏,纳谏)={:+.3} | 古今同构 cos(拒谏,否决)={:+.3}", antonym_cos, cross_domain_cos);
     println!("  古代专训 -> 现代零重叠迁移: V2={}/{} vs 无转换对照={}/{} (Stage1 0-bit冻结={})",
         mod_v2_ok, modern_test.len(), mod_ctrl_ok, modern_test.len(), causal_v2.verify_stage1_frozen_0bit());
-    println!("  双轨闲笔门控 (x+y): 真句g1={:.3}, 闲笔1={:.3}, 闲笔2={:.3}, 恢复真句g4={:.3}",
-        dual_gates[1], dual_gates[2], dual_gates[3], dual_gates[4]);
+    println!("  纯关系自学门控 (零x拐杖!): 真句g1={:.3}, 闲笔1={:.3}, 闲笔2={:.3}, 零重合恢复真句g4={:.3}",
+        rel_gates[1], rel_gates[2], rel_gates[3], rel_gates[4]);
     println!("  算力账(8事件/64词): V2总MACs={} (因果区仅{}) vs 两两拆对={} ({:.1}x节省) | 总耗时={:.2}s",
         macs_tot_8, macs_causal_8, macs_pairwise_64, (macs_pairwise_64 as f64) / (macs_tot_8 as f64), t0.elapsed().as_secs_f64());
 
@@ -728,6 +796,12 @@ fn v2_acc5_e2e_whole_sentence_causal_transfer_and_dual_track_detour_gate() {
     assert!(cross_domain_cos > 0.65 && antonym_cos < 0.25);
     assert!(mod_v2_ok >= 7 && mod_v2_ok >= mod_ctrl_ok + 4,
         "V2 zero-retrain modern transfer must crush unconverted baseline: {} vs {}", mod_v2_ok, mod_ctrl_ok);
-    assert!(dual_gates[1] > dual_gates[2] + 0.15 && dual_gates[1] > dual_gates[3] + 0.15,
-        "Dual-track (x+y) gate must suppress injected mid-paragraph detours! gates={:?}", dual_gates);
+    assert!(
+        rel_gates[1] > rel_gates[2] + 0.35
+            && rel_gates[1] > rel_gates[3] + 0.35
+            && rel_gates[4] > rel_gates[2] + 0.35
+            && rel_gates[4] > rel_gates[3] + 0.35,
+        "Pure-relational learned gate (zero x_cont!) must open for BOTH g1 and zero-overlap return g4 while blocking both detours! gates={:?}",
+        rel_gates
+    );
 }

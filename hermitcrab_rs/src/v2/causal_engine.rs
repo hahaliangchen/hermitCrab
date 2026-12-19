@@ -230,12 +230,44 @@ impl TwoLayerCausalEngine {
     }
 }
 
-/// Analytic gradient bundle for `DualTrackNarrativeTracker`.
+/// Per-step forward cache for `DualTrackNarrativeTracker`'s Pure-Relational Learned Dynamic Gate.
+#[derive(Clone)]
+pub struct GateStepCache {
+    pub cc: ClauseCompressCache,
+    pub u_k: Vec64,
+    pub den_uk: f64,
+    pub raw_qg: Vec64,
+    pub u_qg: Vec64,
+    pub den_qg: f64,
+    pub r_flow: f64,
+    pub raw_qs: Vec64,
+    pub u_qs: Vec64,
+    pub den_qs: f64,
+    pub r_step: f64,
+    pub u_f: Vec64,
+    pub den_f: f64,
+    pub r_field: f64,
+    pub z: f64,
+    pub p: f64,
+    pub g: f64,
+    pub state_in: Mat8,
+    pub e_last_in: Vec64,
+    pub field_in: Vec64,
+    pub pre_cap: Vec64,
+    pub cap_den: f64,
+}
+
+/// Analytic gradient bundle for `DualTrackNarrativeTracker` (including full BPTT through the
+/// Pure-Relational Learned Dynamic Gate `w_gate`, `g_w`, `g_tau`, `g_gamma`).
 pub struct NarrativeGrad {
     pub comp: CompressorGrad,
     pub init_state: Vec64,
     pub w_fwd: [[f64; D]; D],
     pub w_step: [[f64; D]; D],
+    pub w_gate: [[f64; D]; D],
+    pub g_w: [f64; 3],
+    pub g_tau: f64,
+    pub g_gamma: f64,
 }
 
 impl NarrativeGrad {
@@ -245,22 +277,39 @@ impl NarrativeGrad {
             init_state: [0.0; D],
             w_fwd: [[0.0; D]; D],
             w_step: [[0.0; D]; D],
+            w_gate: [[0.0; D]; D],
+            g_w: [0.0; 3],
+            g_tau: 0.0,
+            g_gamma: 0.0,
         }
     }
 }
 
-/// Dual-Track Dirty-Paragraph Narrative Tracker:
+/// Dual-Track Narrative Tracker with Pure-Relational Learned Dynamic Detour Gating:
 /// - Compresses raw clauses into isotropic 64D events (with direct event-to-event repulsion `L_iso`
 ///   eliminating the BYOL/SimCLR cone-collapse stationary point!).
 /// - Evolves an `8×8` GL(8) narrative state via `mat8_lie_op(e_k, g_k)` (`g_k == 0 => exact I_8`).
-/// - **Dual-Track Detour Gating**: combines Hippocampus entity continuity (`x`-track) with
-///   V2 event resonance (`y`-track) to skip injected mid-paragraph detours cleanly!
+/// - **Pure-Relational Learned Dynamic Gate (ZERO `x_cont` literal word-repeat crutch!)**:
+///   Uses dedicated 64×64 relational compatibility projection `w_gate`, 1-step causal transition
+///   `w_step`, and gated relational field continuity `r_field` through a learnable sparse-zero
+///   saturating gate `g = ReLU(z)² / (ReLU(z)² + γ² + 0.01)` trained end-to-end via BPTT with
+///   self-supervised detour injection (physical orthogonality invariant `g_tau >= 0.05`).
+/// - Hippocampus `x`-track remains cleanly decoupled and fused only at candidate scoring time
+///   (`score_continuation_dual`) without ever forcing literal word repetition inside the gate!
 #[derive(Clone)]
 pub struct DualTrackNarrativeTracker {
     pub compressor: EventCompressor64,
     pub init_state: Vec64,
     pub w_fwd: [[f64; D]; D],
     pub w_step: [[f64; D]; D],
+    /// Dedicated 64×64 relational compatibility query matrix (pure `y`-space!)
+    pub w_gate: [[f64; D]; D],
+    /// Learned weights on `[r_flow, r_step, r_field]`
+    pub g_w: [f64; 3],
+    /// Learned sparse-zero dead-zone threshold (`z <= 0 => g == 0.0 => exact I_8 skip`)
+    pub g_tau: f64,
+    /// Learned saturation softness (`gam2 = g_gamma^2 + 0.01`)
+    pub g_gamma: f64,
 }
 
 impl DualTrackNarrativeTracker {
@@ -273,56 +322,147 @@ impl DualTrackNarrativeTracker {
             }
         }
         let mut comp = EventCompressor64::new("NarrativeStage1_Compressor", seed + 7);
-        comp.c_b = [-0.05; D];
+        comp.c_b = [-0.04; D];
         Self {
             compressor: comp,
             init_state: mat8_to_vec64(&init_m),
             w_fwd: rng.mat64(0.80),
             w_step: rng.mat64(0.80),
+            w_gate: rng.mat64(0.80),
+            g_w: [2.2, 1.8, 1.8],
+            g_tau: 0.05,
+            g_gamma: 0.35,
         }
     }
 
-    /// Dual-Track Detour Gate combining Hippocampus `x` entity continuity + V2 `y` event resonance!
-    /// Returns `(final_state, per_clause_gates)` where `gate == 0.0` produces exact `I_8` skip.
+    #[inline]
+    fn gam2(&self) -> f64 {
+        self.g_gamma * self.g_gamma + 0.01
+    }
+
+    /// Roll a sequence of converted clauses through the **Pure-Relational Learned Dynamic Gate**
+    /// (ZERO `x_cont` literal word-overlap crutch!).
+    /// Returns `(final_state, final_e_last, final_field, step_caches)`.
+    pub fn roll_pure_relational_gate(
+        &self,
+        clauses_y: &[Vec<Vec64>],
+        use_gate: bool,
+    ) -> (Mat8, Vec64, Vec64, Vec<GateStepCache>) {
+        let m = clauses_y.len();
+        let mut state = vec64_to_mat8(&self.init_state);
+        let mut e_last = [0.0; D];
+        let mut field = [0.0; D];
+        let mut caches = Vec::with_capacity(m);
+        let gam2 = self.gam2();
+
+        for (k, cy) in clauses_y.iter().enumerate() {
+            let cc = self.compressor.compress_clause(cy);
+            let (u_k, den_uk) = smooth_unit64(&cc.e_vec);
+            let state_in = state;
+            let e_last_in = e_last;
+            let field_in = field;
+
+            let (raw_qg, u_qg, den_qg, r_flow, raw_qs, u_qs, den_qs, r_step, u_f, den_f, r_field, z, p, g) =
+                if k == 0 || !use_gate {
+                    (
+                        [0.0; D], [0.0; D], 1.0, 0.0, [0.0; D], [0.0; D], 1.0, 0.0, [0.0; D], 1.0,
+                        0.0, 0.0, 0.0, 1.0,
+                    )
+                } else {
+                    let sv = mat8_to_vec64(&state_in);
+                    let (rqg, uqg, dqg) = matvec64_unit(&self.w_gate, &sv);
+                    let rf = dot64(&uqg, &u_k);
+                    let (rqs, uqs, dqs) = matvec64_unit(&self.w_step, &e_last_in);
+                    let rs = dot64(&uqs, &u_k);
+                    let (uf, df) = smooth_unit64(&field_in);
+                    let rfi = dot64(&uf, &u_k);
+                    let z_val = self.g_w[0] * rf + self.g_w[1] * rs + self.g_w[2] * rfi - self.g_tau;
+                    let p_val = z_val.max(0.0);
+                    let g_val = (p_val * p_val) / (p_val * p_val + gam2);
+                    (rqg, uqg, dqg, rf, rqs, uqs, dqs, rs, uf, df, rfi, z_val, p_val, g_val)
+                };
+
+            let op = mat8_lie_op(&cc.e_vec, g);
+            let prod = mat8_mul(&state_in, &op);
+            let pre_cap = mat8_to_vec64(&prod);
+            let (cap_v, cap_den) = soft_cap64(&pre_cap, DEFAULT_EVENT_CAP);
+            state = vec64_to_mat8(&cap_v);
+
+            if k == 0 {
+                e_last = cc.e_vec;
+                field = cc.e_vec;
+            } else {
+                for i in 0..D {
+                    e_last[i] = (1.0 - g) * e_last_in[i] + g * cc.e_vec[i];
+                    field[i] = field_in[i] + g * cc.e_vec[i];
+                }
+            }
+
+            caches.push(GateStepCache {
+                cc,
+                u_k,
+                den_uk,
+                raw_qg,
+                u_qg,
+                den_qg,
+                r_flow,
+                raw_qs,
+                u_qs,
+                den_qs,
+                r_step,
+                u_f,
+                den_f,
+                r_field,
+                z,
+                p,
+                g,
+                state_in,
+                e_last_in,
+                field_in,
+                pre_cap,
+                cap_den,
+            });
+        }
+        (state, e_last, field, caches)
+    }
+
+    /// Ergonomic wrapper returning `(final_state, per_clause_gates)` using the pure-relational gate.
+    pub fn roll_relational_gates(
+        &self,
+        clauses_y: &[Vec<Vec64>],
+        use_gate: bool,
+    ) -> (Mat8, Vec<f64>) {
+        let (state, _, _, caches) = self.roll_pure_relational_gate(clauses_y, use_gate);
+        let gates = caches.iter().map(|c| c.g).collect();
+        (state, gates)
+    }
+
+    /// Pure-relational (`y`-only, zero `x_cont` crutch) next-clause continuation score.
+    pub fn score_continuation_relational(
+        &self,
+        hist_y: &[Vec<Vec64>],
+        cand_y: &[Vec64],
+        use_gate: bool,
+    ) -> f64 {
+        let (state, _, _, _) = self.roll_pure_relational_gate(hist_y, use_gate);
+        let sv = mat8_to_vec64(&state);
+        let (_, q_pred, _) = matvec64_unit(&self.w_fwd, &sv);
+        let cc_next = self.compressor.compress_clause(cand_y);
+        let (u_next, _) = smooth_unit64(&cc_next.e_vec);
+        dot64(&q_pred, &u_next)
+    }
+
+    /// Rolls the `8×8` narrative state using the Pure-Relational Learned Dynamic Gate (zero `x_cont`
+    /// crutch inside the gate!). Retained signature for seamless compatibility with Dual-Track callers.
     pub fn roll_dual_track(
         &self,
-        hippo: &Hippocampus,
-        raw_clauses: &[Vec<String>],
+        _hippo: &Hippocampus,
+        _raw_clauses: &[Vec<String>],
         clauses_y: &[Vec<Vec64>],
-        use_dual_gate: bool,
-        gate_tau: f64,
+        use_gate: bool,
+        _gate_tau_unused: f64,
     ) -> (Mat8, Vec<f64>) {
-        let mut state = vec64_to_mat8(&self.init_state);
-        let mut gates = Vec::with_capacity(clauses_y.len());
-        let mut accepted_raw: Vec<Vec<String>> = Vec::new();
-
-        for (idx, cy) in clauses_y.iter().enumerate() {
-            let cc = self.compressor.compress_clause(cy);
-            let g = if use_dual_gate && idx >= 1 {
-                let sv = mat8_to_vec64(&state);
-                let (_, q_pred, _) = matvec64_unit(&self.w_fwd, &sv);
-                let (u_cur, _) = smooth_unit64(&cc.e_vec);
-                let y_res = dot64(&q_pred, &u_cur).max(0.0);
-                let x_cont = hippo.entity_continuity_score(&accepted_raw, &raw_clauses[idx]);
-                // Dual-track fusion: entity continuity `x` rescues true clauses with OOV events,
-                // while event flow `y` rescues zero-overlap continuations; unrelated detours fail BOTH!
-                let combined = (0.55 * y_res + 0.85 * x_cont - gate_tau).max(0.0);
-                let c2 = combined * combined;
-                c2 / (c2 + 0.05)
-            } else {
-                1.0
-            };
-            gates.push(g);
-            if g > 0.20 || idx == 0 {
-                accepted_raw.push(raw_clauses[idx].clone());
-            }
-            let op = mat8_lie_op(&cc.e_vec, g);
-            let prod = mat8_mul(&state, &op);
-            let pre_v = mat8_to_vec64(&prod);
-            let (cap_v, _) = soft_cap64(&pre_v, DEFAULT_EVENT_CAP);
-            state = vec64_to_mat8(&cap_v);
-        }
-        (state, gates)
+        self.roll_relational_gates(clauses_y, use_gate)
     }
 
     pub fn score_continuation_dual(
@@ -332,15 +472,10 @@ impl DualTrackNarrativeTracker {
         hist_y: &[Vec<Vec64>],
         cand_raw: &[String],
         cand_y: &[Vec64],
-        use_dual_gate: bool,
-        gate_tau: f64,
+        use_gate: bool,
+        _gate_tau_unused: f64,
     ) -> f64 {
-        let (state, _) = self.roll_dual_track(hippo, hist_raw, hist_y, use_dual_gate, gate_tau);
-        let sv = mat8_to_vec64(&state);
-        let (_, q_pred, _) = matvec64_unit(&self.w_fwd, &sv);
-        let cc_next = self.compressor.compress_clause(cand_y);
-        let (u_next, _) = smooth_unit64(&cc_next.e_vec);
-        let y_score = dot64(&q_pred, &u_next);
+        let y_score = self.score_continuation_relational(hist_y, cand_y, use_gate);
         let x_score = hippo.entity_continuity_score(hist_raw, cand_raw);
         0.60 * y_score + 0.70 * x_score
     }
@@ -353,36 +488,21 @@ impl DualTrackNarrativeTracker {
         dot64(&q_a, &u_b)
     }
 
-    /// Exact loss & analytic gradient for one dirty-paragraph rolling window (with `L_iso` isotropy
-    /// + 1-step forward vs reversed arrow margin).
-    pub fn window_loss_and_grad(
+    /// Exact loss & analytic BPTT gradient for one rolling window (clean or detour-injected!),
+    /// differentiating end-to-end through the Pure-Relational Learned Dynamic Gate (`w_gate`,
+    /// `g_w`, `g_tau`, `g_gamma`), `8×8` Lie state chain, `L_iso` isotropy, and 1-step forward arrow.
+    pub fn window_loss_and_grad_gated(
         &self,
-        hist: &[Vec<Vec64>],
+        seq_y: &[Vec<Vec64>],
+        is_true_mask: &[bool],
         pos_next: &[Vec64],
         skip_next: Option<&[Vec64]>,
         cross_negs: &[&[Vec64]],
+        use_gate: bool,
     ) -> (f64, NarrativeGrad) {
-        let w = hist.len();
-        let mut h_caches = Vec::with_capacity(w);
-        for c in hist {
-            h_caches.push(self.compressor.compress_clause(c));
-        }
-
-        let mut states = Vec::with_capacity(w + 1);
-        let mut pre_caps = Vec::with_capacity(w);
-        let mut cap_dens = Vec::with_capacity(w);
-        states.push(vec64_to_mat8(&self.init_state));
-        for k in 0..w {
-            let op = mat8_lie_op(&h_caches[k].e_vec, 1.0);
-            let prod = mat8_mul(&states[k], &op);
-            let pre_v = mat8_to_vec64(&prod);
-            let (cap_v, den) = soft_cap64(&pre_v, DEFAULT_EVENT_CAP);
-            pre_caps.push(pre_v);
-            cap_dens.push(den);
-            states.push(vec64_to_mat8(&cap_v));
-        }
-
-        let final_sv = mat8_to_vec64(&states[w]);
+        let m = seq_y.len();
+        let (final_state, final_e_last, _, caches) = self.roll_pure_relational_gate(seq_y, use_gate);
+        let final_sv = mat8_to_vec64(&final_state);
         let (raw_q, u_q, den_q) = matvec64_unit(&self.w_fwd, &final_sv);
 
         let mut loss = 0.0;
@@ -393,7 +513,7 @@ impl DualTrackNarrativeTracker {
         let (u_pos, den_upos) = smooth_unit64(&cc_pos.e_vec);
         let mut g_epos = [0.0; D];
 
-        // 1. Multi-clause 8x8 positive
+        // 1. Multi-clause 8×8 positive
         {
             let diff = 1.0 - dot64(&u_q, &u_pos);
             loss += 0.5 * diff * diff;
@@ -414,8 +534,8 @@ impl DualTrackNarrativeTracker {
             let cc_sk = self.compressor.compress_clause(sk);
             let (u_sk, den_sk) = smooth_unit64(&cc_sk.e_vec);
             let diff = 1.0 - dot64(&u_q, &u_sk);
-            loss += 0.5 * 0.35 * diff * diff;
-            let coeff = -0.35 * diff;
+            loss += 0.5 * 0.30 * diff * diff;
+            let coeff = -0.30 * diff;
             let mut gu_sk = [0.0; D];
             for i in 0..D {
                 gu_q[i] += coeff * u_sk[i];
@@ -426,9 +546,7 @@ impl DualTrackNarrativeTracker {
         }
 
         // 3. Cross-paragraph negatives + direct Event-to-Event Isotropy repulsion (`L_iso`)
-        let last = w - 1;
-        let mut g_elast_extra = [0.0; D];
-        let (raw_fwd_1, q_fwd_1, den_fwd_1) = matvec64_unit(&self.w_step, &h_caches[last].e_vec);
+        let (raw_fwd_1, q_fwd_1, den_fwd_1) = matvec64_unit(&self.w_step, &final_e_last);
         let mut gq_fwd_1 = [0.0; D];
 
         for &neg in cross_negs {
@@ -478,9 +596,10 @@ impl DualTrackNarrativeTracker {
             }
         }
 
-        // 4. 1-step Asymmetric Forward Arrow of Time (`C_t -> C_{t+1}` vs `C_{t+1} -> C_t`)
+        // 4. 1-step Asymmetric Forward Arrow of Time (`final_e_last -> pos_next` vs reversed)
+        let mut g_e_last = [0.0; D];
         {
-            let (u_last, den_ulast) = smooth_unit64(&h_caches[last].e_vec);
+            let (u_last, den_ulast) = smooth_unit64(&final_e_last);
             let (raw_rev, q_rev, den_rev) = matvec64_unit(&self.w_step, &cc_pos.e_vec);
             let s_fwd = dot64(&q_fwd_1, &u_pos);
             let s_rev = dot64(&q_rev, &u_last);
@@ -521,23 +640,24 @@ impl DualTrackNarrativeTracker {
                     }
                 }
                 let gep = smooth_unit64_bwd(&cc_pos.e_vec, den_upos, &gu_p);
-                let gel = smooth_unit64_bwd(&h_caches[last].e_vec, den_ulast, &gu_l);
+                let gel = smooth_unit64_bwd(&final_e_last, den_ulast, &gu_l);
                 for i in 0..D {
                     g_epos[i] += gep[i];
-                    g_elast_extra[i] += gel[i];
+                    g_e_last[i] += gel[i];
                 }
             }
             let gr_fwd = smooth_unit64_bwd(&raw_fwd_1, den_fwd_1, &gq_fwd_1);
             for i in 0..D {
                 let gf = gr_fwd[i];
                 for j in 0..D {
-                    grad.w_step[i][j] += gf * h_caches[last].e_vec[j];
-                    g_elast_extra[j] += self.w_step[i][j] * gf;
+                    grad.w_step[i][j] += gf * final_e_last[j];
+                    g_e_last[j] += self.w_step[i][j] * gf;
                 }
             }
         }
         self.compressor.backprop_clause(&cc_pos, &g_epos, &mut grad.comp);
 
+        // 5. Backprop through `w_fwd` -> `final_sv`
         let g_raw_q = smooth_unit64_bwd(&raw_q, den_q, &gu_q);
         let mut g_state_v = [0.0; D];
         for i in 0..D {
@@ -547,36 +667,157 @@ impl DualTrackNarrativeTracker {
                 g_state_v[j] += self.w_fwd[i][j] * gi;
             }
         }
+        let mut g_field = [0.0; D];
+        let gam2 = self.gam2();
+        let has_detour_in_window = is_true_mask.iter().any(|&t| !t);
 
-        for k in (0..w).rev() {
-            let g_pre_v = soft_cap64_bwd(
-                &pre_caps[k],
-                cap_dens[k],
-                DEFAULT_EVENT_CAP,
-                &g_state_v,
-            );
+        // 6. Full exact reverse-mode BPTT through the learned dynamic gate & 8×8 Lie chain!
+        for k in (0..m).rev() {
+            let c = &caches[k];
+
+            let g_pre_v = soft_cap64_bwd(&c.pre_cap, c.cap_den, DEFAULT_EVENT_CAP, &g_state_v);
             let g_prod = vec64_to_mat8(&g_pre_v);
-            let op_k = mat8_lie_op(&h_caches[k].e_vec, 1.0);
-            let g_prev_state = mat8_mul_bt(&g_prod, &op_k);
-            let g_op_k = mat8_at_mul(&states[k], &g_prod);
-            let mut g_ek = mat8_to_vec64(&g_op_k);
-            for v in &mut g_ek {
-                *v *= 1.25;
+            let op_k = mat8_lie_op(&c.cc.e_vec, c.g);
+            let g_state_prev_m = mat8_mul_bt(&g_prod, &op_k);
+            let mut g_state_prev = mat8_to_vec64(&g_state_prev_m);
+            let g_op_m = mat8_at_mul(&c.state_in, &g_prod);
+            let g_op_v = mat8_to_vec64(&g_op_m);
+
+            let mut g_ek = [0.0; D];
+            for i in 0..D {
+                g_ek[i] += 1.25 * c.g * g_op_v[i];
             }
-            if k == last {
+
+            if k == 0 {
                 for i in 0..D {
-                    g_ek[i] += g_elast_extra[i];
+                    g_ek[i] += g_e_last[i] + g_field[i];
+                }
+                self.compressor.backprop_clause(&c.cc, &g_ek, &mut grad.comp);
+                g_state_v = g_state_prev;
+                g_e_last = [0.0; D];
+                g_field = [0.0; D];
+                continue;
+            }
+
+            let mut dg_k = 0.0;
+            for r in 0..S {
+                for col in 0..S {
+                    let idx = r * S + col;
+                    let d_op_dg = (if r == col { -0.65 } else { 0.0 }) + 1.25 * c.cc.e_vec[idx];
+                    dg_k += g_op_m[r][col] * d_op_dg;
                 }
             }
-            self.compressor.backprop_clause(&h_caches[k], &g_ek, &mut grad.comp);
-            g_state_v = mat8_to_vec64(&g_prev_state);
+            let mut g_e_last_prev = [0.0; D];
+            let mut g_field_prev = g_field;
+            for i in 0..D {
+                dg_k += g_e_last[i] * (c.cc.e_vec[i] - c.e_last_in[i]);
+                dg_k += g_field[i] * c.cc.e_vec[i];
+                g_ek[i] += c.g * (g_e_last[i] + g_field[i]);
+                g_e_last_prev[i] = (1.0 - c.g) * g_e_last[i];
+            }
+
+            let mut dz_k = 0.0;
+            if use_gate {
+                // Strictly 1:1 balanced self-supervised detour contrast on detour-injected windows
+                if has_detour_in_window {
+                    if is_true_mask[k] {
+                        let gap = 1.15 - c.z;
+                        if gap > 0.0 {
+                            let w_g = 0.65;
+                            loss += 0.5 * w_g * gap * gap;
+                            dz_k += -w_g * gap;
+                        }
+                    } else {
+                        let gap = c.z + 0.25;
+                        if gap > 0.0 {
+                            let w_g = 0.85;
+                            loss += 0.5 * w_g * gap * gap;
+                            dz_k += w_g * gap;
+                        }
+                    }
+                }
+
+                if c.z > 0.0 {
+                    let denom = c.p * c.p + gam2;
+                    let denom2 = denom * denom;
+                    dz_k += dg_k * (2.0 * c.p * gam2 / denom2);
+                    grad.g_gamma += dg_k * (-2.0 * self.g_gamma * c.p * c.p / denom2);
+                }
+
+                if dz_k.abs() > 0.0 {
+                    grad.g_w[0] += dz_k * c.r_flow;
+                    grad.g_w[1] += dz_k * c.r_step;
+                    grad.g_w[2] += dz_k * c.r_field;
+                    grad.g_tau += -dz_k;
+
+                    let d_rflow = dz_k * self.g_w[0];
+                    let d_rstep = dz_k * self.g_w[1];
+                    let d_rfield = dz_k * self.g_w[2];
+
+                    let mut gu_k = [0.0; D];
+                    let mut gu_qg = [0.0; D];
+                    let mut gu_qs = [0.0; D];
+                    let mut gu_f = [0.0; D];
+                    for i in 0..D {
+                        gu_qg[i] = d_rflow * c.u_k[i];
+                        gu_qs[i] = d_rstep * c.u_k[i];
+                        gu_f[i] = d_rfield * c.u_k[i];
+                        gu_k[i] = d_rflow * c.u_qg[i] + d_rstep * c.u_qs[i] + d_rfield * c.u_f[i];
+                    }
+
+                    let gek_from_gate = smooth_unit64_bwd(&c.cc.e_vec, c.den_uk, &gu_k);
+                    for i in 0..D {
+                        g_ek[i] += gek_from_gate[i];
+                    }
+
+                    let sv_in = mat8_to_vec64(&c.state_in);
+                    let g_raw_qg = smooth_unit64_bwd(&c.raw_qg, c.den_qg, &gu_qg);
+                    for i in 0..D {
+                        let gi = g_raw_qg[i];
+                        for j in 0..D {
+                            grad.w_gate[i][j] += gi * sv_in[j];
+                            g_state_prev[j] += self.w_gate[i][j] * gi;
+                        }
+                    }
+
+                    let g_raw_qs = smooth_unit64_bwd(&c.raw_qs, c.den_qs, &gu_qs);
+                    for i in 0..D {
+                        let gi = g_raw_qs[i];
+                        for j in 0..D {
+                            grad.w_step[i][j] += gi * c.e_last_in[j];
+                            g_e_last_prev[j] += self.w_step[i][j] * gi;
+                        }
+                    }
+
+                    let gf_in = smooth_unit64_bwd(&c.field_in, c.den_f, &gu_f);
+                    for i in 0..D {
+                        g_field_prev[i] += gf_in[i];
+                    }
+                }
+            }
+
+            self.compressor.backprop_clause(&c.cc, &g_ek, &mut grad.comp);
+            g_state_v = g_state_prev;
+            g_e_last = g_e_last_prev;
+            g_field = g_field_prev;
         }
         grad.init_state = g_state_v;
-
         (loss, grad)
     }
 
-    pub fn apply_grad(&mut self, g: &NarrativeGrad, lr: f64, wd: f64) {
+    /// Clean ungated window loss & gradient wrapper (`use_gate = false`).
+    pub fn window_loss_and_grad(
+        &self,
+        hist: &[Vec<Vec64>],
+        pos_next: &[Vec64],
+        skip_next: Option<&[Vec64]>,
+        cross_negs: &[&[Vec64]],
+    ) -> (f64, NarrativeGrad) {
+        let mask = vec![true; hist.len()];
+        self.window_loss_and_grad_gated(hist, &mask, pos_next, skip_next, cross_negs, false)
+    }
+
+    pub fn apply_grad_gated(&mut self, g: &NarrativeGrad, lr: f64, wd: f64, train_gate: bool) {
         self.compressor.apply_grad(&g.comp, lr, wd);
         let clip = |v: f64| v.clamp(-2.0, 2.0);
         let keep = 1.0 - lr * wd;
@@ -585,10 +826,27 @@ impl DualTrackNarrativeTracker {
             for j in 0..D {
                 self.w_fwd[i][j] = self.w_fwd[i][j] * keep - lr * clip(g.w_fwd[i][j]);
                 self.w_step[i][j] = self.w_step[i][j] * keep - lr * clip(g.w_step[i][j]);
+                if train_gate {
+                    self.w_gate[i][j] = self.w_gate[i][j] * keep - lr * clip(g.w_gate[i][j]);
+                }
             }
+        }
+        if train_gate {
+            for k in 0..3 {
+                self.g_w[k] = (self.g_w[k] - lr * 2.5 * clip(g.g_w[k])).clamp(0.1, 14.0);
+            }
+            // Physical orthogonality invariant: zero relational resonance MUST sit inside `I_8` dead zone!
+            self.g_tau = (self.g_tau - lr * 2.5 * clip(g.g_tau)).clamp(0.05, 5.0);
+            self.g_gamma = (self.g_gamma - lr * 2.0 * clip(g.g_gamma)).clamp(0.08, 1.5);
         }
     }
 
+    pub fn apply_grad(&mut self, g: &NarrativeGrad, lr: f64, wd: f64) {
+        self.apply_grad_gated(g, lr, wd, false);
+    }
+
+    /// Trains both the `8×8` narrative chain AND the Pure-Relational Learned Dynamic Detour Gate
+    /// end-to-end via self-supervised detour injection (ZERO `x_cont` crutch!).
     pub fn train_paragraphs(&mut self, paras_y: &[Vec<Vec<Vec64>>], epochs: usize, lr: f64, seed: u64) {
         let mut rng = Rng64::new(seed);
         let num_p = paras_y.len();
@@ -598,16 +856,20 @@ impl DualTrackNarrativeTracker {
                 transitions.push((pi, ci));
             }
         }
+        let total_steps = epochs * transitions.len();
+        let warmup_steps = (total_steps / 8).min(6_000);
+        let mut global_step = 0usize;
+
         for ep in 0..epochs {
             for i in (1..transitions.len()).rev() {
                 let j = rng.usize_below(i + 1);
                 transitions.swap(i, j);
             }
-            let cur_lr = lr / (1.0 + 0.08 * (ep as f64));
+            let cur_lr = lr / (1.0 + 0.06 * (ep as f64));
             for &(pi, ci) in &transitions {
                 let p = &paras_y[pi];
                 let start = ci.saturating_sub(2);
-                let hist = &p[start..=ci];
+                let clean_hist: Vec<Vec<Vec64>> = p[start..=ci].to_vec();
                 let pos_next = &p[ci + 1];
                 let skip_next = if ci + 2 < p.len() { Some(p[ci + 2].as_slice()) } else { None };
                 let mut negs: Vec<&[Vec64]> = Vec::with_capacity(6);
@@ -620,8 +882,71 @@ impl DualTrackNarrativeTracker {
                     let oci = rng.usize_below(op.len());
                     negs.push(op[oci].as_slice());
                 }
-                let (_, g) = self.window_loss_and_grad(hist, pos_next, skip_next, &negs);
-                self.apply_grad(&g, cur_lr, 1e-3);
+
+                let engaged = global_step >= warmup_steps && num_p >= 2;
+                if !engaged {
+                    let mask = vec![true; clean_hist.len()];
+                    let (_, g) = self.window_loss_and_grad_gated(
+                        &clean_hist,
+                        &mask,
+                        pos_next,
+                        skip_next,
+                        &negs,
+                        false,
+                    );
+                    self.apply_grad_gated(&g, cur_lr, 8e-4, false);
+                } else if global_step % 2 == 0 && clean_hist.len() >= 2 {
+                    // Inject 2 real clauses from OTHER paragraphs right before `C_t` (1:1 true:detour balance!)
+                    let mut bomb_seq = Vec::with_capacity(clean_hist.len() + 2);
+                    let mut bomb_mask = Vec::with_capacity(clean_hist.len() + 2);
+                    for idx in 0..clean_hist.len() - 1 {
+                        bomb_seq.push(clean_hist[idx].clone());
+                        bomb_mask.push(true);
+                    }
+                    for _ in 0..2 {
+                        let mut picked = None;
+                        for _attempt in 0..8 {
+                            let mut opi = rng.usize_below(num_p);
+                            if opi == pi {
+                                opi = (opi + 1) % num_p;
+                            }
+                            let op = &paras_y[opi];
+                            let oci = rng.usize_below(op.len());
+                            let cand = &op[oci];
+                            if !p.iter().any(|own| own == cand) {
+                                picked = Some(cand.clone());
+                                break;
+                            }
+                        }
+                        if let Some(c) = picked {
+                            bomb_seq.push(c);
+                            bomb_mask.push(false);
+                        }
+                    }
+                    bomb_seq.push(clean_hist.last().unwrap().clone());
+                    bomb_mask.push(true);
+                    let (_, g) = self.window_loss_and_grad_gated(
+                        &bomb_seq,
+                        &bomb_mask,
+                        pos_next,
+                        skip_next,
+                        &negs,
+                        true,
+                    );
+                    self.apply_grad_gated(&g, cur_lr, 8e-4, true);
+                } else {
+                    let mask = vec![true; clean_hist.len()];
+                    let (_, g) = self.window_loss_and_grad_gated(
+                        &clean_hist,
+                        &mask,
+                        pos_next,
+                        skip_next,
+                        &negs,
+                        true,
+                    );
+                    self.apply_grad_gated(&g, cur_lr, 8e-4, true);
+                }
+                global_step += 1;
             }
         }
     }
