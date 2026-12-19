@@ -1,0 +1,733 @@
+//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-5`).
+//!
+//! Runs exclusively against the modular `hermitcrab_rs::v2` library crate (pure CPU,
+//! zero formal training, zero modification of legacy `src/` files or formal weights!).
+//!
+//! Verifies every core invariant required to freeze the V2 Structural Baseline:
+//!   - `V2-ACC-1`: Exact finite-difference gradient checks (`max_err < 1e-7`, `|g| > 1e-3`) across
+//!       all 4 differentiable V2 engines (`WholeSentenceConverter`, `InnerAlgebra8`,
+//!       `TwoLayerCausalEngine`, `DualTrackNarrativeTracker`).
+//!   - `V2-ACC-2`: Hippocampus open vocab, exact `1× == 10,000×` dedup (`diff == 0`),
+//!       timeline slicing, contrast-pair discovery, and natural-language verbalization.
+//!   - `V2-ACC-3`: `OuterBlockPool` real off-diagonal crowding auto-freeze + `0-bit` checksum lock
+//!       + `100%` total retention + sparse `ReLU²` QK block routing (noise wakes `0` blocks!).
+//!   - `V2-ACC-4`: `InnerAlgebra8` zero-permanent-star Dynamic Context Stars (`0.00000` cross-domain
+//!       & noise leakage, 6-hop rescue), Unified 3-Family Pure Algebraic Reverse (`己` / von Neumann /
+//!       symmetric local unit), and Gödel `min` Spotlight with `∅` contradiction abstention.
+//!   - `V2-ACC-5`: End-to-End Whole-Sentence `x -> y` + OOV 1-shot `做了` + Unlabeled Cross-Clause
+//!       Antonym Split + `0-bit` Frozen Stage 1 -> Ancient-Only Causal Training -> Zero-Retrain
+//!       Modern Company Transfer + Dual-Track (`x + y`) Detour Gating + Compute Savings audit!
+
+use hermitcrab_rs::v2::converter::NUM_DIRS;
+use hermitcrab_rs::v2::math64::{cos64, Rng64, Vec64, D};
+use hermitcrab_rs::v2::{
+    DualTrackNarrativeTracker, HermitCrabV2, Hippocampus, InnerAlgebra8, InverseFamily,
+    OuterBlockPool, Spotlight64, TwoLayerCausalEngine, WholeSentenceConverter,
+};
+use std::time::Instant;
+
+// ============================================================================
+// V2-ACC-1: Exact Analytic Finite-Difference Gradient Checks Across All 4 Engines
+// ============================================================================
+#[test]
+fn v2_acc1_all_exact_gradient_checks() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-1] 全模块解析梯度数值验收 (转换器 + 内层8x8 + 双层因果 + 双轨叙事)");
+    println!("===========================================================================");
+    let eps = 1e-6;
+
+    // 1. WholeSentenceConverter
+    let mut conv = WholeSentenceConverter::new(1101);
+    let sent = conv.encode_clause_mut(&["刘邦", "封", "韩信", "为", "齐王"]);
+    let extra = conv.encode_clause_mut(&["项羽", "攻打", "咸阳"]);
+    let negs: Vec<Vec<Vec<usize>>> = (0..sent.len())
+        .map(|_| (0..NUM_DIRS).map(|_| vec![extra[0], extra[1]]).collect())
+        .collect();
+    let (_, gwd, gy) = conv.whole_sentence_loss_and_grad(&sent, &negs, -0.20, 0.65);
+    let mut err_conv = 0.0f64;
+    let mut mag_conv = 0.0f64;
+    for d in 0..NUM_DIRS {
+        for &(i, j) in &[(0, 3), (21, 47), (60, 12)] {
+            conv.w_dir[d][i][j] += eps;
+            let lp = conv.whole_sentence_loss_and_grad(&sent, &negs, -0.20, 0.65).0;
+            conv.w_dir[d][i][j] -= 2.0 * eps;
+            let lm = conv.whole_sentence_loss_and_grad(&sent, &negs, -0.20, 0.65).0;
+            conv.w_dir[d][i][j] += eps;
+            let num = (lp - lm) / (2.0 * eps);
+            mag_conv = mag_conv.max(num.abs());
+            err_conv = err_conv.max((num - gwd[d][i][j]).abs());
+        }
+    }
+    for &wid in &[sent[0], sent[2], extra[0]] {
+        for &j in &[4, 33, 59] {
+            conv.y_embs[wid][j] += eps;
+            let lp = conv.whole_sentence_loss_and_grad(&sent, &negs, -0.20, 0.65).0;
+            conv.y_embs[wid][j] -= 2.0 * eps;
+            let lm = conv.whole_sentence_loss_and_grad(&sent, &negs, -0.20, 0.65).0;
+            conv.y_embs[wid][j] += eps;
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = gy.get(&wid).map(|v| v[j]).unwrap_or(0.0);
+            mag_conv = mag_conv.max(num.abs());
+            err_conv = err_conv.max((num - ana).abs());
+        }
+    }
+
+    // 2. InnerAlgebra8 (2-hop 8x8 composition + orthogonality repulsion)
+    let mut alg = InnerAlgebra8::new(&["己", "父", "兄", "伯父", "子"], "己", 1102);
+    let (_, g_alg) = alg.composition_rule_loss_and_grad(1, 2, 3, 0.05, 0.40);
+    let mut err_alg = 0.0f64;
+    let mut mag_alg = 0.0f64;
+    for &oid in &[1usize, 2, 3, 4] {
+        for &(r, c) in &[(0, 1), (3, 5), (7, 2)] {
+            alg.ops[oid][r][c] += eps;
+            let lp = alg.composition_rule_loss_and_grad(1, 2, 3, 0.05, 0.40).0;
+            alg.ops[oid][r][c] -= 2.0 * eps;
+            let lm = alg.composition_rule_loss_and_grad(1, 2, 3, 0.05, 0.40).0;
+            alg.ops[oid][r][c] += eps;
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = g_alg.get(&oid).map(|m| m[r][c]).unwrap_or(0.0);
+            mag_alg = mag_alg.max(num.abs());
+            err_alg = err_alg.max((num - ana).abs());
+        }
+    }
+
+    // 3. TwoLayerCausalEngine (3-step 8x8 BPTT + MultiCauseJudge64 + EventCompressor64)
+    let mut causal = TwoLayerCausalEngine::new(&["A", "B", "C", "D"], 1103);
+    let mut rng = Rng64::new(4242);
+    let story = vec![
+        vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()],
+        vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()],
+        vec![rng.unit_vec64(), rng.unit_vec64()],
+    ];
+    let (_, gc) = causal.story_loss_and_grad(&story, 1);
+    let mut err_causal = 0.0f64;
+    let mut mag_causal = 0.0f64;
+    for &(i, j) in &[(1, 7), (19, 38), (52, 4)] {
+        causal.compressor.c_self[i][j] += eps;
+        let lp = causal.story_loss_and_grad(&story, 1).0;
+        causal.compressor.c_self[i][j] -= 2.0 * eps;
+        let lm = causal.story_loss_and_grad(&story, 1).0;
+        causal.compressor.c_self[i][j] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_causal = mag_causal.max(num.abs());
+        err_causal = err_causal.max((num - gc.comp.c_self[i][j]).abs());
+
+        causal.judge.j_state[i][j] += eps;
+        let lp = causal.story_loss_and_grad(&story, 1).0;
+        causal.judge.j_state[i][j] -= 2.0 * eps;
+        let lm = causal.story_loss_and_grad(&story, 1).0;
+        causal.judge.j_state[i][j] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_causal = mag_causal.max(num.abs());
+        err_causal = err_causal.max((num - gc.judge.j_state[i][j]).abs());
+
+        causal.judge.j_out[i][j] += eps;
+        let lp = causal.story_loss_and_grad(&story, 1).0;
+        causal.judge.j_out[i][j] -= 2.0 * eps;
+        let lm = causal.story_loss_and_grad(&story, 1).0;
+        causal.judge.j_out[i][j] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_causal = mag_causal.max(num.abs());
+        err_causal = err_causal.max((num - gc.judge.j_out[i][j]).abs());
+    }
+    for &i in &[0, 17, 44] {
+        causal.init_state[i] += eps;
+        let lp = causal.story_loss_and_grad(&story, 1).0;
+        causal.init_state[i] -= 2.0 * eps;
+        let lm = causal.story_loss_and_grad(&story, 1).0;
+        causal.init_state[i] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_causal = mag_causal.max(num.abs());
+        err_causal = err_causal.max((num - gc.init_state[i]).abs());
+    }
+
+    // 4. DualTrackNarrativeTracker (3-step GL(8) BPTT + L_iso + forward arrow)
+    let mut narr = DualTrackNarrativeTracker::new(1104);
+    let pos = vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()];
+    let skip = vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()];
+    let neg1 = vec![rng.unit_vec64(), rng.unit_vec64(), rng.unit_vec64()];
+    let negs = vec![neg1.as_slice()];
+    let (_, gn) = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs);
+    let mut err_narr = 0.0f64;
+    let mut mag_narr = 0.0f64;
+    for &(i, j) in &[(2, 9), (24, 51), (57, 13)] {
+        narr.compressor.c_out[i][j] += eps;
+        let lp = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        narr.compressor.c_out[i][j] -= 2.0 * eps;
+        let lm = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        narr.compressor.c_out[i][j] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_narr = mag_narr.max(num.abs());
+        err_narr = err_narr.max((num - gn.comp.c_out[i][j]).abs());
+
+        narr.w_fwd[i][j] += eps;
+        let lp = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        narr.w_fwd[i][j] -= 2.0 * eps;
+        let lm = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        narr.w_fwd[i][j] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_narr = mag_narr.max(num.abs());
+        err_narr = err_narr.max((num - gn.w_fwd[i][j]).abs());
+
+        narr.w_step[i][j] += eps;
+        let lp = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        narr.w_step[i][j] -= 2.0 * eps;
+        let lm = narr.window_loss_and_grad(&story, &pos, Some(&skip), &negs).0;
+        narr.w_step[i][j] += eps;
+        let num = (lp - lm) / (2.0 * eps);
+        mag_narr = mag_narr.max(num.abs());
+        err_narr = err_narr.max((num - gn.w_step[i][j]).abs());
+    }
+
+    println!("  WholeSentenceConverter   max_err={:.3e} (|g|={:.3e})", err_conv, mag_conv);
+    println!("  InnerAlgebra8 (8x8)      max_err={:.3e} (|g|={:.3e})", err_alg, mag_alg);
+    println!("  TwoLayerCausalEngine     max_err={:.3e} (|g|={:.3e})", err_causal, mag_causal);
+    println!("  DualTrackNarrativeTracker max_err={:.3e} (|g|={:.3e})", err_narr, mag_narr);
+
+    assert!(mag_conv > 1e-3 && err_conv < 1e-7);
+    assert!(mag_alg > 1e-3 && err_alg < 1e-7);
+    assert!(mag_causal > 1e-3 && err_causal < 1e-7);
+    assert!(mag_narr > 1e-3 && err_narr < 1e-7);
+}
+
+// ============================================================================
+// V2-ACC-2: Hippocampus Open Vocab, 1× == 10,000× Dedup, Timeline Slice & Verbalizer
+// ============================================================================
+#[test]
+fn v2_acc2_hippocampus_dedup_timeline_and_verbalizer() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-2] 海马体底盘验收: 开放切词 / 1x==10000x去重 / 时间切片 / 造句解耦");
+    println!("===========================================================================");
+
+    let mut hippo = Hippocampus::new();
+    for w in &["刘邦", "韩信", "张耳", "齐王", "赵王", "封", "为", "率军", "破赵"] {
+        hippo.intern_word(w);
+    }
+
+    // 1. Greedy open-vocab segmentation on raw unspaced Chinese (zero <UNK>!)
+    let clauses = Hippocampus::split_natural_clauses("刘邦封韩信为齐王，韩信率军破赵。");
+    assert_eq!(clauses.len(), 2);
+    let seg0 = hippo.segment_clause(&clauses[0], true);
+    assert_eq!(seg0, vec!["刘邦", "封", "韩信", "为", "齐王"]);
+
+    // 2. Exact `1× == 10,000×` deduplication invariance
+    let mut new_count = 0usize;
+    let mut last_dup = 0usize;
+    for _ in 0..10_000 {
+        let out = hippo.ingest_words(0, &seg0);
+        if out.is_new_for_reasoning {
+            new_count += 1;
+        }
+        last_dup = out.duplicate_count;
+    }
+    assert_eq!(new_count, 1, "10,000 duplicate clauses must only trigger 1 reasoning update!");
+    assert_eq!(last_dup, 10_000);
+
+    // Add contrast sentence so Hippocampus automatically surfaces contrast pair
+    let seg_contrast = hippo.segment_clause("刘邦封张耳为赵王", true);
+    let out2 = hippo.ingest_words(1, &seg_contrast);
+    assert!(out2.is_new_for_reasoning);
+    let pairs = hippo.find_contrast_pairs(8);
+    assert!(!pairs.is_empty(), "Hippocampus must surface anchor-sharing contrast pairs!");
+
+    // 3. Timeline slicing (`t=1 委任盟友 -> t=2 荥阳倒戈`)
+    hippo.record_timeline_fact(1, "吕禄", "灌婴", "APPOINT", "吕禄任命灌婴为大将");
+    hippo.record_timeline_fact(2, "灌婴", "吕禄", "BETRAY", "灌婴驻守荥阳倒戈联合周勃");
+    let slice_t1 = hippo.timeline_slice_until("灌婴", "吕禄", 1);
+    let slice_t2 = hippo.timeline_slice_until("灌婴", "吕禄", 2);
+    assert_eq!(slice_t1.len(), 1);
+    assert_eq!(slice_t1[0].event_tag, "APPOINT");
+    assert_eq!(slice_t2.len(), 2);
+    assert_eq!(slice_t2[1].event_tag, "BETRAY");
+
+    // 4. Natural-language verbalization (reasoning core never generates text!)
+    let nl = hippo.verbalize_causal_verdict(
+        &["刘邦", "韩信"],
+        "猜忌削权",
+        0.98,
+        &["封为齐王", "握重兵", "天下已定"],
+    );
+    let abst = hippo.verbalize_spotlight(&[]);
+    println!("  10,000x 重复拦截 => 仅放行 {} 次进推理区 (去重计数={})", new_count, last_dup);
+    println!("  自动递送对比句数 = {} | 时间切片 t=1({}) -> t=2({})", pairs.len(), slice_t1[0].event_tag, slice_t2[1].event_tag);
+    println!("  海马体造句输出: {}", nl);
+    println!("  矛盾拒答输出  : {}", abst);
+    assert!(nl.contains("刘邦与韩信") && nl.contains("猜忌削权"));
+    assert!(abst.contains("∅"));
+}
+
+// ============================================================================
+// V2-ACC-3: OuterBlockPool Real Crowding Auto-Freeze + 0-bit Lock + QK Routing
+// ============================================================================
+#[test]
+fn v2_acc3_real_crowding_auto_freeze_and_qk_routing() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-3] 外层64x64多块池验收: 真拥挤余弦触发0-bit自动冻块 + QK选块路由");
+    println!("===========================================================================");
+
+    let mut conv = WholeSentenceConverter::new(3301);
+    // Build 4 clearly distinct domain corpora + unrelated noise
+    let domains: Vec<(&str, Vec<Vec<&str>>)> = vec![
+        (
+            "D0_宗族亲属",
+            vec![
+                vec!["宗族", "父亲", "教导", "儿子", "礼仪"],
+                vec!["家族", "母亲", "抚养", "幼子", "成长"],
+                vec!["长兄", "照顾", "弟弟", "同住", "乡里"],
+                vec!["伯父", "探望", "祖父", "商议", "宗祠"],
+            ],
+        ),
+        (
+            "D1_楚汉军政",
+            vec![
+                vec!["刘邦", "封赏", "韩信", "统帅", "三军"],
+                vec!["项羽", "与", "彭越", "是", "劲敌"],
+                vec!["萧何", "与", "张良", "是", "盟友"],
+                vec!["韩信", "麾下", "攻克", "齐地", "城池"],
+            ],
+        ),
+        (
+            "D2_朝廷任免",
+            vec![
+                vec!["秦始皇", "任命", "李斯", "担任", "丞相"],
+                vec!["汉武帝", "提拔", "卫青", "出任", "大将军"],
+                vec!["楚怀王", "委任", "屈原", "执掌", "令尹"],
+                vec!["景帝", "拜", "周亚夫", "接管", "太尉"],
+            ],
+        ),
+        (
+            "D3_局势条件",
+            vec![
+                vec!["外敌", "未灭", "边关", "战火", "危急"],
+                vec!["天下", "已定", "四海", "风波", "平息"],
+                vec!["加重", "赋税", "修筑", "宫殿", "怨声"],
+                vec!["采纳", "进谏", "停止", "扩建", "安民"],
+            ],
+        ),
+    ];
+    let noise_raw: Vec<Vec<&str>> = vec![
+        vec!["今天", "天上", "下雨", "路滑", "难走"],
+        vec!["隔壁", "老王", "集市", "买马", "喂草"],
+        vec!["春天", "花园", "桃花", "盛开", "蜜蜂"],
+    ];
+
+    let mut all_enc = Vec::new();
+    for (_, sents) in &domains {
+        for s in sents {
+            all_enc.push(conv.encode_clause_mut(s));
+        }
+    }
+    for s in &noise_raw {
+        all_enc.push(conv.encode_clause_mut(s));
+    }
+    conv.train_corpus(&all_enc, 40, 0.02, 0.14, 5, 0.0, 0.70);
+    conv.freeze();
+
+    let mut rng_p = Rng64::new(3302);
+    let protos = rng_p.orthogonal_prototypes(16);
+    let noise_y: Vec<Vec<Vec64>> = noise_raw.iter().map(|s| conv.convert_clause_strs(s)).collect();
+
+    // Use a real off-diagonal crowding redline (0.14) so streaming genuinely triggers
+    // rollback + 0-bit freeze + parallel growth when domains start crowding!
+    let mut pool = OuterBlockPool::new(0.14, 0.98, 0.45, 3303);
+    let mut p_cursor = 0usize;
+    let mut domain_samples_y: Vec<Vec<Vec<Vec64>>> = Vec::new();
+
+    for (d_name, sents) in &domains {
+        let mut samples = Vec::new();
+        let mut raw_y = Vec::new();
+        for s in sents {
+            let cy = conv.convert_clause_strs(s);
+            samples.push((cy.clone(), protos[p_cursor]));
+            raw_y.push(cy);
+            p_cursor += 1;
+        }
+        domain_samples_y.push(raw_y);
+        let rep = pool.ingest_domain_streaming(d_name, &samples, &noise_y, 120, 0.035);
+        println!(
+            "  [流式灌入 {}] 触发分裂={} | 落块=Block_{} | 总块数={} | 旧保真={:.1}% | 新准确={:.1}% | 真跨域余弦={:.3}",
+            rep.domain_name,
+            rep.triggered_freeze_and_split,
+            rep.active_block_index,
+            rep.total_blocks,
+            rep.old_retention * 100.0,
+            rep.new_accuracy * 100.0,
+            rep.measured_max_off_diag_cos
+        );
+    }
+
+    let (frozen_ok, frozen_tot) = pool.verify_all_frozen_0bit();
+    let (ret_ok, ret_tot) = pool.total_retention();
+
+    // Test Outer QK Block Routing on domain queries + garbage noise!
+    let mut route_hits = 0usize;
+    let mut route_tot = 0usize;
+    for (di, d_sents) in domain_samples_y.iter().enumerate() {
+        let expected_block = pool
+            .blocks
+            .iter()
+            .position(|b| b.hosted_domains.iter().any(|h| h == domains[di].0))
+            .unwrap();
+        for cy in d_sents {
+            route_tot += 1;
+            let woken = pool.route_clause(cy);
+            if woken.first().map(|x| x.0) == Some(expected_block) {
+                route_hits += 1;
+            }
+        }
+    }
+    let noise_woken: usize = noise_y.iter().map(|ny| pool.route_clause(ny).len()).sum();
+
+    println!(
+        "  [池终审] 共长出 {} 块64x64 | 0-bit冻结校验={}/{} | 总记忆保持={}/{} ({:.1}%) | QK路由={}/{} | 噪音误唤醒={}块",
+        pool.blocks.len(),
+        frozen_ok,
+        frozen_tot,
+        ret_ok,
+        ret_tot,
+        100.0 * (ret_ok as f64) / (ret_tot as f64),
+        route_hits,
+        route_tot,
+        noise_woken
+    );
+
+    assert!(conv.verify_frozen_0bit());
+    assert!(pool.blocks.len() >= 2, "Real crowding monitor should grow >= 2 parallel blocks!");
+    assert_eq!(frozen_ok, frozen_tot);
+    assert_eq!(ret_ok, ret_tot, "Zero forgetting required across all frozen & active blocks!");
+    assert_eq!(route_hits, route_tot, "Outer QK router should wake the exact specialist block!");
+    assert_eq!(noise_woken, 0, "Irrelevant noise must wake strictly 0 blocks!");
+}
+
+// ============================================================================
+// V2-ACC-4: Inner 8x8 Dynamic Context Stars + 3-Family Algebraic Inverse + Spotlight
+// ============================================================================
+#[test]
+fn v2_acc4_inner_8x8_dynamic_stars_3family_inverse_and_spotlight() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-4] 内层8x8验收: 动态恒星(零串扰) + 三类纯代数逆 + 探照灯矛盾拒答");
+    println!("===========================================================================");
+
+    let rels = [
+        "己", "父", "子", "兄", "弟", "伯父", "祖父", // Kinship (1..=6)
+        "封赏", "受封", "统帅", "麾下", "盟友", "劲敌", "友主", "敌主", // Han-Chu (7..=14)
+    ];
+    let mut alg = InnerAlgebra8::new(&rels, "己", 4401);
+    let mut rules = Vec::new();
+    {
+        let id = |s: &str| alg.id_of(s).unwrap();
+        // Self-return idempotent & neutral laws
+        rules.push((id("己"), id("己"), id("己")));
+        for &nm in &rels[1..] {
+            rules.push((id("己"), id(nm), id(nm)));
+            rules.push((id(nm), id("己"), id(nm)));
+        }
+        // Kinship laws:
+        // Note exact semigroup consistency: `子 · 父 = 己` ("儿子的父亲 = 己", 1-to-1 retraction),
+        // whereas `父 · 子` is one-to-many ({己, 兄, 弟}) and would contradict `兄 · 父 = 父` & `兄 · 己 = 兄`!
+        rules.extend_from_slice(&[
+            (id("子"), id("父"), id("己")),
+            (id("兄"), id("兄"), id("兄")),
+            (id("弟"), id("弟"), id("弟")),
+            (id("父"), id("兄"), id("伯父")),
+            (id("伯父"), id("兄"), id("伯父")),
+            (id("父"), id("父"), id("祖父")),
+            (id("伯父"), id("父"), id("祖父")),
+            (id("兄"), id("父"), id("父")),
+            (id("弟"), id("父"), id("父")),
+        ]);
+        // Han-Chu Military laws
+        rules.extend_from_slice(&[
+            (id("封赏"), id("受封"), id("己")),
+            (id("受封"), id("封赏"), id("己")),
+            (id("统帅"), id("麾下"), id("己")),
+            (id("麾下"), id("统帅"), id("己")),
+            (id("盟友"), id("盟友"), id("盟友")),
+            (id("劲敌"), id("劲敌"), id("盟友")),
+            (id("盟友"), id("劲敌"), id("劲敌")),
+            (id("劲敌"), id("盟友"), id("劲敌")),
+            (id("盟友"), id("受封"), id("友主")),
+            (id("劲敌"), id("受封"), id("敌主")),
+            (id("盟友"), id("友主"), id("友主")),
+            (id("劲敌"), id("友主"), id("敌主")),
+            (id("劲敌"), id("敌主"), id("友主")),
+            (id("盟友"), id("敌主"), id("敌主")),
+        ]);
+    }
+
+    alg.train_composition_laws(&rules, 700, 0.075, 4402);
+    let id = |s: &str| alg.id_of(s).unwrap();
+    let max_crowd = alg.max_off_diagonal_cos();
+
+    // 1. Dynamic Context Stars (zero permanent stars, zero cross-domain leakage, zero noise ignition!)
+    let kin_ctx = vec![alg.ops[id("父")], alg.ops[id("兄")], alg.ops[id("伯父")]];
+    let han_ctx = vec![alg.ops[id("盟友")], alg.ops[id("劲敌")], alg.ops[id("受封")], alg.ops[id("友主")]];
+    let stars_kin = alg.compute_dynamic_context_stars(&kin_ctx);
+    let stars_han = alg.compute_dynamic_context_stars(&han_ctx);
+    let stars_noise = alg.compute_dynamic_context_stars(&[[[0.01; 8]; 8]]);
+
+    let han_leak_in_kin: f64 = (7..=14).map(|r| stars_kin[r]).fold(0.0, f64::max);
+    let kin_leak_in_han: f64 = (1..=6).map(|r| stars_han[r]).fold(0.0, f64::max);
+    let noise_star_max: f64 = stars_noise.iter().copied().fold(0.0, f64::max);
+
+    // 2. 6-hop unseen deep chain with Dynamic Context Stars ON vs damped Stars OFF!
+    // Chain: 劲敌 · 劲敌 · 盟友 · 劲敌 · 劲敌 · 受封 = 盟友 · 受封 = 友主!
+    let deep_hops = vec![
+        alg.ops[id("劲敌")],
+        alg.ops[id("劲敌")],
+        alg.ops[id("盟友")],
+        alg.ops[id("劲敌")],
+        alg.ops[id("劲敌")],
+        alg.ops[id("受封")],
+    ];
+    let (res_on, ign_on) = alg.chain_with_dynamic_stars(&deep_hops, &stars_han);
+    let (res_off, ign_off) = alg.chain_with_dynamic_stars(&deep_hops, &vec![0.0; rels.len()]);
+    let (id_on, cos_on, norm_on) = alg.decode(&res_on);
+    let (_, _, norm_off) = alg.decode(&res_off);
+
+    // 3. Unified 3-Family Pure Algebraic Reverse Solver (ZERO +/- polarity!)
+    let rev_fu = alg.solve_algebraic_reverse(id("父")).unwrap();
+    let rev_feng = alg.solve_algebraic_reverse(id("封赏")).unwrap();
+    let rev_tong = alg.solve_algebraic_reverse(id("统帅")).unwrap();
+    let rev_enemy = alg.solve_algebraic_reverse(id("劲敌")).unwrap();
+    let rev_ally = alg.solve_algebraic_reverse(id("盟友")).unwrap();
+    let rev_bro = alg.solve_algebraic_reverse(id("兄"));
+
+    // 4. Gödel `min` Spotlight with exact contradiction abstention `∅`
+    let mut rng_s = Rng64::new(4409);
+    let clue_protos = rng_s.orthogonal_prototypes(4); // 0=楚汉将领, 1=被封齐王, 2=秦朝丞相, 3=西汉文臣
+    let mut spot = Spotlight64::new();
+    spot.register_entity_clue("韩信", clue_protos[0]);
+    spot.register_entity_clue("韩信", clue_protos[1]);
+    spot.register_entity_clue("彭越", clue_protos[0]);
+    spot.register_entity_clue("李斯", clue_protos[2]);
+    spot.register_entity_clue("萧何", clue_protos[3]);
+    let hit_hx = spot.narrow(&[clue_protos[0], clue_protos[1]], 0.70);
+    let hit_contra = spot.narrow(&[clue_protos[1], clue_protos[2]], 0.70);
+
+    println!("  算子库最大异类余弦={:.3} | 跨域串扰: 宗族内楚汉={:.5}, 楚汉内宗族={:.5}, 噪音={:.5}",
+        max_crowd, han_leak_in_kin, kin_leak_in_han, noise_star_max);
+    println!("  未见6跳链: 动态恒星ON=>{}({:.3}, ||{:.2}||, 点火{}跳) | 关星OFF=>||{:.3}|| (零免费能量!)",
+        alg.names[id_on], cos_on, norm_on, ign_on, norm_off);
+    println!("  三类纯代数逆: 父->{}({:?}), 封赏->{}({:?}), 统帅->{}({:?}), 劲敌->{}({:?}), 盟友->{}({:?}), 兄=>{:?}",
+        alg.names[rev_fu.0], rev_fu.1,
+        alg.names[rev_feng.0], rev_feng.1,
+        alg.names[rev_tong.0], rev_tong.1,
+        alg.names[rev_enemy.0], rev_enemy.1,
+        alg.names[rev_ally.0], rev_ally.1,
+        rev_bro.map(|x| (&alg.names[x.0], x.1)));
+    println!("  Gödel min探照灯: 多线索锁定={:?} | 矛盾线索={:?} (空集拒答)", hit_hx, hit_contra);
+
+    assert_eq!(han_leak_in_kin, 0.0, "Zero cross-domain star leakage required!");
+    assert_eq!(kin_leak_in_han, 0.0, "Zero cross-domain star leakage required!");
+    assert_eq!(noise_star_max, 0.0, "Noise must ignite strictly 0 stars!");
+    assert_eq!(id_on, id("友主"));
+    assert!(cos_on > 0.85 && norm_on > 0.60 && ign_on >= 3 && ign_off == 0 && norm_off < 0.20);
+    assert_eq!(rev_fu.0, id("子"), "Algebraic inverse of `父` must recover `子`!");
+    assert_eq!((rev_feng.0, rev_feng.1), (id("受封"), InverseFamily::SelfReturnRetraction));
+    assert_eq!((rev_tong.0, rev_tong.1), (id("麾下"), InverseFamily::SelfReturnRetraction));
+    assert_eq!((rev_enemy.0, rev_enemy.1), (id("劲敌"), InverseFamily::VonNeumannRegular));
+    assert_eq!((rev_ally.0, rev_ally.1), (id("盟友"), InverseFamily::SymmetricLocalUnit));
+    assert!(rev_bro.is_none(), "Asymmetric `兄` must NOT self-invert!");
+    assert_eq!(hit_hx.len(), 1);
+    assert_eq!(hit_hx[0].0, "韩信");
+    assert!(hit_contra.is_empty(), "Contradictory clues must abstain with ∅!");
+}
+
+// ============================================================================
+// V2-ACC-5: End-to-End Whole-Sentence Conversion + Zero-Retrain Modern Causal Transfer
+//           + Dual-Track (`x + y`) Detour Gating + Compute Savings Audit!
+// ============================================================================
+#[test]
+fn v2_acc5_e2e_whole_sentence_causal_transfer_and_dual_track_detour_gate() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-5] 端到端闭环验收: 整句转换+因果跨界迁移+双轨闲笔门控+算力红利");
+    println!("===========================================================================");
+    let t0 = Instant::now();
+
+    let mut sys = HermitCrabV2::new(&["己", "封赏", "受封"], "己", 5501);
+
+    // 1. Ingest unlabeled whole sentences via Hippocampus deduplication (`1× == 10,000×`!)
+    let unlabeled_raw: Vec<&str> = vec![
+        "刘邦 封 韩信 为 齐王", "刘邦 封 彭越 为 梁王", "刘邦 任命 萧何 为 丞相",
+        "秦始皇 任命 李斯 为 丞相", "汉武帝 拜 卫青 为 大将军", "楚怀王 任命 屈原 为 令尹",
+        "楚怀王 封 子兰 为 大夫", "吕禄 任命 灌婴 为 大将", "景帝 任命 周亚夫 为 太尉",
+        "张总 任命 小李 为 总监", "张总 任命 陈明 为 副总", "王董 任命 小李 为 总监",
+        "王董 任命 陈明 为 副总", "张总 提拔 小李 为 总监", "王董 提拔 陈明 为 副总",
+        "刘邦 提拔 韩信 为 大将",
+        "韩信 担任 齐王", "李斯 担任 丞相", "屈原 担任 令尹", "小李 担任 总监", "陈明 担任 副总",
+        "韩信 领兵 破敌 握重兵 立下 大功", "彭越 领兵 破敌 握重兵 立下 大功", "卫青 领兵 破敌 握重兵 立下 大功",
+        "小李 掌管 核心 业务 立下 大功", "陈明 掌管 核心 业务 立下 大功",
+        "萧何 主动 交权 守法 深受 称赞", "卫青 主动 交权 守法 深受 称赞",
+        "陈明 辞去 实权 配合 深受 称赞", "小李 辞去 实权 配合 深受 称赞",
+        "外敌 未灭 楚汉 激战 局势 紧迫", "匈奴 未灭 边关 激战 局势 紧迫", "竞争 激烈 强敌 环伺 局势 紧迫",
+        "天下 已定 外敌 败亡 局势 安定", "四海 已定 匈奴 远遁 局势 安定", "市场 垄断 大局 落定 局势 安定",
+        "秦二世 皇帝 即位 执掌 大权", "秦始皇 皇帝 即位 执掌 大权", "王董 上任 掌舵 执掌 大权", "张总 上任 掌舵 执掌 大权",
+        "秦二世 加重 赋税 修筑 宫殿 怨声 载道", "秦始皇 加重 赋税 修筑 宫殿 怨声 载道",
+        "王董 克扣 薪资 强制 加班 怨声 载道", "张总 克扣 薪资 强制 加班 怨声 载道",
+        "秦二世 拒绝 李斯 进谏 一意孤行", "楚怀王 拒绝 屈原 进谏 一意孤行",
+        "王董 否决 陈明 建议 一意孤行", "张总 否决 小李 建议 一意孤行",
+        "秦始皇 采纳 优旃 进谏 从善如流", "汉武帝 采纳 卫青 进谏 从善如流",
+        "张总 听取 小李 建议 从善如流", "王董 听取 陈明 建议 从善如流",
+        "灌婴 率军 驻守 荥阳 手握 重兵", "周亚夫 率军 驻守 细柳 手握 重兵",
+        "小李 带队 驻扎 华东 手握 大单", "陈明 带队 驻扎 华南 手握 大单",
+        "吕禄 独揽 朝政 猜忌 诸将 人心 涣散", "王董 架空 团队 猜疑 高管 人心 涣散",
+        "朝廷 赏赐 信任 诸将 军心 稳固", "张总 分红 信任 高管 军心 稳固",
+    ];
+    let mut enc_all = Vec::new();
+    for (pi, line) in unlabeled_raw.iter().enumerate() {
+        enc_all.extend(sys.ingest_paragraph_for_converter(pi, line));
+    }
+    sys.converter.train_corpus(&enc_all, 75, 0.025, 0.18, 6, 0.0, 0.70);
+    sys.converter.freeze();
+
+    // 1-Shot OOV verb check (`做了` strictly unseen!)
+    let oov_toks = sys.converter.encode_clause_ro(&["子兰", "做了", "令尹"]);
+    assert!(oov_toks[1].is_none());
+    let y_zuole = sys.converter.predict_slot_from_context(&oov_toks, 1);
+    let cos_zuole = cos64(&y_zuole, &sys.converter.y_of_word("担任").unwrap());
+    let cos_zuole_neg = cos64(&y_zuole, &sys.converter.y_of_word("拒绝").unwrap());
+
+    // 2. Unlabeled cross-clause pretraining on Stage 1 -> 0-bit freeze Stage 1!
+    let effects = ["重用笼络", "猜忌削权", "功臣善终", "官逼民反", "纳谏稳局", "阵前倒戈", "忠心死守"];
+    let mut causal_v2 = TwoLayerCausalEngine::new(&effects, 5502);
+    let mut causal_ctrl = TwoLayerCausalEngine::new(&effects, 5502);
+
+    let next_pairs_raw: Vec<(Vec<&str>, Vec<&str>)> = vec![
+        (vec!["韩信", "领兵", "破敌", "握重兵"], vec!["立下", "大功"]),
+        (vec!["彭越", "领兵", "破敌", "握重兵"], vec!["立下", "大功"]),
+        (vec!["卫青", "领兵", "破敌", "握重兵"], vec!["立下", "大功"]),
+        (vec!["小李", "掌管", "核心", "业务"], vec!["立下", "大功"]),
+        (vec!["陈明", "掌管", "核心", "业务"], vec!["立下", "大功"]),
+        (vec!["萧何", "主动", "交权", "守法"], vec!["深受", "称赞"]),
+        (vec!["卫青", "主动", "交权", "守法"], vec!["深受", "称赞"]),
+        (vec!["陈明", "辞去", "实权", "配合"], vec!["深受", "称赞"]),
+        (vec!["小李", "辞去", "实权", "配合"], vec!["深受", "称赞"]),
+        (vec!["外敌", "未灭", "楚汉", "激战"], vec!["局势", "紧迫"]),
+        (vec!["匈奴", "未灭", "边关", "激战"], vec!["局势", "紧迫"]),
+        (vec!["竞争", "激烈", "强敌", "环伺"], vec!["局势", "紧迫"]),
+        (vec!["天下", "已定", "外敌", "败亡"], vec!["局势", "安定"]),
+        (vec!["四海", "已定", "匈奴", "远遁"], vec!["局势", "安定"]),
+        (vec!["市场", "垄断", "大局", "落定"], vec!["局势", "安定"]),
+        (vec!["秦二世", "皇帝", "即位"], vec!["执掌", "大权"]),
+        (vec!["秦始皇", "皇帝", "即位"], vec!["执掌", "大权"]),
+        (vec!["王董", "上任", "掌舵"], vec!["执掌", "大权"]),
+        (vec!["张总", "上任", "掌舵"], vec!["执掌", "大权"]),
+        (vec!["秦二世", "加重", "赋税", "修筑", "宫殿"], vec!["怨声", "载道"]),
+        (vec!["秦始皇", "加重", "赋税", "修筑", "宫殿"], vec!["怨声", "载道"]),
+        (vec!["王董", "克扣", "薪资", "强制", "加班"], vec!["怨声", "载道"]),
+        (vec!["张总", "克扣", "薪资", "强制", "加班"], vec!["怨声", "载道"]),
+        (vec!["秦二世", "拒绝", "李斯", "进谏"], vec!["一意孤行"]),
+        (vec!["楚怀王", "拒绝", "屈原", "进谏"], vec!["一意孤行"]),
+        (vec!["王董", "否决", "陈明", "建议"], vec!["一意孤行"]),
+        (vec!["张总", "否决", "小李", "建议"], vec!["一意孤行"]),
+        (vec!["秦始皇", "采纳", "优旃", "进谏"], vec!["从善如流"]),
+        (vec!["汉武帝", "采纳", "卫青", "进谏"], vec!["从善如流"]),
+        (vec!["张总", "听取", "小李", "建议"], vec!["从善如流"]),
+        (vec!["王董", "听取", "陈明", "建议"], vec!["从善如流"]),
+        (vec!["灌婴", "率军", "驻守", "荥阳"], vec!["手握", "重兵"]),
+        (vec!["周亚夫", "率军", "驻守", "细柳"], vec!["手握", "重兵"]),
+        (vec!["小李", "带队", "驻扎", "华东"], vec!["手握", "大单"]),
+        (vec!["陈明", "带队", "驻扎", "华南"], vec!["手握", "大单"]),
+        (vec!["吕禄", "独揽", "朝政", "猜忌", "诸将"], vec!["人心", "涣散"]),
+        (vec!["王董", "架空", "团队", "猜疑", "高管"], vec!["人心", "涣散"]),
+        (vec!["朝廷", "赏赐", "信任", "诸将"], vec!["军心", "稳固"]),
+        (vec!["张总", "分红", "信任", "高管"], vec!["军心", "稳固"]),
+        (vec!["刘邦", "封", "韩信", "为", "齐王"], vec!["执掌", "大权"]),
+        (vec!["张总", "提拔", "小李", "为", "总监"], vec!["执掌", "大权"]),
+    ];
+    let next_pairs: Vec<(Vec<Vec64>, Vec64)> = next_pairs_raw
+        .iter()
+        .map(|(a, b)| (sys.converter.convert_clause_strs(a), sys.converter.raw_clause_signature(b)))
+        .collect();
+    causal_v2.compressor.pretrain_unlabeled_next_clause(&next_pairs, 200, 0.030, 5503);
+    causal_v2.freeze_stage1();
+
+    let e_rej = causal_v2.compressor.compress_clause(&sys.converter.convert_clause_strs(&["秦二世", "拒绝", "李斯", "进谏"])).e_vec;
+    let e_acc = causal_v2.compressor.compress_clause(&sys.converter.convert_clause_strs(&["秦始皇", "采纳", "优旃", "进谏"])).e_vec;
+    let e_mod_rej = causal_v2.compressor.compress_clause(&sys.converter.convert_clause_strs(&["王董", "否决", "陈明", "建议"])).e_vec;
+    let antonym_cos = cos64(&e_rej, &e_acc);
+    let cross_domain_cos = cos64(&e_rej, &e_mod_rej);
+
+    // 3. Ancient-only causal training (Stage 1 strictly 0-bit frozen!)
+    let enc_story_y = |st: &[Vec<&str>]| -> Vec<Vec<Vec64>> {
+        st.iter().map(|s| sys.converter.convert_clause_strs(s)).collect()
+    };
+    let enc_story_x = |st: &[Vec<&str>]| -> Vec<Vec<Vec64>> {
+        st.iter().map(|s| sys.converter.raw_clause_vecs(s)).collect()
+    };
+
+    let ancient_train: Vec<(Vec<Vec<&str>>, usize)> = vec![
+        (vec![vec!["刘邦", "封", "韩信", "为", "齐王"], vec!["韩信", "领兵", "破敌", "握重兵"], vec!["外敌", "未灭", "楚汉", "激战"]], 0),
+        (vec![vec!["刘邦", "封", "彭越", "为", "梁王"], vec!["彭越", "领兵", "破敌", "握重兵"], vec!["外敌", "未灭", "楚汉", "激战"]], 0),
+        (vec![vec!["刘邦", "封", "韩信", "为", "齐王"], vec!["韩信", "领兵", "破敌", "握重兵"], vec!["天下", "已定", "外敌", "败亡"]], 1),
+        (vec![vec!["刘邦", "封", "彭越", "为", "梁王"], vec!["彭越", "领兵", "破敌", "握重兵"], vec!["天下", "已定", "外敌", "败亡"]], 1),
+        (vec![vec!["刘邦", "任命", "萧何", "为", "丞相"], vec!["萧何", "主动", "交权", "守法"], vec!["天下", "已定", "外敌", "败亡"]], 2),
+        (vec![vec!["秦二世", "皇帝", "即位"], vec!["秦二世", "加重", "赋税", "修筑", "宫殿"], vec!["秦二世", "拒绝", "李斯", "进谏"]], 3),
+        (vec![vec!["秦始皇", "皇帝", "即位"], vec!["秦始皇", "加重", "赋税", "修筑", "宫殿"], vec!["秦始皇", "采纳", "优旃", "进谏"]], 4),
+        (vec![vec!["吕禄", "任命", "灌婴", "为", "大将"], vec!["灌婴", "率军", "驻守", "荥阳"], vec!["吕禄", "独揽", "朝政", "猜忌", "诸将"]], 5),
+        (vec![vec!["吕禄", "任命", "灌婴", "为", "大将"], vec!["灌婴", "率军", "驻守", "荥阳"], vec!["朝廷", "赏赐", "信任", "诸将"]], 6),
+        // Temporal order reversal in training
+        (vec![vec!["朝廷", "赏赐", "信任", "诸将"], vec!["灌婴", "率军", "驻守", "荥阳"], vec!["吕禄", "独揽", "朝政", "猜忌", "诸将"]], 5),
+    ];
+    let tr_v2: Vec<(Vec<Vec<Vec64>>, usize)> = ancient_train.iter().map(|(s, y)| (enc_story_y(s), *y)).collect();
+    let tr_ctrl: Vec<(Vec<Vec<Vec64>>, usize)> = ancient_train.iter().map(|(s, y)| (enc_story_x(s), *y)).collect();
+
+    causal_v2.train_stories(&tr_v2, 260, 0.032, 5504);
+    causal_ctrl.train_stories(&tr_ctrl, 260, 0.032, 5504);
+    assert!(causal_v2.verify_stage1_frozen_0bit());
+    assert!(sys.audit_0bit_integrity().0);
+
+    // Zero-retrain Modern Company blind test (ZERO content word overlap!)
+    let modern_test: Vec<(Vec<Vec<&str>>, usize)> = vec![
+        (vec![vec!["张总", "提拔", "小李", "为", "总监"], vec!["小李", "掌管", "核心", "业务"], vec!["竞争", "激烈", "强敌", "环伺"]], 0),
+        (vec![vec!["张总", "提拔", "小李", "为", "总监"], vec!["小李", "掌管", "核心", "业务"], vec!["市场", "垄断", "大局", "落定"]], 1),
+        (vec![vec!["王董", "提拔", "陈明", "为", "副总"], vec!["陈明", "辞去", "实权", "配合"], vec!["市场", "垄断", "大局", "落定"]], 2),
+        (vec![vec!["王董", "上任", "掌舵"], vec!["王董", "克扣", "薪资", "强制", "加班"], vec!["王董", "否决", "陈明", "建议"]], 3),
+        (vec![vec!["张总", "上任", "掌舵"], vec!["张总", "克扣", "薪资", "强制", "加班"], vec!["张总", "听取", "小李", "建议"]], 4),
+        (vec![vec!["王董", "提拔", "小李", "为", "总监"], vec!["小李", "带队", "驻扎", "华东"], vec!["王董", "架空", "团队", "猜疑", "高管"]], 5),
+        (vec![vec!["张总", "提拔", "陈明", "为", "副总"], vec!["陈明", "带队", "驻扎", "华南"], vec!["张总", "分红", "信任", "高管"]], 6),
+        (vec![vec!["张总", "分红", "信任", "高管"], vec!["小李", "带队", "驻扎", "华东"], vec!["王董", "架空", "团队", "猜疑", "高管"]], 5),
+    ];
+    let mod_v2_ok = modern_test.iter().filter(|(s, y)| causal_v2.predict_effect(&enc_story_y(s)).0 == *y).count();
+    let mod_ctrl_ok = modern_test.iter().filter(|(s, y)| causal_ctrl.predict_effect(&enc_story_x(s)).0 == *y).count();
+
+    // 4. Dual-Track (`x + y`) Detour Gate check on bombarded narrative paragraphs!
+    let mut tracker = DualTrackNarrativeTracker::new(5505);
+    let stories_for_narr: Vec<Vec<Vec<&str>>> = ancient_train.iter().map(|(s, _)| s.clone()).collect();
+    let stories_y: Vec<Vec<Vec<Vec64>>> = stories_for_narr.iter().map(|s| enc_story_y(s)).collect();
+    tracker.train_paragraphs(&stories_y, 60, 0.025, 5506);
+
+    // Bombarded paragraph: real Chu-Han chain with 2 unrelated Qin-palace/advice detours injected mid-stream!
+    let bomb_raw: Vec<Vec<String>> = vec![
+        vec!["刘邦", "封", "韩信", "为", "齐王"],
+        vec!["韩信", "领兵", "破敌", "握重兵"],
+        vec!["秦始皇", "采纳", "优旃", "进谏"], // injected detour 1 (0 entity x overlap + mismatched y!)
+        vec!["王董", "克扣", "薪资", "强制", "加班"], // injected detour 2
+        vec!["天下", "已定", "外敌", "败亡"],
+    ]
+    .into_iter()
+    .map(|v| v.into_iter().map(|s| s.to_string()).collect())
+    .collect();
+    let bomb_y: Vec<Vec<Vec64>> = bomb_raw.iter().map(|c| sys.converter.convert_clause_strings(c)).collect();
+    let (_, dual_gates) = tracker.roll_dual_track(&sys.hippo, &bomb_raw, &bomb_y, true, 0.25);
+
+    let (macs_tot_8, macs_causal_8) = TwoLayerCausalEngine::estimate_macs(8, 8);
+    let macs_pairwise_64 = (64 * 63 / 2) * (2 * D * D);
+
+    println!("  OOV 1-shot `子兰[做了]令尹` => cos(担任)={:+.3} vs cos(拒绝)={:+.3}", cos_zuole, cos_zuole_neg);
+    println!("  跨句反义劈开: cos(拒谏,纳谏)={:+.3} | 古今同构 cos(拒谏,否决)={:+.3}", antonym_cos, cross_domain_cos);
+    println!("  古代专训 -> 现代零重叠迁移: V2={}/{} vs 无转换对照={}/{} (Stage1 0-bit冻结={})",
+        mod_v2_ok, modern_test.len(), mod_ctrl_ok, modern_test.len(), causal_v2.verify_stage1_frozen_0bit());
+    println!("  双轨闲笔门控 (x+y): 真句g1={:.3}, 闲笔1={:.3}, 闲笔2={:.3}, 恢复真句g4={:.3}",
+        dual_gates[1], dual_gates[2], dual_gates[3], dual_gates[4]);
+    println!("  算力账(8事件/64词): V2总MACs={} (因果区仅{}) vs 两两拆对={} ({:.1}x节省) | 总耗时={:.2}s",
+        macs_tot_8, macs_causal_8, macs_pairwise_64, (macs_pairwise_64 as f64) / (macs_tot_8 as f64), t0.elapsed().as_secs_f64());
+
+    assert!(cos_zuole > 0.65 && cos_zuole > cos_zuole_neg + 0.40);
+    assert!(cross_domain_cos > 0.65 && antonym_cos < 0.25);
+    assert!(mod_v2_ok >= 7 && mod_v2_ok >= mod_ctrl_ok + 4,
+        "V2 zero-retrain modern transfer must crush unconverted baseline: {} vs {}", mod_v2_ok, mod_ctrl_ok);
+    assert!(dual_gates[1] > dual_gates[2] + 0.15 && dual_gates[1] > dual_gates[3] + 0.15,
+        "Dual-track (x+y) gate must suppress injected mid-paragraph detours! gates={:?}", dual_gates);
+}
