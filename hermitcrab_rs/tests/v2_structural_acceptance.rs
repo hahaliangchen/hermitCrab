@@ -1,4 +1,4 @@
-//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-9`).
+//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-10`).
 //!
 //! Runs exclusively against the modular `hermitcrab_rs::v2` library crate (pure CPU,
 //! zero formal training, zero modification of legacy `src/` files or formal weights!).
@@ -26,14 +26,19 @@
 //!       contradiction `∅`, De Morgan duality, pure matrix-subtraction counterexamples, and `0-bit` integrity.
 //!   - `V2-ACC-9`: Zero-Dilution Unit-Sphere `SparsePolarityGate`: exact analytical gradient through
 //!       `smooth_unit64_bwd`, zero-dilution invariance under 20 random unseen neutral tokens, and `0-bit` freeze.
+//!   - `V2-ACC-10`: Ephemeral Dynamic `(8K)×(8K)` (`128×128`) Block-Orthogonal Scratchpad + `beam=3`
+//!       Fast/Slow Solver (`DualSpeedAlgebraicSolver`): `0.000000` cross-slot leakage, `I_8-Π` pruning,
+//!       optimal-path `256×` distillation -> `0`-float release, `beam=3` surviving 2 simultaneous local decoys
+//!       with `0` scratchpad allocs, half-trap escalation, and contradiction `∅` abstention.
 
 use hermitcrab_rs::v2::converter::NUM_DIRS;
-use hermitcrab_rs::v2::math64::{cos64, mat8_cos, norm8, Rng64, Vec64, D};
+use hermitcrab_rs::v2::math64::{cos64, mat8_cos, norm8, normalize64, Rng64, Vec64, D};
 use hermitcrab_rs::v2::{
     intersect_proj, negate_proj, union_proj, ClausePolarityFeatures, DecoupledBridgeQK64,
     DualTrackNarrativeTracker, HermitCrabV2, HierarchicalFoldingEngine, Hippocampus, InnerAlgebra8,
-    InverseFamily, OuterBlockPool, ProjectorLogicRoom, SaturationShellPool, SparsePolarityGate,
-    Spotlight64, TwoLayerCausalEngine, WholeSentenceConverter, BRIDGE_REL_BUCKETS,
+    InverseFamily, MultiRoomProblem, OuterBlockPool, ProjectorLogicRoom, SaturationShellPool,
+    ScratchEdge, SparsePolarityGate, Spotlight64, TwoLayerCausalEngine, WholeSentenceConverter,
+    BRIDGE_REL_BUCKETS,
 };
 use std::time::Instant;
 
@@ -1266,4 +1271,128 @@ fn v2_acc9_sparse_polarity_gate_gradient_and_zero_dilution() {
     );
     assert!(e_pos_20 == 0.0, "20 unseen neutral vectors must output exact 0.0!");
     assert!(e_neg_1 > 0.35 && (e_neg_21 - e_neg_1).abs() < 1e-12, "Adding 20 neutral tokens must NOT dilute 1 negation pulse!");
+}
+
+// ============================================================================
+// V2-ACC-10: Ephemeral `(8K)×(8K)` (`128×128`) Block Scratchpad + `beam=3` Fast/Slow Solver
+// ============================================================================
+#[test]
+fn v2_acc10_ephemeral_128_scratchpad_beam3_fast_slow_and_release() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-10] 临时128×128分块正交草稿板 + beam=3快慢思考切换 + 256×压缩释放");
+    println!("===========================================================================");
+
+    let mut rng = Rng64::new(10010);
+    let protos = rng.orthogonal_prototypes(18);
+    let alpha = 0.35;
+    let perturb = |base: &Vec64, scale: f64, r: &mut Rng64| -> Vec64 {
+        let n = r.unit_vec64();
+        let mut out = [0.0; D];
+        for i in 0..D {
+            out[i] = base[i] + scale * n[i];
+        }
+        normalize64(&out)
+    };
+
+    let mut v2 = HermitCrabV2::new(&["己", "因果"], "己", 10020);
+    assert_eq!(v2.dual_speed_solver.fast_beam_width, 3);
+    let rid = v2.add_projector_logic_room(
+        "守卫房",
+        &[("违约".to_string(), "停摆".to_string())],
+        10021,
+    );
+    let pi_fact = v2.logic_rooms[rid].1.proj("违约").unwrap();
+    let pi_neg = negate_proj(&pi_fact);
+
+    // 1. Cold 16-node problem (`128×128`): 3-hop optimal vs 5-hop detour vs 2-hop `I-Π` contradiction trap
+    let mut guards_a = vec![None; 16];
+    guards_a[4] = Some((pi_fact, pi_neg));
+    let prob_a = MultiRoomProblem {
+        name: "冷启动16槽".to_string(),
+        node_names: (0..16).map(|i| format!("N{}", i)).collect(),
+        contradiction_guards: guards_a,
+        edges: vec![
+            ScratchEdge::from_bridge_sig(0, 1, protos[0], alpha, false),
+            ScratchEdge::from_bridge_sig(1, 6, protos[1], alpha, true),
+            ScratchEdge::from_bridge_sig(6, 11, protos[2], alpha, true),
+            // 5-hop detour
+            ScratchEdge::from_bridge_sig(0, 2, protos[3], alpha, false),
+            ScratchEdge::from_bridge_sig(2, 3, protos[4], alpha, false),
+            ScratchEdge::from_bridge_sig(3, 7, protos[5], alpha, true),
+            ScratchEdge::from_bridge_sig(7, 8, protos[6], alpha, false),
+            ScratchEdge::from_bridge_sig(8, 11, protos[7], alpha, true),
+            // Shorter 2-hop contradiction trap (MUST be pruned!)
+            ScratchEdge::from_bridge_sig(0, 4, protos[8], alpha, false),
+            ScratchEdge::from_bridge_sig(4, 11, protos[9], alpha, true),
+            // Dead-end drifts
+            ScratchEdge::from_bridge_sig(1, 12, protos[10], alpha, true),
+            ScratchEdge::from_bridge_sig(6, 13, protos[11], alpha, true),
+        ],
+        start: 0,
+        goal: 11,
+    };
+    let out_a = v2.dual_speed_solver.solve_problem(&prob_a, 0.70, 0.70, 6);
+    let rep_a = out_a.slow_detail.as_ref().unwrap();
+    assert!(out_a.solved && out_a.escalated_to_scratchpad);
+    assert_eq!(out_a.peak_scratch_floats, 16_384);
+    assert_eq!(out_a.live_scratch_floats_after, 0);
+    assert_eq!(v2.dual_speed_solver.live_scratchpad_floats(), 0);
+    assert_eq!(v2.dual_speed_solver.permanent_eq_floats(), 64);
+    assert_eq!(rep_a.cross_slot_leakage, 0.0);
+    assert_eq!(out_a.path, vec![0, 1, 6, 11]);
+    assert_eq!(rep_a.all_valid_count, 2);
+
+    // 2. Fast-path `beam=3` stress test: TWO higher-scoring local decoys on hop 2 (`0.02` & `0.05` noise)
+    //    temporarily beat the true hop (`0.22` noise) — `beam=1` & `beam=2` would BOTH fail, while `beam=3`
+    //    carries the true hop to the end-to-end `8×8` equation arbiter with ZERO `128×128` allocations!
+    let prob_b = MultiRoomProblem {
+        name: "双诱饵beam=3新域16槽".to_string(),
+        node_names: (0..16).map(|i| format!("M{}", i)).collect(),
+        contradiction_guards: vec![None; 16],
+        edges: vec![
+            ScratchEdge::from_bridge_sig(0, 3, perturb(&protos[0], 0.08, &mut rng), alpha, false),
+            // Two local dead-end decoys at hop 2 with HIGHER single-hop similarity than the true hop!
+            ScratchEdge::from_bridge_sig(3, 5, perturb(&protos[1], 0.02, &mut rng), alpha, true),
+            ScratchEdge::from_bridge_sig(3, 7, perturb(&protos[1], 0.05, &mut rng), alpha, true),
+            ScratchEdge::from_bridge_sig(5, 12, protos[14], alpha, true), // dead end 1
+            ScratchEdge::from_bridge_sig(7, 13, protos[15], alpha, true), // dead end 2
+            // True 3rd-ranked local hop 2 -> reaches goal 14 & passes global `8×8` equation check!
+            ScratchEdge::from_bridge_sig(3, 9, perturb(&protos[1], 0.22, &mut rng), alpha, true),
+            ScratchEdge::from_bridge_sig(9, 14, perturb(&protos[2], 0.08, &mut rng), alpha, true),
+        ],
+        start: 0,
+        goal: 14,
+    };
+    let out_b = v2.dual_speed_solver.solve_problem(&prob_b, 0.70, 0.70, 6);
+    assert!(out_b.solved && out_b.used_fast_shortcut == Some(0) && !out_b.escalated_to_scratchpad);
+    assert_eq!(out_b.peak_scratch_floats, 0);
+    assert_eq!(out_b.path, vec![0, 3, 9, 14]);
+
+    // 3. Impossible contradiction problem -> rejects shortcuts -> escalates -> honest abstention `∅` -> release 0!
+    let mut guards_c = vec![None; 16];
+    guards_c[6] = Some((pi_fact, pi_neg));
+    let prob_c = MultiRoomProblem {
+        name: "必经矛盾无解题".to_string(),
+        node_names: (0..16).map(|i| format!("X{}", i)).collect(),
+        contradiction_guards: guards_c,
+        edges: vec![
+            ScratchEdge::from_bridge_sig(0, 1, protos[0], alpha, false),
+            ScratchEdge::from_bridge_sig(1, 6, protos[1], alpha, true),
+            ScratchEdge::from_bridge_sig(6, 11, protos[2], alpha, true),
+        ],
+        start: 0,
+        goal: 11,
+    };
+    let out_c = v2.dual_speed_solver.solve_problem(&prob_c, 0.70, 0.70, 6);
+    println!(
+        "  冷启动128×128: 峰值={} → 释后={} | 永久={} (256×压缩) | 跨槽串扰={:.6} | 同解择优={:?}",
+        out_a.peak_scratch_floats, out_a.live_scratch_floats_after,
+        v2.dual_speed_solver.permanent_eq_floats(), rep_a.cross_slot_leakage, out_a.path
+    );
+    println!(
+        "  beam=3双诱饵快思考: 命中={:?}, 开128×128={}, 方程cos={:.4}, MACs={} (较稠密省{:.0}×) | 矛盾拒答={} (释后={})",
+        out_b.used_fast_shortcut, out_b.escalated_to_scratchpad, out_b.eq_cos, out_b.total_macs,
+        (out_b.dense_baseline_macs as f64) / (out_b.total_macs.max(1) as f64), !out_c.solved, out_c.live_scratch_floats_after
+    );
+    assert!(!out_c.solved && out_c.escalated_to_scratchpad && out_c.live_scratch_floats_after == 0);
 }

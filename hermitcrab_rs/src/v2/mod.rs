@@ -18,6 +18,8 @@
 //! - [`projector_logic`]: Differentiable `8×8` Subspace Projector Logic Rooms ($\Pi = I - (I+BB^T)^{-1}$),
 //!   Zero-Shot Contrapositive Self-Negation ($I - \Pi$), Pure Matrix-Subtraction Counterexamples,
 //!   Zero-Dilution `SparsePolarityGate`, and Unsupervised Concept/Causal-Edge Extraction.
+//! - [`scratchpad`]: Ephemeral Dynamic `(8K)×(8K)` Block-Orthogonal Working-Memory Scratchpad ->
+//!   Optimal `8×8` Shortcut Distillation -> Immediate Release + `beam=3` Hypothesis-First Fast/Slow Solver.
 
 pub mod bridge_qk;
 pub mod causal_engine;
@@ -28,6 +30,7 @@ pub mod inner_algebra;
 pub mod math64;
 pub mod outer_blocks;
 pub mod projector_logic;
+pub mod scratchpad;
 
 pub use bridge_qk::{
     BridgeQKGrad, BridgeReadout, DecoupledBridgeQK64, SaturationShellPool, ShellAuditReport,
@@ -49,11 +52,16 @@ pub use projector_logic::{
     segment_preserving_spans, union_proj, ClausePolarityFeatures, ExtractedCausalEdge,
     ProjectorLogicRoom, SparsePolarityGate, SparsePolarityGrad, UnsupervisedCausalExtractor,
 };
+pub use scratchpad::{
+    CandidateSolution, DistilledShortcut8x8, DualSpeedAlgebraicSolver, DualSpeedSolveOutcome,
+    EphemeralBlockScratchpad, MultiRoomProblem, ScratchEdge, SlowSearchReport,
+};
 
 /// Unified top-level HermitCrab V2 system container bundling the Base Hippocampus,
 /// Entry Whole-Sentence Converter, Outer `64×64` Frozen Specialist Pool, Decoupled Bridge Shell Pool,
 /// Inner `8×8` Algebra, Multi-Level Hierarchical Folding Engine (`L -> H1 -> H2`),
-/// Independent `8×8` Subspace Projector Logic Rooms, and Zero-Dilution `SparsePolarityGate`.
+/// Independent `8×8` Subspace Projector Logic Rooms, Zero-Dilution `SparsePolarityGate`,
+/// and Fast/Slow Ephemeral `(8K)×(8K)` Scratchpad Solver (`beam=3`).
 pub struct HermitCrabV2 {
     pub hippo: Hippocampus,
     pub converter: WholeSentenceConverter,
@@ -63,6 +71,7 @@ pub struct HermitCrabV2 {
     pub folding: HierarchicalFoldingEngine,
     pub logic_rooms: Vec<(String, ProjectorLogicRoom)>,
     pub polarity_gate: SparsePolarityGate,
+    pub dual_speed_solver: DualSpeedAlgebraicSolver,
     pub spotlight: Spotlight64,
 }
 
@@ -77,6 +86,7 @@ impl HermitCrabV2 {
             folding: HierarchicalFoldingEngine::new(0.35, 0.35, 0.35),
             logic_rooms: Vec::new(),
             polarity_gate: SparsePolarityGate::new(seed + 2500),
+            dual_speed_solver: DualSpeedAlgebraicSolver::new(),
             spotlight: Spotlight64::new(),
         }
     }
