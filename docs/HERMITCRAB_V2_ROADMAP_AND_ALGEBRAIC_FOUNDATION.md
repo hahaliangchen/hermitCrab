@@ -1,6 +1,6 @@
 # HermitCrab V2 矩阵代数推理底座与正式训练路线图
 
-> **状态基线**：结构基线已于 `2026-12-20` 冻结并完成全部 10 项验收，`cargo check --lib` 零警告，结构总验收 [v2_structural_acceptance.rs](../hermitcrab_rs/tests/v2_structural_acceptance.rs) **`V2-ACC-1..10` 全部 `10/10 PASS`（纯 CPU `1.31s`）**。  
+> **状态基线**：已完成 **Profile A（10 万去重现代干净句）纯 CPU 正式首训与 5 维零泄漏盲测**（`229.1s` 训完，落盘 `checkpoints/v2_formal/run_a_100k/v2_formal_a100k.hcv2` `88.44 MB`，冷加载 `0.11s` 全器官 `0-bit` 通过，5 未见域零概念表逻辑问答 **`22/22` 严格满分**、`128×128+beam=3` 跨界方程 **`+0.5183`**、陌生《史记》`Top-1` `RK-3 53.2% / RK-4 7/8`），`V2-ACC-1..11` 全部 **`11/11 PASS`（纯 CPU `1.23s`）**。  
 > **关联权威文档**：[核心闭环规格](HERMITCRAB_CLOSED_LOOP_SPEC.md) · [V2 两层架构设计与全量实测台账](HERMITCRAB_V2_TWO_LAYER_DESIGN.md)
 
 ---

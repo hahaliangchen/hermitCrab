@@ -31,7 +31,8 @@ pub struct WholeSentenceConverter {
     pub freq: Vec<usize>,
     neg_cdf: Vec<f64>,
     /// 6 directional `64×64` relative-offset role-transition matrices `W_dir[d] · y_neighbor -> y_target`
-    pub w_dir: [[[f64; D]; D]; NUM_DIRS],
+    /// (heap-backed length `NUM_DIRS` so `WholeSentenceConverter` stays tiny on stack even on Windows!).
+    pub w_dir: Vec<[[f64; D]; D]>,
     rng: Rng64,
     frozen_checksum: Option<u64>,
 }
@@ -39,14 +40,10 @@ pub struct WholeSentenceConverter {
 impl WholeSentenceConverter {
     pub fn new(seed: u64) -> Self {
         let mut rng = Rng64::new(seed);
-        let w_dir = [
-            rng.mat64(0.85),
-            rng.mat64(0.85),
-            rng.mat64(0.75),
-            rng.mat64(0.75),
-            rng.mat64(0.65),
-            rng.mat64(0.65),
-        ];
+        let mut w_dir = Vec::with_capacity(NUM_DIRS);
+        for &sc in &[0.85, 0.85, 0.75, 0.75, 0.65, 0.65] {
+            w_dir.push(rng.mat64(sc));
+        }
         Self {
             tok_to_id: FxHashMap::default(),
             id_to_tok: Vec::new(),
@@ -173,6 +170,55 @@ impl WholeSentenceConverter {
         self.frozen_checksum == Some(self.checksum())
     }
 
+    pub fn frozen_checksum(&self) -> Option<u64> {
+        self.frozen_checksum
+    }
+
+    /// Reconstruct a converter bit-for-bit from persisted fields (verifying `0-bit` checksum if frozen).
+    pub fn from_persisted(
+        id_to_tok: Vec<String>,
+        y_embs: Vec<Vec64>,
+        x_raw: Vec<Vec64>,
+        freq: Vec<usize>,
+        w_dir: Vec<[[f64; D]; D]>,
+        frozen_checksum: Option<u64>,
+        seed: u64,
+    ) -> Result<Self, String> {
+        if id_to_tok.len() != y_embs.len()
+            || id_to_tok.len() != x_raw.len()
+            || id_to_tok.len() != freq.len()
+            || w_dir.len() != NUM_DIRS
+        {
+            return Err("Persisted WholeSentenceConverter length mismatch".to_string());
+        }
+        let mut tok_to_id = FxHashMap::default();
+        for (i, t) in id_to_tok.iter().enumerate() {
+            tok_to_id.insert(t.clone(), i);
+        }
+        let mut conv = Self {
+            tok_to_id,
+            id_to_tok,
+            y_embs,
+            x_raw,
+            freq,
+            neg_cdf: Vec::new(),
+            w_dir,
+            rng: Rng64::new(seed),
+            frozen_checksum,
+        };
+        conv.build_neg_cdf();
+        if let Some(expected) = frozen_checksum {
+            let actual = conv.checksum();
+            if actual != expected {
+                return Err(format!(
+                    "WholeSentenceConverter 0-bit checksum mismatch: expected {:#x}, got {:#x}",
+                    expected, actual
+                ));
+            }
+        }
+        Ok(conv)
+    }
+
     fn build_neg_cdf(&mut self) {
         self.neg_cdf.clear();
         let mut acc = 0.0;
@@ -266,7 +312,7 @@ impl WholeSentenceConverter {
         negs_per_pos_dir: &[Vec<Vec<usize>>],
         neg_margin: f64,
         neg_weight: f64,
-    ) -> (f64, [[[f64; D]; D]; NUM_DIRS], FxHashMap<usize, Vec64>) {
+    ) -> (f64, Vec<[[f64; D]; D]>, FxHashMap<usize, Vec64>) {
         let n = sent.len();
         let mut y_u = Vec::with_capacity(n);
         let mut y_den = Vec::with_capacity(n);
@@ -277,7 +323,7 @@ impl WholeSentenceConverter {
         }
 
         let mut total_loss = 0.0;
-        let mut gw_dir = [[[0.0; D]; D]; NUM_DIRS];
+        let mut gw_dir = vec![[[0.0; D]; D]; NUM_DIRS];
         let mut gy_embs: FxHashMap<usize, Vec64> = FxHashMap::default();
 
         for t in 0..n {

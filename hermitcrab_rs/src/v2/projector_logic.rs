@@ -214,6 +214,42 @@ impl ProjectorLogicRoom {
         self.frozen_ck == Some(self.checksum())
     }
 
+    pub fn frozen_checksum(&self) -> Option<u64> {
+        self.frozen_ck
+    }
+
+    pub fn from_persisted(
+        concepts: Vec<String>,
+        b_mats: Vec<Mat8>,
+        edges: Vec<(usize, usize)>,
+        frozen_ck: Option<u64>,
+    ) -> Result<Self, String> {
+        if concepts.len() != b_mats.len() {
+            return Err("Persisted ProjectorLogicRoom length mismatch".to_string());
+        }
+        let mut id_map = FxHashMap::default();
+        for (i, c) in concepts.iter().enumerate() {
+            id_map.insert(c.clone(), i);
+        }
+        let room = Self {
+            concepts,
+            id_map,
+            b_mats,
+            edges,
+            frozen_ck,
+        };
+        if let Some(expected) = frozen_ck {
+            let actual = room.checksum();
+            if actual != expected {
+                return Err(format!(
+                    "ProjectorLogicRoom 0-bit checksum mismatch: expected {:#x}, got {:#x}",
+                    expected, actual
+                ));
+            }
+        }
+        Ok(room)
+    }
+
     pub fn proj(&self, name: &str) -> Option<Mat8> {
         self.id_map.get(name).map(|&id| build_projector(&self.b_mats[id]).0)
     }
@@ -463,6 +499,36 @@ impl SparsePolarityGate {
 
     pub fn verify_frozen_0bit(&self) -> bool {
         self.frozen_ck == Some(self.checksum())
+    }
+
+    pub fn frozen_checksum(&self) -> Option<u64> {
+        self.frozen_ck
+    }
+
+    pub fn from_persisted(
+        w_tok: Vec<Vec64>,
+        tau_tok: f64,
+        w_chr: Vec<Vec64>,
+        tau_chr: f64,
+        frozen_ck: Option<u64>,
+    ) -> Result<Self, String> {
+        let gate = Self {
+            w_tok,
+            tau_tok,
+            w_chr,
+            tau_chr,
+            frozen_ck,
+        };
+        if let Some(expected) = frozen_ck {
+            let actual = gate.checksum();
+            if actual != expected {
+                return Err(format!(
+                    "SparsePolarityGate 0-bit checksum mismatch: expected {:#x}, got {:#x}",
+                    expected, actual
+                ));
+            }
+        }
+        Ok(gate)
     }
 
     /// Extract pure neural features for a clause around an anchor token position `ent_pos`
@@ -1154,8 +1220,11 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                     let s_imp = cos64(&r_ab, &self.r_imp_proto);
                     let s_rev = cos64(&r_ba, &self.r_imp_proto);
                     let s_bg = cos64(&r_ab, &self.r_bg_proto);
-                    let asym = (s_imp - s_rev) - 0.5 * s_bg.max(0.0);
-                    let accepted = s_imp > 0.15 && asym > 0.20;
+                    // Scale-invariant pure geometric causal score (works cleanly from 15k up to 100k+):
+                    // combines semantic implication-vs-co-occurrence contrast `(s_imp - s_bg)` with
+                    // directional asymmetry `0.5 * (s_imp - s_rev)` (ZERO hardcoded cue words!).
+                    let asym = (s_imp - s_bg) + 0.5 * (s_imp - s_rev);
+                    let accepted = s_imp > 0.15 && asym > 0.15;
                     let cand = ExtractedCausalEdge {
                         sentence: raw.to_string(),
                         src: a.clone(),

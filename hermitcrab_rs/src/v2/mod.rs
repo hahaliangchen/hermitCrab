@@ -20,6 +20,7 @@
 //!   Zero-Dilution `SparsePolarityGate`, and Unsupervised Concept/Causal-Edge Extraction.
 //! - [`scratchpad`]: Ephemeral Dynamic `(8K)×(8K)` Block-Orthogonal Working-Memory Scratchpad ->
 //!   Optimal `8×8` Shortcut Distillation -> Immediate Release + `beam=3` Hypothesis-First Fast/Slow Solver.
+//! - [`persistence`]: Bit-Exact Versioned `HCV2` Binary Serialization & `0-bit` Checksum Audit.
 
 pub mod bridge_qk;
 pub mod causal_engine;
@@ -29,6 +30,7 @@ pub mod hippocampus;
 pub mod inner_algebra;
 pub mod math64;
 pub mod outer_blocks;
+pub mod persistence;
 pub mod projector_logic;
 pub mod scratchpad;
 
@@ -46,6 +48,9 @@ pub use hippocampus::{EpisodicClause, Hippocampus, IngestOutcome, TimelineFact};
 pub use inner_algebra::{InnerAlgebra8, InverseFamily, Spotlight64};
 pub use math64::{Mat8, Rng64, Vec64, D, S};
 pub use outer_blocks::{EventCompressor64, MultiCauseJudge64, OuterBlockPool, StreamIngestReport};
+pub use persistence::{
+    CheckpointIntegrityAudit, V2FormalCheckpoint, HCV2_FORMAT_VERSION, HCV2_MAGIC,
+};
 pub use projector_logic::{
     build_projector, compatible_volume, convert_clause_hybrid_v2, crystallize_proj,
     implies_violation, inclusion_ratio, intersect_proj, negate_proj, projector_bwd,

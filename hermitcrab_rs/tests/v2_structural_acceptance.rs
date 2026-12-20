@@ -1,4 +1,4 @@
-//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-10`).
+//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-11`).
 //!
 //! Runs exclusively against the modular `hermitcrab_rs::v2` library crate (pure CPU,
 //! zero formal training, zero modification of legacy `src/` files or formal weights!).
@@ -30,6 +30,8 @@
 //!       Fast/Slow Solver (`DualSpeedAlgebraicSolver`): `0.000000` cross-slot leakage, `I_8-Π` pruning,
 //!       optimal-path `256×` distillation -> `0`-float release, `beam=3` surviving 2 simultaneous local decoys
 //!       with `0` scratchpad allocs, half-trap escalation, and contradiction `∅` abstention.
+//!   - `V2-ACC-11`: Bit-Exact `HCV2` Binary Persistence (`V2FormalCheckpoint::save_to_file` ->
+//!       `load_from_file`): bit-for-bit IEEE-754 `0-bit` checksum identity across every frozen organ!
 
 use hermitcrab_rs::v2::converter::NUM_DIRS;
 use hermitcrab_rs::v2::math64::{cos64, mat8_cos, norm8, normalize64, Rng64, Vec64, D};
@@ -37,8 +39,8 @@ use hermitcrab_rs::v2::{
     intersect_proj, negate_proj, union_proj, ClausePolarityFeatures, DecoupledBridgeQK64,
     DualTrackNarrativeTracker, HermitCrabV2, HierarchicalFoldingEngine, Hippocampus, InnerAlgebra8,
     InverseFamily, MultiRoomProblem, OuterBlockPool, ProjectorLogicRoom, SaturationShellPool,
-    ScratchEdge, SparsePolarityGate, Spotlight64, TwoLayerCausalEngine, WholeSentenceConverter,
-    BRIDGE_REL_BUCKETS,
+    ScratchEdge, SparsePolarityGate, Spotlight64, TwoLayerCausalEngine, V2FormalCheckpoint,
+    WholeSentenceConverter, BRIDGE_REL_BUCKETS, HCV2_FORMAT_VERSION,
 };
 use std::time::Instant;
 
@@ -1395,4 +1397,83 @@ fn v2_acc10_ephemeral_128_scratchpad_beam3_fast_slow_and_release() {
         (out_b.dense_baseline_macs as f64) / (out_b.total_macs.max(1) as f64), !out_c.solved, out_c.live_scratch_floats_after
     );
     assert!(!out_c.solved && out_c.escalated_to_scratchpad && out_c.live_scratch_floats_after == 0);
+}
+
+// ============================================================================
+// V2-ACC-11: Bit-Exact `HCV2` Binary Persistence & `0-bit` Cold-Reload Audit
+// ============================================================================
+#[test]
+fn v2_acc11_bit_exact_persistence_save_and_cold_reload() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-11] HCV2 位级无损持久化落盘与冷加载 0-bit 校验和审计");
+    println!("===========================================================================");
+
+    let mut wc = WholeSentenceConverter::new(11001);
+    let mut cc = WholeSentenceConverter::new(11002);
+    let s1 = wc.encode_clause_mut(&["刘邦", "封赏", "韩信", "大将军"]);
+    let s2 = wc.encode_clause_mut(&["韩信", "平定", "齐地", "重兵"]);
+    let c1 = cc.encode_clause_mut(&["刘", "邦", "封", "韩", "信"]);
+    wc.train_corpus(&[s1, s2], 4, 0.02, 0.15, 2, 0.0, 0.8);
+    cc.train_corpus(&[c1], 4, 0.02, 0.15, 2, 0.0, 0.8);
+    wc.freeze();
+    cc.freeze();
+
+    let mut sh0 = DecoupledBridgeQK64::new(11003);
+    sh0.freeze();
+    let mut sh1 = sh0.spawn_child_inheriting_frame();
+    sh1.freeze();
+    let mut pb = DecoupledBridgeQK64::new(11004);
+    pb.freeze();
+    let mut pg = SparsePolarityGate::new(11005);
+    pg.freeze();
+    let rm = ProjectorLogicRoom::from_extracted_edges(
+        &[("暴雨".to_string(), "下雨".to_string()), ("下雨".to_string(), "地湿".to_string())],
+        11006,
+    );
+
+    let mut rng = Rng64::new(11007);
+    let ckpt = V2FormalCheckpoint {
+        version: HCV2_FORMAT_VERSION,
+        run_id: "acc11_smoke".to_string(),
+        profile: "test".to_string(),
+        seed: 11000,
+        total_sentences_trained: 2,
+        wave_boundaries: vec![("wave1".to_string(), 2)],
+        word_conv_role: wc,
+        char_conv_role: cc,
+        role_shells: vec![sh0, sh1],
+        role_shell_mu: vec![rng.unit_vec64(), rng.unit_vec64()],
+        pol_bridge: pb,
+        pol_gate: pg,
+        r_imp_proto: rng.unit_vec64(),
+        r_bg_proto: rng.unit_vec64(),
+        logic_rooms: vec![("天气房".to_string(), rm)],
+        shortcuts: Vec::new(),
+    };
+    let before = ckpt.audit_0bit();
+    assert!(before.all_ok);
+
+    let tmp_file = std::env::temp_dir().join("hermitcrab_v2_acc11_test.hcv2");
+    let bytes = ckpt.save_to_file(&tmp_file).expect("save_to_file must succeed");
+    let loaded = V2FormalCheckpoint::load_from_file(&tmp_file).expect("cold reload must verify 0-bit");
+    let _ = std::fs::remove_file(&tmp_file);
+
+    let after = loaded.audit_0bit();
+    println!(
+        "  落盘体积={:.1} KB | 冷加载0-bit全过={} | 词底座={:#x}=={:#x} | 壳数={} ({:#x}=={:#x})",
+        (bytes as f64) / 1024.0,
+        after.all_ok,
+        before.word_conv_ck,
+        after.word_conv_ck,
+        after.shell_cks.len(),
+        before.shell_cks[0],
+        after.shell_cks[0]
+    );
+    assert!(after.all_ok);
+    assert_eq!(before.word_conv_ck, after.word_conv_ck);
+    assert_eq!(before.char_conv_ck, after.char_conv_ck);
+    assert_eq!(before.shell_cks, after.shell_cks);
+    assert_eq!(before.pol_bridge_ck, after.pol_bridge_ck);
+    assert_eq!(before.pol_gate_ck, after.pol_gate_ck);
+    assert_eq!(before.room_cks, after.room_cks);
 }

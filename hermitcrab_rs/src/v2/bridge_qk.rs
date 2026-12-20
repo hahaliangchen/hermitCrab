@@ -261,6 +261,25 @@ impl DecoupledBridgeQK64 {
         self.frozen_checksum == Some(self.checksum())
     }
 
+    pub fn frozen_checksum(&self) -> Option<u64> {
+        self.frozen_checksum
+    }
+
+    /// Restore persisted `frozen_checksum` and verify bit-exact `0-bit` integrity.
+    pub fn restore_and_verify_frozen(&mut self, expected: Option<u64>) -> Result<(), String> {
+        self.frozen_checksum = expected;
+        if let Some(ck) = expected {
+            let actual = self.checksum();
+            if actual != ck {
+                return Err(format!(
+                    "DecoupledBridgeQK64 0-bit checksum mismatch: expected {:#x}, got {:#x}",
+                    ck, actual
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Spawn a plastic child shell inheriting this shell's learned coordinate frame
     /// (parent remains strictly `0-bit` frozen!).
     pub fn spawn_child_inheriting_frame(&self) -> Box<Self> {
@@ -1099,7 +1118,7 @@ impl SaturationShellPool {
             self.active_anchors = next_chunk_anchors;
             self.min_anchor_err = Self::eval_anchors(&self.active, &self.active_anchors);
             self.best_snap = self.active.clone();
-            self.chunks_in_active = 1;
+            self.chunks_in_active = 0;
         }
 
         ShellAuditReport {

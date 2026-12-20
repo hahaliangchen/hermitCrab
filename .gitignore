@@ -20,6 +20,8 @@ data/china_textbook/
 *.pt
 *.pth
 *.ckpt
+*.hcv2
+checkpoints/
 
 # Generated logs and visualizations
 *.log
