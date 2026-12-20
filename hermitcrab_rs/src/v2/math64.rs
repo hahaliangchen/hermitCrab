@@ -249,6 +249,59 @@ pub fn mat8_identity() -> Mat8 {
     m
 }
 
+#[inline]
+pub fn mat8_add(a: &Mat8, b: &Mat8) -> Mat8 {
+    let mut c = [[0.0; S]; S];
+    for i in 0..S {
+        for j in 0..S {
+            c[i][j] = a[i][j] + b[i][j];
+        }
+    }
+    c
+}
+
+#[inline]
+pub fn mat8_sub(a: &Mat8, b: &Mat8) -> Mat8 {
+    let mut c = [[0.0; S]; S];
+    for i in 0..S {
+        for j in 0..S {
+            c[i][j] = a[i][j] - b[i][j];
+        }
+    }
+    c
+}
+
+#[inline]
+pub fn mat8_scale(a: &Mat8, s: f64) -> Mat8 {
+    let mut c = [[0.0; S]; S];
+    for i in 0..S {
+        for j in 0..S {
+            c[i][j] = a[i][j] * s;
+        }
+    }
+    c
+}
+
+#[inline]
+pub fn mat8_trace(a: &Mat8) -> f64 {
+    let mut t = 0.0;
+    for i in 0..S {
+        t += a[i][i];
+    }
+    t
+}
+
+#[inline]
+pub fn mat8_sym(a: &Mat8) -> Mat8 {
+    let mut c = [[0.0; S]; S];
+    for i in 0..S {
+        for j in 0..S {
+            c[i][j] = 0.5 * (a[i][j] + a[j][i]);
+        }
+    }
+    c
+}
+
 /// Strip the identity baseline `I_8` to isolate pure non-commutative `GL(8)` displacement `M - I_8`.
 #[inline]
 pub fn mat8_sub_identity(m: &Mat8) -> Mat8 {

@@ -1,4 +1,4 @@
-//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-5`).
+//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-9`).
 //!
 //! Runs exclusively against the modular `hermitcrab_rs::v2` library crate (pure CPU,
 //! zero formal training, zero modification of legacy `src/` files or formal weights!).
@@ -17,13 +17,23 @@
 //!   - `V2-ACC-5`: End-to-End Whole-Sentence `x -> y` + OOV 1-shot `做了` + Unlabeled Cross-Clause
 //!       Antonym Split + `0-bit` Frozen Stage 1 -> Ancient-Only Causal Training -> Zero-Retrain
 //!       Modern Company Transfer + Dual-Track (`x + y`) Detour Gating + Compute Savings audit!
+//!   - `V2-ACC-6`: Decoupled Semantic Bridge (`M_sem·(I+P[rb])`) 3-step BPTT gradient + Anchor-Preserving
+//!       Segmentation + `SaturationShellPool` automatic rollback/freeze + `ΔProgress` shell routing.
+//!   - `V2-ACC-7`: Multi-Level Hierarchical Folding (`L1..L4 -> H1 -> H2`: `4->2->1` staircase) +
+//!       Open-Loop Drift Pruning + Half/Full Trap Safety + Emergent 4-Hop Displacement.
+//!   - `V2-ACC-8`: Differentiable `8×8` Subspace Projector Logic Room (`ProjectorLogicRoom`): exact
+//!       Cayley-Gram gradient, spontaneous rank pyramid, zero-shot contrapositive (`I-Π`), fallacy rejection,
+//!       contradiction `∅`, De Morgan duality, pure matrix-subtraction counterexamples, and `0-bit` integrity.
+//!   - `V2-ACC-9`: Zero-Dilution Unit-Sphere `SparsePolarityGate`: exact analytical gradient through
+//!       `smooth_unit64_bwd`, zero-dilution invariance under 20 random unseen neutral tokens, and `0-bit` freeze.
 
 use hermitcrab_rs::v2::converter::NUM_DIRS;
 use hermitcrab_rs::v2::math64::{cos64, mat8_cos, norm8, Rng64, Vec64, D};
 use hermitcrab_rs::v2::{
-    DecoupledBridgeQK64, DualTrackNarrativeTracker, HermitCrabV2, HierarchicalFoldingEngine,
-    Hippocampus, InnerAlgebra8, InverseFamily, OuterBlockPool, SaturationShellPool, Spotlight64,
-    TwoLayerCausalEngine, WholeSentenceConverter, BRIDGE_REL_BUCKETS,
+    intersect_proj, negate_proj, union_proj, ClausePolarityFeatures, DecoupledBridgeQK64,
+    DualTrackNarrativeTracker, HermitCrabV2, HierarchicalFoldingEngine, Hippocampus, InnerAlgebra8,
+    InverseFamily, OuterBlockPool, ProjectorLogicRoom, SaturationShellPool, SparsePolarityGate,
+    Spotlight64, TwoLayerCausalEngine, WholeSentenceConverter, BRIDGE_REL_BUCKETS,
 };
 use std::time::Instant;
 
@@ -1052,4 +1062,208 @@ fn v2_acc7_multilevel_hierarchical_folding_and_drift_pruning() {
     assert!(rep_t.h2_hit.is_none() && rep_t.h1_front_hit.is_none() && rep_t.h1_back_hit.is_none());
     assert!(rep_h.h1_front_hit == Some(0) && rep_h.h1_back_hit.is_none() && rep_h.h2_hit.is_none());
     assert!(same_c > 0.85 && diff_c.abs() < 0.25);
+}
+
+// ============================================================================
+// V2-ACC-8: Differentiable `8×8` Subspace Projector Logic Room (Cayley-Gram Lattice)
+// ============================================================================
+#[test]
+fn v2_acc8_projector_logic_room_contrapositive_demorgan_and_counterexamples() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-8] 8×8子空间投影逻辑房: 解析梯度 + 零样本逆否 + 德摩根律 + 矩阵反例");
+    println!("===========================================================================");
+
+    // 1. Exact analytical gradient verification via central finite differences (`eps = 1e-6`)
+    let mut g_room = ProjectorLogicRoom::from_explicit_graph(
+        &["A", "B", "C"],
+        &[(0, 1), (1, 2)],
+        &[],
+        8801,
+        0,
+    );
+    let edges_chk = vec![(0, 1), (1, 2)];
+    let disj_chk = vec![(0, 2)];
+    let (_, g_bs) = g_room.loss_and_grad(&edges_chk, &disj_chk, 0.35);
+    let eps = 1e-6;
+    let mut max_err = 0.0f64;
+    let mut max_mag = 0.0f64;
+    for i in 0..3 {
+        for r in [0usize, 3, 7] {
+            for c in [0usize, 4, 6] {
+                let old = g_room.b_mats[i][r][c];
+                g_room.b_mats[i][r][c] = old + eps;
+                let lp = g_room.loss_and_grad(&edges_chk, &disj_chk, 0.35).0;
+                g_room.b_mats[i][r][c] = old - eps;
+                let lm = g_room.loss_and_grad(&edges_chk, &disj_chk, 0.35).0;
+                g_room.b_mats[i][r][c] = old;
+                let num = (lp - lm) / (2.0 * eps);
+                let ana = g_bs[i][r][c];
+                max_err = max_err.max((num - ana).abs());
+                max_mag = max_mag.max(ana.abs());
+            }
+        }
+    }
+    println!("  Cayley-Gram 投影逻辑解析梯度: max_err={:.3e} (max|g|={:.3e})", max_err, max_mag);
+    assert!(max_err < 1e-8 && max_mag > 1e-2);
+
+    // 2. Grow independent `8×8` weather logic room STRICTLY from 1-hop positive forward edges (ZERO negations!)
+    let mut v2 = HermitCrabV2::new(&["己", "因果"], "己", 8810);
+    let weather_edges: Vec<(String, String)> = vec![
+        ("暴雨", "下雨"),
+        ("下雨", "地湿"),
+        ("洒水车", "地湿"),
+        ("地湿", "路滑"),
+        ("结冰", "路滑"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    let rid = v2.add_projector_logic_room("天气逻辑房", &weather_edges, 8820);
+    let room = &v2.logic_rooms[rid].1;
+
+    // Verify spontaneous rank pyramid (`暴雨 < 下雨 < 地湿 < 路滑`)
+    let ranks: std::collections::HashMap<String, f64> = room.concept_ranks().into_iter().collect();
+    assert!(ranks["暴雨"] < ranks["下雨"] && ranks["下雨"] < ranks["地湿"] && ranks["地湿"] < ranks["路滑"]);
+
+    // Verify 3-hop zero-shot forward & contrapositive (`¬路滑 => ¬暴雨`), fallacy rejection, contradiction `∅`
+    let fwd_3 = room.query_implies_volume("暴雨", true, "路滑", true).unwrap();
+    let contra_3 = room.query_implies_volume("路滑", false, "暴雨", false).unwrap();
+    let conv_fallacy = room.query_implies_volume("地湿", true, "下雨", true).unwrap();
+    let inv_fallacy = room.query_implies_volume("下雨", false, "地湿", false).unwrap();
+    let contra_empty = room.query_compatible_volume("暴雨", true, "路滑", false).unwrap();
+    let coexist = room.query_compatible_volume("地湿", true, "下雨", false).unwrap();
+
+    // Verify De Morgan law `¬(下雨 ∨ 洒水车) == (¬下雨 ∧ ¬洒水车)` & pure matrix-subtraction counterexamples
+    let p_rain = room.proj("下雨").unwrap();
+    let p_spr = room.proj("洒水车").unwrap();
+    let dm_lhs = negate_proj(&union_proj(&p_rain, &p_spr));
+    let dm_rhs = intersect_proj(&negate_proj(&p_rain), &negate_proj(&p_spr));
+    let dm_cos = mat8_cos(&dm_lhs, &dm_rhs);
+    let ces_wet: Vec<String> = room
+        .find_counterexamples("地湿", "下雨")
+        .into_iter()
+        .map(|x| x.0)
+        .collect();
+    let (ok_0bit, cnt_ok, cnt_tot) = v2.audit_0bit_integrity();
+
+    println!(
+        "  3跳正推={:.4} | ★3跳零样本逆否={:.4} | 逆/否谬误={:.3}/{:.3} | 矛盾∅={:.4} vs 共存={:.3}",
+        fwd_3, contra_3, conv_fallacy, inv_fallacy, contra_empty, coexist
+    );
+    println!(
+        "  德摩根律 cos={:.5} | 纯矩阵反例(地湿-下雨)={:?} | 0-bit审计={} ({}/{})",
+        dm_cos, ces_wet, ok_0bit, cnt_ok, cnt_tot
+    );
+    assert!(fwd_3 < 0.02 && contra_3 < 0.02 && (fwd_3 - contra_3).abs() < 1e-12);
+    assert!(conv_fallacy > 1.0 && inv_fallacy > 1.0 && (conv_fallacy - inv_fallacy).abs() < 1e-12);
+    assert!(contra_empty < 0.02 && coexist > 1.0);
+    assert!(dm_cos > 0.995);
+    assert!(ces_wet.iter().any(|c| c == "洒水车"));
+    assert!(ok_0bit && cnt_ok == cnt_tot && cnt_tot >= 1);
+}
+
+// ============================================================================
+// V2-ACC-9: Zero-Dilution Unit-Sphere `SparsePolarityGate` Gradient & Invariance
+// ============================================================================
+#[test]
+fn v2_acc9_sparse_polarity_gate_gradient_and_zero_dilution() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-9] 单位球稀疏ReLU²极性门: 解析梯度验证 + 20倍无关词零稀释不变性");
+    println!("===========================================================================");
+
+    let mut rng = Rng64::new(9901);
+    let orth = rng.orthogonal_prototypes(30);
+
+    // Build 3 minimal pairs (shared neutral contexts `0..4`, distinct negation pulses `10,11,12`)
+    let pairs: Vec<(ClausePolarityFeatures, ClausePolarityFeatures)> = (0..3)
+        .map(|k| {
+            let pos = ClausePolarityFeatures {
+                tok_states: vec![orth[k], orth[k + 3]],
+                chr_states: vec![orth[k], orth[k + 4]],
+            };
+            let neg = ClausePolarityFeatures {
+                tok_states: vec![orth[k], orth[10 + k], orth[k + 3]],
+                chr_states: vec![orth[k], orth[15 + k], orth[k + 4]],
+            };
+            (pos, neg)
+        })
+        .collect();
+
+    // 1. Exact analytical gradient verification through `smooth_unit64_bwd` (`eps = 1e-6`)
+    let mut gate_chk = SparsePolarityGate::new(9902);
+    gate_chk.w_tok = vec![rng.unit_vec64(), rng.unit_vec64()];
+    gate_chk.w_chr = vec![rng.unit_vec64(), rng.unit_vec64()];
+    gate_chk.tau_tok = 0.05; // keep active so gradients are non-zero everywhere for FD audit!
+    gate_chk.tau_chr = 0.05;
+    let samples_chk = vec![
+        (pairs[0].0.clone(), false),
+        (pairs[0].1.clone(), true),
+        (pairs[1].0.clone(), false),
+        (pairs[1].1.clone(), true),
+    ];
+    let (_, g) = gate_chk.loss_and_grad(&samples_chk, 0.20);
+    let eps = 1e-6;
+    let mut max_err = 0.0f64;
+    let mut max_mag = 0.0f64;
+    macro_rules! chk_scalar {
+        ($field:expr, $ana:expr) => {{
+            let old = $field;
+            $field = old + eps;
+            let lp = gate_chk.loss_and_grad(&samples_chk, 0.20).0;
+            $field = old - eps;
+            let lm = gate_chk.loss_and_grad(&samples_chk, 0.20).0;
+            $field = old;
+            let num = (lp - lm) / (2.0 * eps);
+            max_err = max_err.max((num - $ana).abs());
+            max_mag = max_mag.max($ana.abs());
+        }};
+    }
+    chk_scalar!(gate_chk.tau_tok, g.tau_tok);
+    chk_scalar!(gate_chk.tau_chr, g.tau_chr);
+    for k in 0..2 {
+        for d in [0usize, 13, 37, 61] {
+            chk_scalar!(gate_chk.w_tok[k][d], g.w_tok[k][d]);
+            chk_scalar!(gate_chk.w_chr[k][d], g.w_chr[k][d]);
+        }
+    }
+    println!("  SparsePolarityGate 解析梯度: max_err={:.3e} (max|g|={:.3e})", max_err, max_mag);
+    assert!(max_err < 1e-8 && max_mag > 1e-2);
+
+    // 2. Fit strictly from minimal pairs + verify ZERO dilution even with 20 unseen orthogonal neutral tokens!
+    let mut gate = SparsePolarityGate::new(9903);
+    gate.fit_from_minimal_pairs(&pairs, &[], 180, 0.08);
+    gate.freeze();
+    assert!(gate.verify_frozen_0bit());
+
+    // Unseen neutral clause with 20 completely unseen random orthogonal tokens: MUST stay strictly `0.0000`!
+    let unseen_neutrals: Vec<Vec64> = (20..30)
+        .map(|i| orth[i])
+        .chain((0..10).map(|_| rng.unit_vec64()))
+        .collect();
+    let long_pos = ClausePolarityFeatures {
+        tok_states: unseen_neutrals.clone(),
+        chr_states: unseen_neutrals.clone(),
+    };
+    let short_neg = ClausePolarityFeatures {
+        tok_states: vec![orth[10]],
+        chr_states: vec![orth[15]],
+    };
+    let mut long_neg_toks = unseen_neutrals.clone();
+    long_neg_toks.push(orth[10]);
+    let mut long_neg_chrs = unseen_neutrals;
+    long_neg_chrs.push(orth[15]);
+    let long_neg = ClausePolarityFeatures {
+        tok_states: long_neg_toks,
+        chr_states: long_neg_chrs,
+    };
+
+    let (_, _, e_pos_20) = gate.negation_energy(&long_pos);
+    let (_, _, e_neg_1) = gate.negation_energy(&short_neg);
+    let (_, _, e_neg_21) = gate.negation_energy(&long_neg);
+    println!(
+        "  20个未见无关词正句 E_neg={:.6} | 1词负句 E_neg={:.4} vs 夹20个无关词负句 E_neg={:.4} (零稀释差={:.6})",
+        e_pos_20, e_neg_1, e_neg_21, (e_neg_21 - e_neg_1).abs()
+    );
+    assert!(e_pos_20 == 0.0, "20 unseen neutral vectors must output exact 0.0!");
+    assert!(e_neg_1 > 0.35 && (e_neg_21 - e_neg_1).abs() < 1e-12, "Adding 20 neutral tokens must NOT dilute 1 negation pulse!");
 }

@@ -15,6 +15,9 @@
 //!   Query-Directed Shell Routing.
 //! - [`hierarchical_folding`]: Multi-Level Closed-Loop Folding (`L1..L4 -> H1 -> H2`),
 //!   Anchor-Broadcast Drift Pruning, and Unsupervised 4-Hop Displacement Concept Emergence.
+//! - [`projector_logic`]: Differentiable `8×8` Subspace Projector Logic Rooms ($\Pi = I - (I+BB^T)^{-1}$),
+//!   Zero-Shot Contrapositive Self-Negation ($I - \Pi$), Pure Matrix-Subtraction Counterexamples,
+//!   Zero-Dilution `SparsePolarityGate`, and Unsupervised Concept/Causal-Edge Extraction.
 
 pub mod bridge_qk;
 pub mod causal_engine;
@@ -24,6 +27,7 @@ pub mod hippocampus;
 pub mod inner_algebra;
 pub mod math64;
 pub mod outer_blocks;
+pub mod projector_logic;
 
 pub use bridge_qk::{
     BridgeQKGrad, BridgeReadout, DecoupledBridgeQK64, SaturationShellPool, ShellAuditReport,
@@ -39,10 +43,17 @@ pub use hippocampus::{EpisodicClause, Hippocampus, IngestOutcome, TimelineFact};
 pub use inner_algebra::{InnerAlgebra8, InverseFamily, Spotlight64};
 pub use math64::{Mat8, Rng64, Vec64, D, S};
 pub use outer_blocks::{EventCompressor64, MultiCauseJudge64, OuterBlockPool, StreamIngestReport};
+pub use projector_logic::{
+    build_projector, compatible_volume, convert_clause_hybrid_v2, crystallize_proj,
+    implies_violation, inclusion_ratio, intersect_proj, negate_proj, projector_bwd,
+    segment_preserving_spans, union_proj, ClausePolarityFeatures, ExtractedCausalEdge,
+    ProjectorLogicRoom, SparsePolarityGate, SparsePolarityGrad, UnsupervisedCausalExtractor,
+};
 
 /// Unified top-level HermitCrab V2 system container bundling the Base Hippocampus,
 /// Entry Whole-Sentence Converter, Outer `64×64` Frozen Specialist Pool, Decoupled Bridge Shell Pool,
-/// Inner `8×8` Algebra, and Multi-Level Hierarchical Folding Engine (`L -> H1 -> H2`).
+/// Inner `8×8` Algebra, Multi-Level Hierarchical Folding Engine (`L -> H1 -> H2`),
+/// Independent `8×8` Subspace Projector Logic Rooms, and Zero-Dilution `SparsePolarityGate`.
 pub struct HermitCrabV2 {
     pub hippo: Hippocampus,
     pub converter: WholeSentenceConverter,
@@ -50,6 +61,8 @@ pub struct HermitCrabV2 {
     pub bridge_pool: SaturationShellPool,
     pub inner_algebra: InnerAlgebra8,
     pub folding: HierarchicalFoldingEngine,
+    pub logic_rooms: Vec<(String, ProjectorLogicRoom)>,
+    pub polarity_gate: SparsePolarityGate,
     pub spotlight: Spotlight64,
 }
 
@@ -62,8 +75,23 @@ impl HermitCrabV2 {
             bridge_pool: SaturationShellPool::new(seed + 1500, 0.018, 3, 4),
             inner_algebra: InnerAlgebra8::new(rel_names, self_name, seed + 2000),
             folding: HierarchicalFoldingEngine::new(0.35, 0.35, 0.35),
+            logic_rooms: Vec::new(),
+            polarity_gate: SparsePolarityGate::new(seed + 2500),
             spotlight: Spotlight64::new(),
         }
+    }
+
+    /// Grow and register a new `0-bit`-frozen independent `8×8` Subspace Projector Logic Room.
+    pub fn add_projector_logic_room(
+        &mut self,
+        room_name: &str,
+        edges: &[(String, String)],
+        seed: u64,
+    ) -> usize {
+        let room = ProjectorLogicRoom::from_extracted_edges(edges, seed);
+        let idx = self.logic_rooms.len();
+        self.logic_rooms.push((room_name.to_string(), room));
+        idx
     }
 
     /// Ingest raw whole sentences through Hippocampus deduplication (`1× == 10,000×`):
@@ -83,15 +111,25 @@ impl HermitCrabV2 {
         new_encoded
     }
 
-    /// Audit all `0-bit` freeze invariants across the converter, outer block pool, and decoupled bridge shell pool.
+    /// Audit all `0-bit` freeze invariants across the converter, outer block pool,
+    /// decoupled bridge shell pool, and projector logic rooms.
     pub fn audit_0bit_integrity(&self) -> (bool, usize, usize) {
         let conv_ok = !self.converter.is_frozen() || self.converter.verify_frozen_0bit();
         let (blocks_ok, blocks_frozen) = self.outer_pool.verify_all_frozen_0bit();
         let (shells_ok, shells_frozen) = self.bridge_pool.verify_all_frozen_0bit();
+        let rooms_frozen = self.logic_rooms.iter().filter(|(_, r)| r.is_frozen()).count();
+        let rooms_ok = self
+            .logic_rooms
+            .iter()
+            .filter(|(_, r)| r.is_frozen() && r.verify_frozen_0bit())
+            .count();
         (
-            conv_ok && blocks_ok == blocks_frozen && shells_ok == shells_frozen,
-            blocks_ok + shells_ok,
-            blocks_frozen + shells_frozen,
+            conv_ok
+                && blocks_ok == blocks_frozen
+                && shells_ok == shells_frozen
+                && rooms_ok == rooms_frozen,
+            blocks_ok + shells_ok + rooms_ok,
+            blocks_frozen + shells_frozen + rooms_frozen,
         )
     }
 }

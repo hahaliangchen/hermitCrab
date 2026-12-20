@@ -112,6 +112,29 @@ impl WholeSentenceConverter {
         self.tok_to_id.get(word).map(|&id| self.x_raw[id])
     }
 
+    pub fn freq_of_word(&self, word: &str) -> usize {
+        self.tok_to_id.get(word).map(|&id| self.freq[id]).unwrap_or(0)
+    }
+
+    /// Build a read-only identity-anchored view `unit(y_role + alpha * x_raw)` from this converter
+    /// without mutating the original role converter (Arm 4 dual-view law: pure `y_role` generalizes
+    /// across phrasings while `y_role + alpha * x_raw` preserves crisp antonym/polarity separation).
+    pub fn build_identity_anchored_view(&self, alpha: f64) -> Self {
+        let mut out = self.clone();
+        out.frozen_checksum = None;
+        for id in 0..out.vocab_size() {
+            let yr = out.y_unit(id);
+            let xr = out.x_raw[id];
+            let mut mix = [0.0; D];
+            for d in 0..D {
+                mix[d] = yr[d] + alpha * xr[d];
+            }
+            out.y_embs[id] = normalize64(&mix);
+        }
+        out.freeze();
+        out
+    }
+
     /// Stationary raw-word signature for observable next-clause self-supervision (zero moving target!).
     pub fn raw_clause_signature(&self, words: &[&str]) -> Vec64 {
         let mut s = [0.0; D];
