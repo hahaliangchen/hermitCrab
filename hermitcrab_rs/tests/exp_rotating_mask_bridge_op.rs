@@ -44,6 +44,22 @@ const NUM_REL_BUCKETS: usize = 6; // <-3, -3..-2, -1, +1, +2..+3, >+3 (strictly 
 const EPS_BR: f64 = 1e-8;
 const SQRT_EPS_BR: f64 = 1e-4;
 
+/// Pure corpus-DF bandpass filter for relational bridge tokens (ZERO manual stopword/entity lists!):
+/// - `df == 0` (OOV proper nouns/locations like `潍水/苦县`): gentle `0.18` so they don't hijack universal predicates.
+/// - Ultra-high DF fillers (`的` df≈70%): `0.10` (preserves directional structure without drowning predicates).
+/// - Mid-band reusable predicates & polarity/voice switches (`不是/被/把/儿子/仇敌/罢免/任命/人`): peak `0.70–1.00`!
+#[inline]
+fn bandpass_rel_weight(df: usize, n_docs: usize) -> f64 {
+    if df == 0 {
+        0.18
+    } else if df == 1 {
+        0.40
+    } else {
+        let idf = ((n_docs as f64 + 1.0) / (df as f64 + 1.0)).ln();
+        (idf / 4.2).clamp(0.10, 1.0)
+    }
+}
+
 #[inline]
 fn rel_bucket(diff: isize) -> usize {
     if diff <= -4 {
@@ -651,6 +667,7 @@ impl RotatingMaskBridgeOp64 {
         ys: &[Vec64],
         hs: &[Vec64],
         a_mat: &[f64],
+        info_w: &[f64],
         src_i: usize,
         tgt_m: usize,
     ) -> (Vec64, Vec64, Vec64, f64) {
@@ -664,7 +681,7 @@ impl RotatingMaskBridgeOp64 {
             let s_mk = 0.5 * (a_mat[tgt_m * n + k] + a_mat[k * n + tgt_m]);
             let prod = s_ik * s_mk;
             let raw_w = (prod + EPS_BR).sqrt() - SQRT_EPS_BR;
-            let wk = raw_w - self.tau_br;
+            let wk = (raw_w - self.tau_br) * info_w[k];
             if wk > 0.0 {
                 let rb_from = rel_bucket(k as isize - src_i as isize);
                 let rb_to = rel_bucket(tgt_m as isize - k as isize);
@@ -723,6 +740,7 @@ impl RotatingMaskBridgeOp64 {
     fn rotating_bridge_loss_and_grad(
         &self,
         ys: &[Vec64],
+        info_w: &[f64],
         targets: &[usize],
         anchors_per_target: &[Vec<usize>],
         negs_per_target: &[Vec<Vec64>],
@@ -779,7 +797,7 @@ impl RotatingMaskBridgeOp64 {
                         continue;
                     }
                     let (deck, raw_r, r_vec, den_r) =
-                        self.extract_bridge_deck_and_op(ys, &pass.h, &pass.a, src_i, m_pos);
+                        self.extract_bridge_deck_and_op(ys, &pass.h, &pass.a, info_w, src_i, m_pos);
                     let (x_vec, raw_eq, u_eq, den_eq) =
                         self.apply_unary_bridge_eq(&r_vec, &ys[src_i]);
                     let sp_eq = dot64(&u_eq, gold);
@@ -897,7 +915,7 @@ impl RotatingMaskBridgeOp64 {
                     }
                 }
 
-                // Backprop `g_deck` into each intermediate token `k != src_i, tgt_m` (linear centered gate `ReLU(raw_w - tau_br)`)
+                // Backprop `g_deck` into each intermediate token `k != src_i, tgt_m` (DF-bandpass centered gate!)
                 for k in 0..n {
                     if k == bc.src_i || k == bc.tgt_m {
                         continue;
@@ -907,10 +925,12 @@ impl RotatingMaskBridgeOp64 {
                     let prod = s_ik * s_mk;
                     let sqrt_p = (prod + EPS_BR).sqrt();
                     let raw_w = sqrt_p - SQRT_EPS_BR;
-                    let wk = raw_w - self.tau_br;
-                    if wk <= 0.0 {
+                    let z_w = raw_w - self.tau_br;
+                    if z_w <= 0.0 {
                         continue;
                     }
+                    let ik = info_w[k];
+                    let wk = z_w * ik;
                     let rb_from = rel_bucket(k as isize - bc.src_i as isize);
                     let rb_to = rel_bucket(bc.tgt_m as isize - k as isize);
 
@@ -926,8 +946,9 @@ impl RotatingMaskBridgeOp64 {
                         grad.v_from[rb_from][d] += wk * gd;
                         grad.v_to[rb_to][d] += wk * gd;
                     }
-                    grad.tau_br += -d_wk;
-                    let d_prod = d_wk * (0.5 / sqrt_p);
+                    let d_zw = d_wk * ik;
+                    grad.tau_br += -d_zw;
+                    let d_prod = d_zw * (0.5 / sqrt_p);
                     let d_sik = d_prod * s_mk;
                     let d_smk = d_prod * s_ik;
                     g_a_ext[bc.src_i * n + k] += 0.5 * d_sik;
@@ -993,19 +1014,19 @@ impl RotatingMaskBridgeOp64 {
         (p2.h, p2.a)
     }
 
-    /// Extract pure contextual bridge `r(src_i -> tgt_j | S)` under ZERO `<MASK>`.
-    fn bridge_op_unmasked(&self, ys: &[Vec64], hs: &[Vec64], a_mat: &[f64], src_i: usize, tgt_j: usize) -> Vec64 {
-        self.extract_bridge_deck_and_op(ys, hs, a_mat, src_i, tgt_j).2
+    /// Extract pure contextual bridge `r(src_i -> tgt_j | S)` under ZERO `<MASK>` with DF-bandpass weights.
+    fn bridge_op_unmasked(&self, ys: &[Vec64], hs: &[Vec64], a_mat: &[f64], info_w: &[f64], src_i: usize, tgt_j: usize) -> Vec64 {
+        self.extract_bridge_deck_and_op(ys, hs, a_mat, info_w, src_i, tgt_j).2
     }
 
     /// Infer a single missing slot using BOTH slot prediction AND Unary `8×8` Bridge Equation (RK-3 audit).
-    fn predict_slot_and_bridge(&self, ys: &[Vec64], m_pos: usize, anchor_i: Option<usize>) -> (Vec64, Vec64) {
+    fn predict_slot_and_bridge(&self, ys: &[Vec64], info_w: &[f64], m_pos: usize, anchor_i: Option<usize>) -> (Vec64, Vec64) {
         let mut inp = ys.to_vec();
         inp[m_pos] = self.q_slot;
         let p1 = self.forward_qk_pass(&inp);
         let (_, u_pred, _) = matvec64_unit(&self.w_pred, &p1.h[m_pos]);
         let u_eq = if let Some(ai) = anchor_i {
-            let (_, _, r_vec, _) = self.extract_bridge_deck_and_op(ys, &p1.h, &p1.a, ai, m_pos);
+            let (_, _, r_vec, _) = self.extract_bridge_deck_and_op(ys, &p1.h, &p1.a, info_w, ai, m_pos);
             self.apply_unary_bridge_eq(&r_vec, &ys[ai]).2
         } else {
             u_pred
@@ -1025,11 +1046,12 @@ fn test_rotating_mask_bridge_op_exact_bptt() {
     let mut model = RotatingMaskBridgeOp64::new(5101);
     let mut rng = Rng64::new(5102);
     let ys: Vec<Vec64> = (0..7).map(|_| rng.unit_vec64()).collect();
+    let info_w = vec![0.9, 0.25, 0.85, 0.12, 1.0, 0.6, 0.18];
     let targets = vec![1usize, 4, 5];
     let anchors = vec![vec![0usize, 3], vec![1usize, 6], vec![]]; // step 2 tests glue-probe mode (no bridge)!
     let negs: Vec<Vec<Vec64>> = (0..3).map(|_| (0..4).map(|_| rng.unit_vec64()).collect()).collect();
 
-    let (_, grad) = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true);
+    let (_, grad) = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true);
     let eps = 1e-6;
     let mut max_err = 0.0f64;
     let mut max_g = 0.0f64;
@@ -1038,9 +1060,9 @@ fn test_rotating_mask_bridge_op_exact_bptt() {
         macro_rules! chk_m {
             ($f:ident) => {{
                 model.$f[i][j] += eps;
-                let lp = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+                let lp = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
                 model.$f[i][j] -= 2.0 * eps;
-                let lm = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+                let lm = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
                 model.$f[i][j] += eps;
                 let num = (lp - lm) / (2.0 * eps);
                 max_g = max_g.max(num.abs());
@@ -1058,9 +1080,9 @@ fn test_rotating_mask_bridge_op_exact_bptt() {
     }
     for b in 0..NUM_REL_BUCKETS {
         model.b_rel[b] += eps;
-        let lp = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+        let lp = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
         model.b_rel[b] -= 2.0 * eps;
-        let lm = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+        let lm = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
         model.b_rel[b] += eps;
         let num = (lp - lm) / (2.0 * eps);
         max_g = max_g.max(num.abs());
@@ -1070,9 +1092,9 @@ fn test_rotating_mask_bridge_op_exact_bptt() {
             macro_rules! chk_rv {
                 ($f:ident) => {{
                     model.$f[b][d] += eps;
-                    let lp = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+                    let lp = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
                     model.$f[b][d] -= 2.0 * eps;
-                    let lm = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+                    let lm = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
                     model.$f[b][d] += eps;
                     let num = (lp - lm) / (2.0 * eps);
                     max_g = max_g.max(num.abs());
@@ -1087,9 +1109,9 @@ fn test_rotating_mask_bridge_op_exact_bptt() {
     }
     for &i in &[2, 35, 58] {
         model.q_slot[i] += eps;
-        let lp = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+        let lp = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
         model.q_slot[i] -= 2.0 * eps;
-        let lm = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+        let lm = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
         model.q_slot[i] += eps;
         let num = (lp - lm) / (2.0 * eps);
         max_g = max_g.max(num.abs());
@@ -1098,9 +1120,9 @@ fn test_rotating_mask_bridge_op_exact_bptt() {
     macro_rules! chk_s {
         ($f:ident) => {{
             model.$f += eps;
-            let lp = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+            let lp = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
             model.$f -= 2.0 * eps;
-            let lm = model.rotating_bridge_loss_and_grad(&ys, &targets, &anchors, &negs, true).0;
+            let lm = model.rotating_bridge_loss_and_grad(&ys, &info_w, &targets, &anchors, &negs, true).0;
             model.$f += eps;
             let num = (lp - lm) / (2.0 * eps);
             max_g = max_g.max(num.abs());
@@ -1256,6 +1278,12 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
         .iter()
         .map(|s| convert_clause_hybrid(&word_conv, &char_conv, s))
         .collect();
+    let info_weights_for = |toks: &[String]| -> Vec<f64> {
+        toks.iter()
+            .map(|w| bandpass_rel_weight(*word_df.get(w.as_str()).unwrap_or(&0), n_docs))
+            .collect()
+    };
+    let modern_info: Vec<Vec<f64>> = modern_sents.iter().map(|s| info_weights_for(s)).collect();
 
     let mut kw_neg_pool: Vec<Vec64> = Vec::new();
     let mut glue_neg_pool: Vec<Vec64> = Vec::new();
@@ -1293,6 +1321,7 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
         for &si in &order {
             let s = &modern_sents[si];
             let ys = &modern_ys[si];
+            let iw = &modern_info[si];
             let kw_all: Vec<usize> = (0..s.len()).filter(|&t| is_auto_keyword(&s[t])).collect();
             let glue_all: Vec<usize> = (0..s.len()).filter(|&t| is_auto_glue(&s[t])).collect();
 
@@ -1354,7 +1383,7 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
                         );
                     }
                 }
-                let (_, ga) = model_rot.rotating_bridge_loss_and_grad(ys, &targets_a, &anchors_a, &negs_a, true);
+                let (_, ga) = model_rot.rotating_bridge_loss_and_grad(ys, iw, &targets_a, &anchors_a, &negs_a, true);
                 model_rot.apply_grad(&ga, cur_lr, 5e-4);
             }
 
@@ -1381,7 +1410,7 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
                         .collect(),
                 );
             }
-            let (_, gb) = model_bert.rotating_bridge_loss_and_grad(ys, &rnd_pos, &anchors_b, &negs_b, false);
+            let (_, gb) = model_bert.rotating_bridge_loss_and_grad(ys, iw, &rnd_pos, &anchors_b, &negs_b, false);
             model_bert.apply_grad(&gb, cur_lr, 5e-4);
         }
     }
@@ -1423,6 +1452,7 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
             .iter()
             .map(|f| {
                 let ys = convert_clause_hybrid(&word_conv, &char_conv, &f.toks);
+                let iw = info_weights_for(&f.toks);
                 let (hs, a_mat) = m.analyze_unmasked(&ys);
                 let n = f.toks.len();
 
@@ -1490,8 +1520,8 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
                 let auto_bridges: Vec<(usize, usize, Vec64, Vec64)> = picked
                     .into_iter()
                     .map(|(u, v)| {
-                        let fwd = m.bridge_op_unmasked(&ys, &hs, &a_mat, u, v);
-                        let rev = m.bridge_op_unmasked(&ys, &hs, &a_mat, v, u);
+                        let fwd = m.bridge_op_unmasked(&ys, &hs, &a_mat, &iw, u, v);
+                        let rev = m.bridge_op_unmasked(&ys, &hs, &a_mat, &iw, v, u);
                         (u, v, fwd, rev)
                     })
                     .collect();
@@ -1499,7 +1529,7 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
                 // Exact queried `(subj -> obj)` bridge (disentangles multi-relation sentences!)
                 let queried_bridge = match (find_entity_pos(&f.toks, &f.subj), find_entity_pos(&f.toks, &f.obj)) {
                     (Some(sp), Some(op)) if sp != op => {
-                        Some(m.bridge_op_unmasked(&ys, &hs, &a_mat, sp, op))
+                        Some(m.bridge_op_unmasked(&ys, &hs, &a_mat, &iw, sp, op))
                     }
                     _ => None,
                 };
@@ -1701,9 +1731,10 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
         let best_idx = |v: &Vec64| -> usize {
             (0..4).max_by(|&a, &b| cos64(v, &cands[a]).partial_cmp(&cos64(v, &cands[b])).unwrap()).unwrap()
         };
-        let (un_s, _) = model_untrained.predict_slot_and_bridge(&shiji_eval_ys[si], m_pos, anchor_i);
-        let (bt_s, _) = model_bert.predict_slot_and_bridge(&shiji_eval_ys[si], m_pos, anchor_i);
-        let (rt_s, rt_eq) = model_rot.predict_slot_and_bridge(&shiji_eval_ys[si], m_pos, anchor_i);
+        let iw = info_weights_for(s);
+        let (un_s, _) = model_untrained.predict_slot_and_bridge(&shiji_eval_ys[si], &iw, m_pos, anchor_i);
+        let (bt_s, _) = model_bert.predict_slot_and_bridge(&shiji_eval_ys[si], &iw, m_pos, anchor_i);
+        let (rt_s, rt_eq) = model_rot.predict_slot_and_bridge(&shiji_eval_ys[si], &iw, m_pos, anchor_i);
         let joint_pick = (0..4)
             .max_by(|&a, &b| {
                 let sa = cos64(&rt_s, &cands[a]) + cos64(&rt_eq, &cands[a]);
@@ -1784,10 +1815,11 @@ fn exp_rotating_mask_bridge_op_zeroshot_shiji() {
     let get_bridge = |m: &RotatingMaskBridgeOp64, sent: &str, s_ent: &str, o_ent: &str| -> (Vec<String>, Vec64) {
         let toks = seg_zh(&jb, sent);
         let ys = convert_clause_hybrid(&word_conv, &char_conv, &toks);
+        let iw = info_weights_for(&toks);
         let (hs, a_mat) = m.analyze_unmasked(&ys);
         let sp = find_entity_pos(&toks, s_ent).unwrap_or(0);
         let op = find_entity_pos(&toks, o_ent).unwrap_or(toks.len().saturating_sub(1));
-        let r = m.bridge_op_unmasked(&ys, &hs, &a_mat, sp, op);
+        let r = m.bridge_op_unmasked(&ys, &hs, &a_mat, &iw, sp, op);
         (toks, r)
     };
 

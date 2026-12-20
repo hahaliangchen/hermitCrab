@@ -44,6 +44,19 @@ const NUM_REL_BUCKETS: usize = 6;
 const EPS_BR: f64 = 1e-8;
 const SQRT_EPS_BR: f64 = 1e-4;
 
+/// Pure corpus-DF bandpass filter for relational bridge tokens (ZERO manual word lists!).
+#[inline]
+fn bandpass_rel_weight(df: usize, n_docs: usize) -> f64 {
+    if df == 0 {
+        0.18
+    } else if df == 1 {
+        0.40
+    } else {
+        let idf = ((n_docs as f64 + 1.0) / (df as f64 + 1.0)).ln();
+        (idf / 4.2).clamp(0.10, 1.0)
+    }
+}
+
 #[inline]
 fn rel_bucket(diff: isize) -> usize {
     if diff <= -4 {
@@ -422,14 +435,14 @@ impl RotatingMaskBridgeOp64 {
     }
 
     #[inline(never)]
-    fn extract_bridge_deck_and_op(&self, ys: &[Vec64], hs: &[Vec64], a_mat: &[f64], src_i: usize, tgt_m: usize) -> (Vec64, Vec64, Vec64, f64) {
+    fn extract_bridge_deck_and_op(&self, ys: &[Vec64], hs: &[Vec64], a_mat: &[f64], info_w: &[f64], src_i: usize, tgt_m: usize) -> (Vec64, Vec64, Vec64, f64) {
         let n = ys.len();
         let mut deck = [0.0; D];
         for k in 0..n {
             if k == src_i || k == tgt_m { continue; }
             let s_ik = 0.5 * (a_mat[src_i * n + k] + a_mat[k * n + src_i]);
             let s_mk = 0.5 * (a_mat[tgt_m * n + k] + a_mat[k * n + tgt_m]);
-            let wk = (s_ik * s_mk + EPS_BR).sqrt() - SQRT_EPS_BR;
+            let wk = ((s_ik * s_mk + EPS_BR).sqrt() - SQRT_EPS_BR) * info_w[k];
             if wk > 0.0 {
                 let rb_from = rel_bucket(k as isize - src_i as isize);
                 let rb_to = rel_bucket(tgt_m as isize - k as isize);
@@ -472,6 +485,7 @@ impl RotatingMaskBridgeOp64 {
     fn rotating_bridge_loss_and_grad(
         &self,
         ys: &[Vec64],
+        info_w: &[f64],
         targets: &[usize],
         anchors_per_target: &[Vec<usize>],
         negs_per_target: &[Vec<Vec64>],
@@ -510,7 +524,7 @@ impl RotatingMaskBridgeOp64 {
                 let w_br_loss = 0.45 / ((r_cnt * n_br * (negs.len() + 1)) as f64);
                 for &src_i in &anchors_per_target[r] {
                     if src_i == m_pos || src_i >= n { continue; }
-                    let (deck, raw_r, r_vec, den_r) = self.extract_bridge_deck_and_op(ys, &pass.h, &pass.a, src_i, m_pos);
+                    let (deck, raw_r, r_vec, den_r) = self.extract_bridge_deck_and_op(ys, &pass.h, &pass.a, info_w, src_i, m_pos);
                     let (x_vec, raw_eq, u_eq, den_eq) = self.apply_unary_bridge_eq(&r_vec, &ys[src_i]);
                     let sp_eq = dot64(&u_eq, gold);
                     let mut d_u_eq = [0.0; D];
@@ -580,7 +594,8 @@ impl RotatingMaskBridgeOp64 {
                     let s_ik = 0.5 * (sc.pass.a[bc.src_i * n + k] + sc.pass.a[k * n + bc.src_i]);
                     let s_mk = 0.5 * (sc.pass.a[bc.tgt_m * n + k] + sc.pass.a[k * n + bc.tgt_m]);
                     let sqrt_p = (s_ik * s_mk + EPS_BR).sqrt();
-                    let wk = sqrt_p - SQRT_EPS_BR;
+                    let ik = info_w[k];
+                    let wk = (sqrt_p - SQRT_EPS_BR) * ik;
                     let rb_from = rel_bucket(k as isize - bc.src_i as isize);
                     let rb_to = rel_bucket(bc.tgt_m as isize - k as isize);
                     let mut d_wk = 0.0;
@@ -593,7 +608,7 @@ impl RotatingMaskBridgeOp64 {
                             grad.v_to[rb_to][d] += wk * gd;
                         }
                     }
-                    let d_prod = d_wk * (0.5 / sqrt_p);
+                    let d_prod = (d_wk * ik) * (0.5 / sqrt_p);
                     g_a_ext[bc.src_i * n + k] += 0.5 * d_prod * s_mk;
                     g_a_ext[k * n + bc.src_i] += 0.5 * d_prod * s_mk;
                     g_a_ext[bc.tgt_m * n + k] += 0.5 * d_prod * s_ik;
@@ -639,11 +654,11 @@ impl RotatingMaskBridgeOp64 {
         self.gamma_qk = (self.gamma_qk - lr * 1.5 * clip(g.gamma_qk)).clamp(0.10, 1.5);
     }
 
-    /// ZERO-<MASK> extraction of contextual `8×8` bridge operator `r(subj -> obj | S)`.
-    fn extract_pair_bridge(&self, ys: &[Vec64], sp: usize, op: usize) -> Vec64 {
+    /// ZERO-<MASK> extraction of contextual `8×8` bridge operator `r(subj -> obj | S)` with DF-bandpass weighting.
+    fn extract_pair_bridge(&self, ys: &[Vec64], info_w: &[f64], sp: usize, op: usize) -> Vec64 {
         let p1 = self.forward_qk_pass(ys);
         let p2 = self.forward_qk_pass(&p1.h);
-        self.extract_bridge_deck_and_op(ys, &p2.h, &p2.a, sp, op).2
+        self.extract_bridge_deck_and_op(ys, &p2.h, &p2.a, info_w, sp, op).2
     }
 }
 
@@ -832,6 +847,10 @@ fn exp_online_growth_bridge_self_thinking_loop() {
     let is_kw = |w: &str| { let df = *word_df.get(w).unwrap_or(&0); df >= 2 && df <= df_cut.max(20) };
     let is_glue = |w: &str| *word_df.get(w).unwrap_or(&0) > df_cut.max(20);
     let modern_ys: Vec<Vec<Vec64>> = modern_sents.iter().map(|s| convert_clause_hybrid(&word_conv, &char_conv, s)).collect();
+    let info_weights_for = |toks: &[String]| -> Vec<f64> {
+        toks.iter().map(|w| bandpass_rel_weight(*word_df.get(w.as_str()).unwrap_or(&0), n_docs)).collect()
+    };
+    let modern_info: Vec<Vec<f64>> = modern_sents.iter().map(|s| info_weights_for(s)).collect();
 
     let (mut kw_pool, mut glue_pool) = (Vec::new(), Vec::new());
     for (si, s) in modern_sents.iter().enumerate() {
@@ -879,7 +898,7 @@ fn exp_online_growth_bridge_self_thinking_loop() {
                     negs.push((0..5).map(|_| kw_pool[rng.usize_below(kw_pool.len())]).collect());
                 }
             }
-            let grad = base.rotating_bridge_loss_and_grad(ys, &targets, &anchors, &negs);
+            let grad = base.rotating_bridge_loss_and_grad(ys, &modern_info[si], &targets, &anchors, &negs);
             base.apply_grad(&grad, lr, 5e-4);
         }
     }
@@ -890,9 +909,10 @@ fn exp_online_growth_bridge_self_thinking_loop() {
         let clause = extract_pair_clause(raw, subj, obj);
         let toks = seg_zh(&jb, clause);
         let ys = convert_clause_hybrid(&word_conv, &char_conv, &toks);
+        let iw = info_weights_for(&toks);
         let sp = find_entity_pos(&toks, subj).unwrap_or(0);
         let op = find_entity_pos(&toks, obj).unwrap_or(toks.len().saturating_sub(1));
-        let bridge_op = base.extract_pair_bridge(&ys, sp, op);
+        let bridge_op = base.extract_pair_bridge(&ys, &iw, sp, op);
         // Keep full-sentence tokens for BoW baseline fairness!
         let full_toks = seg_zh(&jb, raw);
         BridgeEpisode {
