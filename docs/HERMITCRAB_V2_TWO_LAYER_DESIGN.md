@@ -187,12 +187,14 @@
 
 ### 1. 独立 `hermitcrab_rs/src/v2/` 模块化底座与结构验收（全部零警告、纯 CPU）
 
-已完成与旧 `src/` 物理隔离的 `hermitcrab_rs/src/v2/` 库模块（`math64.rs`、`hippocampus.rs`、`converter.rs`、`outer_blocks.rs`、`inner_algebra.rs`、`causal_engine.rs`、`mod.rs`），`cargo check --lib` 零警告，且全套结构验收 [v2_structural_acceptance.rs](../hermitcrab_rs/tests/v2_structural_acceptance.rs) **`5/5 PASS`（`1.85s`）**：
+已完成与旧 `src/` 物理隔离的 `hermitcrab_rs/src/v2/` 库模块（`math64.rs`、`hippocampus.rs`、`converter.rs`、`outer_blocks.rs`、`inner_algebra.rs`、`causal_engine.rs`、**以及本轮正式沉淀入库的 `bridge_qk.rs` 与 `hierarchical_folding.rs`**、`mod.rs`），`cargo check --lib` 零警告，且全套结构验收 [v2_structural_acceptance.rs](../hermitcrab_rs/tests/v2_structural_acceptance.rs) **`7/7 PASS`（`1.21s`）**：
 - `V2-ACC-1`：4 大可微引擎全解析梯度数值核查全部 `< 1.1e-9`（含升级后的 5 步含闲笔门控 BPTT：`DualTrackNarrativeTracker = 3.705e-10`）；
 - `V2-ACC-2`：海马体开放切词、`1× == 10,000×` 去重、自动对比句与时间切片、纯海马体自然造句与 `∅` 矛盾拒答；
 - `V2-ACC-3`：外层 `64×64` 多块池真跨域拥挤余弦（`0.890 / 0.834`）自动触发 `0-bit` 冻块 + 无稀释输入空间 QK 路由 `16/16 (100%)`、噪音误唤醒 `0` 块；
 - `V2-ACC-4`：内层 `8×8` 动态恒星零跨域串扰（`0.00000`）、6 跳救回（`友主 0.999` vs 关星 `||0.127||`）、三类纯代数逆（含对合子群检验排除不对称 `兄`）、Gödel `min` 探照灯；
-- `V2-ACC-5`：整句 OOV 1-shot `做了 → 担任 (+0.767)`、跨句反义劈开（`-0.008`）、古代专训 → 现代零重叠迁移 `7/8 vs 1/8`、`19.8×` MACs 节省，以及升级后的**纯关系自学动态门控（零 `x_cont` 拐杖）**：`真句 g1 = 0.983`、`闲笔1 = 0.000`、`闲笔2 = 0.000`、**零重合恢复真句 `g4 = 0.987`**。
+- `V2-ACC-5`：整句 OOV 1-shot `做了 → 担任 (+0.767)`、跨句反义劈开（`-0.008`）、古代专训 → 现代零重叠迁移 `7/8 vs 1/8`、`19.8×` MACs 节省，以及升级后的**纯关系自学动态门控（零 `x_cont` 拐杖）**：`真句 g1 = 0.983`、`闲笔1 = 0.000`、`闲笔2 = 0.000`、**零重合恢复真句 `g4 = 0.987`**；
+- **`V2-ACC-6`（新入库 `bridge_qk.rs` + `hippocampus.rs` 锚点保整）**：`DecoupledBridgeQK64` 3 步连环 BPTT 梯度 **`7.550e-11`**（`M_sem · (I + P[rb])` 解耦）；开放词表锚点保整切分 `扁鹊拜长桑君为师 → ["扁鹊","拜","长桑君","为师"]` 零实体碎片泄漏；`SaturationShellPool` 域漂移 `+0.0584` 自动回滚峰值 + `0-bit` 冻结 `2/2` + 继承坐标系长壳 + `ΔProgress` Top-1 路由（`1` 壳激活、`1.0000` 自匹配）；
+- **`V2-ACC-7`（新入库 `hierarchical_folding.rs` + `math64.rs` `GL(8)` 逆/位移）**：`HierarchicalFoldingEngine` 跨 4 冻结底壳全广播拦截 2 条漂移支路 + 双向可逆闭环折叠实现 **`4 跳 → 2 步 (H1) → 1 步 (H2)`** 阶梯直出，全破陷阱完全拒答（`None/None/None`）、半截陷阱精准停在 `H1` 前段且拒幻觉 `H2`，纯 4 跳位移同类 `+0.986` vs 跨类 `+0.002`。
 
 ### 2. Step 3 三阶段实数起步评测 + 干净语料「纯关系动态自学门控」实证台账
 

@@ -249,6 +249,104 @@ pub fn mat8_identity() -> Mat8 {
     m
 }
 
+/// Strip the identity baseline `I_8` to isolate pure non-commutative `GL(8)` displacement `M - I_8`.
+#[inline]
+pub fn mat8_sub_identity(m: &Mat8) -> Mat8 {
+    let mut d = *m;
+    for i in 0..S {
+        d[i][i] -= 1.0;
+    }
+    d
+}
+
+/// Lift a centered 64D unit semantic bridge vector into an invertible `GL(8)` operator `I_8 + alpha * M(r)`.
+#[inline]
+pub fn bridge64_to_gl8(r: &Vec64, alpha: f64) -> Mat8 {
+    let mut m = [[0.0; S]; S];
+    for a in 0..S {
+        for b in 0..S {
+            m[a][b] = (if a == b { 1.0 } else { 0.0 }) + alpha * r[a * S + b];
+        }
+    }
+    m
+}
+
+#[inline]
+pub fn mat8_vec(m: &Mat8, v: &[f64; S]) -> [f64; S] {
+    let mut out = [0.0; S];
+    for r in 0..S {
+        let mut s = 0.0;
+        for c in 0..S {
+            s += m[r][c] * v[c];
+        }
+        out[r] = s;
+    }
+    out
+}
+
+#[inline]
+pub fn norm8(v: &[f64; S]) -> [f64; S] {
+    let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if n < 1e-12 {
+        return [0.0; S];
+    }
+    let mut out = [0.0; S];
+    for i in 0..S {
+        out[i] = v[i] / n;
+    }
+    out
+}
+
+#[inline]
+pub fn cos8(a: &[f64; S], b: &[f64; S]) -> f64 {
+    let (mut d, mut na, mut nb) = (0.0, 0.0, 0.0);
+    for i in 0..S {
+        d += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    if na < 1e-12 || nb < 1e-12 {
+        0.0
+    } else {
+        d / (na.sqrt() * nb.sqrt())
+    }
+}
+
+/// Exact `8×8` matrix inverse via Gaussian elimination with partial pivoting (for bidirectional `GL(8)` loop audit).
+pub fn mat8_inv(m: &Mat8) -> Option<Mat8> {
+    let mut a = *m;
+    let mut inv = mat8_identity();
+    for col in 0..S {
+        let mut piv = col;
+        for r in (col + 1)..S {
+            if a[r][col].abs() > a[piv][col].abs() {
+                piv = r;
+            }
+        }
+        if a[piv][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, piv);
+        inv.swap(col, piv);
+        let d = a[col][col];
+        for c in 0..S {
+            a[col][c] /= d;
+            inv[col][c] /= d;
+        }
+        for r in 0..S {
+            if r == col {
+                continue;
+            }
+            let f = a[r][col];
+            for c in 0..S {
+                a[r][c] -= f * a[col][c];
+                inv[r][c] -= f * inv[col][c];
+            }
+        }
+    }
+    Some(inv)
+}
+
 /// Pure multiplicative GL(8) narrative step operator:
 ///   `((1 - 0.65 * gate) * I_8) + (1.25 * gate) * M(e)`
 /// - When `gate == 0.0` (detour/filler skipped): equals exact `I_8` (100% lossless pass-through!).

@@ -19,10 +19,11 @@
 //!       Modern Company Transfer + Dual-Track (`x + y`) Detour Gating + Compute Savings audit!
 
 use hermitcrab_rs::v2::converter::NUM_DIRS;
-use hermitcrab_rs::v2::math64::{cos64, Rng64, Vec64, D};
+use hermitcrab_rs::v2::math64::{cos64, mat8_cos, norm8, Rng64, Vec64, D};
 use hermitcrab_rs::v2::{
-    DualTrackNarrativeTracker, HermitCrabV2, Hippocampus, InnerAlgebra8, InverseFamily,
-    OuterBlockPool, Spotlight64, TwoLayerCausalEngine, WholeSentenceConverter,
+    DecoupledBridgeQK64, DualTrackNarrativeTracker, HermitCrabV2, HierarchicalFoldingEngine,
+    Hippocampus, InnerAlgebra8, InverseFamily, OuterBlockPool, SaturationShellPool, Spotlight64,
+    TwoLayerCausalEngine, WholeSentenceConverter, BRIDGE_REL_BUCKETS,
 };
 use std::time::Instant;
 
@@ -804,4 +805,251 @@ fn v2_acc5_e2e_whole_sentence_causal_transfer_and_dual_track_detour_gate() {
         "Pure-relational learned gate (zero x_cont!) must open for BOTH g1 and zero-overlap return g4 while blocking both detours! gates={:?}",
         rel_gates
     );
+}
+
+// ============================================================================
+// V2-ACC-6: Decoupled Semantic Bridge BPTT + Pure O(n) LOO Causal Δ +
+//           Saturation Auto-Shelling Pool + Query-Directed ΔProgress Routing
+// ============================================================================
+#[test]
+fn v2_acc6_decoupled_bridge_loo_saturation_and_progress_pool() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-6] 解耦语义桥BPTT + 纯留一因果Δ + 饱和自动长壳 + 推进量路由 + 锚点保整");
+    println!("===========================================================================");
+    let eps = 1e-6;
+    let mut rng = Rng64::new(6601);
+
+    // 1. Exact 3-step stateful BPTT finite-difference gradient check on `DecoupledBridgeQK64`
+    let mut blk = DecoupledBridgeQK64::new(6602);
+    let ys: Vec<Vec64> = (0..6).map(|_| rng.unit_vec64()).collect();
+    let tw = vec![1.0; 6];
+    let targets = vec![1usize, 4, 2];
+    let anchors = vec![vec![0usize, 3], vec![1, 5], vec![0, 4]];
+    let negs: Vec<Vec<Vec64>> = (0..3)
+        .map(|_| (0..3).map(|_| rng.unit_vec64()).collect())
+        .collect();
+    let (_, grad) = blk.rotating_bridge_loss_and_grad(&ys, &tw, &targets, &anchors, &negs);
+    let mut max_err = 0.0f64;
+    let mut max_mag = 0.0f64;
+    macro_rules! chk {
+        ($p:expr, $g:expr) => {{
+            let orig = $p;
+            $p = orig + eps;
+            let lp = blk.rotating_bridge_loss_and_grad(&ys, &tw, &targets, &anchors, &negs).0;
+            $p = orig - eps;
+            let lm = blk.rotating_bridge_loss_and_grad(&ys, &tw, &targets, &anchors, &negs).0;
+            $p = orig;
+            let num = (lp - lm) / (2.0 * eps);
+            max_mag = max_mag.max(num.abs());
+            max_err = max_err.max((num - $g).abs());
+        }};
+    }
+    chk!(blk.g_qk, grad.g_qk);
+    chk!(blk.tau_qk, grad.tau_qk);
+    chk!(blk.gamma_qk, grad.gamma_qk);
+    for b in 0..BRIDGE_REL_BUCKETS {
+        chk!(blk.b_rel[b], grad.b_rel[b]);
+        for d in [0usize, 19, 47] {
+            chk!(blk.v_rel[b][d], grad.v_rel[b][d]);
+            chk!(blk.v_from[b][d], grad.v_from[b][d]);
+            chk!(blk.v_to[b][d], grad.v_to[b][d]);
+            chk!(blk.v_edge_rel[b][d], grad.v_edge_rel[b][d]);
+        }
+    }
+    for d in [0usize, 17, 51] {
+        chk!(blk.b_h[d], grad.b_h[d]);
+        chk!(blk.q_slot[d], grad.q_slot[d]);
+        for c in [0usize, 23, 58] {
+            chk!(blk.w_q[d][c], grad.w_q[d][c]);
+            chk!(blk.w_k[d][c], grad.w_k[d][c]);
+            chk!(blk.w_v[d][c], grad.w_v[d][c]);
+            chk!(blk.w_self[d][c], grad.w_self[d][c]);
+            chk!(blk.w_msg[d][c], grad.w_msg[d][c]);
+            chk!(blk.w_pred[d][c], grad.w_pred[d][c]);
+            chk!(blk.w_br[d][c], grad.w_br[d][c]);
+            chk!(blk.w_src[d][c], grad.w_src[d][c]);
+        }
+    }
+    println!("  DecoupledBridgeQK64 3步BPTT梯度: max_err={:.3e} (max|g|={:.3e})", max_err, max_mag);
+    assert!(max_err < 1e-8 && max_mag > 1e-3);
+
+    // 2. Open-Vocab Anchor-Preserving Segmentation (never chops OOV entity spans into bridge fragments!)
+    let mut hippo = Hippocampus::new();
+    for w in &["拜", "为师", "不是", "儿子"] {
+        hippo.intern_word(w);
+    }
+    let (toks_bq, pos_bq) = hippo.segment_clause_preserving_anchors("扁鹊拜长桑君为师", &["扁鹊", "长桑君"], true);
+    assert_eq!(toks_bq, vec!["扁鹊", "拜", "长桑君", "为师"]);
+    assert_eq!(pos_bq, vec![Some(0), Some(2)]);
+    let (toks_xz, pos_xz) = hippo.segment_clause_preserving_anchors("小赵不是老钱的儿子", &["小赵", "老钱"], true);
+    assert_eq!(toks_xz, vec!["小赵", "不是", "老钱", "的", "儿子"]);
+    assert_eq!(pos_xz, vec![Some(0), Some(2)]);
+
+    // 3. SaturationShellPool: automatic rollback + 0-bit freeze + inherited-frame child spawn + ΔProgress routing
+    let mut pool = SaturationShellPool::new(6610, 0.015, 2, 3);
+    let dom_a: Vec<Vec<Vec64>> = (0..6)
+        .map(|_| (0..5).map(|_| rng.unit_vec64()).collect())
+        .collect();
+    let dom_b: Vec<Vec<Vec64>> = (0..6)
+        .map(|_| (0..5).map(|_| rng.unit_vec64()).collect())
+        .collect();
+    let anc_a: Vec<(Vec<Vec64>, usize)> = dom_a.iter().map(|s| (s.clone(), 2)).collect();
+    let anc_b: Vec<(Vec<Vec64>, usize)> = dom_b.iter().map(|s| (s.clone(), 2)).collect();
+    pool.set_initial_anchors(anc_a.clone());
+
+    let mut split_happened = false;
+    let ones5 = vec![1.0; 5];
+    let neg_pool: Vec<Vec64> = (0..12).map(|_| rng.unit_vec64()).collect();
+    // Chunk 1: adapt cleanly to Domain A (error drops -> peak snapshot stored)
+    for _ in 0..8 {
+        for s in &dom_a {
+            let g = pool
+                .active
+                .rotating_bridge_loss_and_grad(s, &ones5, &[2], &[vec![0, 4]], &[neg_pool[..3].to_vec()])
+                .1;
+            pool.active.apply_grad(&g, 0.04, 1e-4);
+        }
+    }
+    let rep1 = pool.audit_chunk_and_maybe_split(anc_b.clone());
+    assert!(!rep1.triggered_split);
+
+    // Chunk 2: sudden shift to orthogonal Domain B -> drives Domain A anchor error up -> auto rollback & 0-bit freeze!
+    for _ in 0..16 {
+        for s in &dom_b {
+            let g = pool
+                .active
+                .rotating_bridge_loss_and_grad(s, &ones5, &[2], &[vec![0, 4]], &[neg_pool[3..6].to_vec()])
+                .1;
+            pool.active.apply_grad(&g, 0.06, 1e-4);
+        }
+    }
+    let rep2 = pool.audit_chunk_and_maybe_split(anc_b.clone());
+    if rep2.triggered_split {
+        split_happened = true;
+    }
+    pool.seal_active_shell();
+    let (ok_f, tot_f) = pool.verify_all_frozen_0bit();
+    let ro_q = pool.readout_all_frozen(&dom_a[0], 0, 4);
+    let ro_c = pool.readout_all_frozen(&dom_a[0], 0, 4);
+    let (ws_top1, act_top1, _) = SaturationShellPool::query_progress_weights(&ro_q, 0.0);
+    let sc_self = SaturationShellPool::score_in_query_shells(&ws_top1, &ro_q, &ro_c);
+    println!(
+        "  SaturationShellPool: 自动切壳={} (漂移={:+.4}) | 0-bit冻结={}/{} | Top-1激活={}壳 | 自匹配={:.4} | LOO词数={}",
+        split_happened, rep2.crowding_drift, ok_f, tot_f, act_top1, sc_self, ro_q[0].loo_stats.len()
+    );
+    assert!(split_happened && ok_f == tot_f && tot_f == 2);
+    assert_eq!(act_top1, 1);
+    assert!((sc_self - 1.0).abs() < 1e-9);
+    assert_eq!(ro_q[0].loo_stats.len(), 3);
+}
+
+// ============================================================================
+// V2-ACC-7: Multi-Level Hierarchical Folding (`L1..L4 -> H1 -> H2`) +
+//           Open-Loop Drift Pruning + `4->2->1` Staircase + Half/Full Trap Safety
+// ============================================================================
+#[test]
+fn v2_acc7_multilevel_hierarchical_folding_and_drift_pruning() {
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-7] 多级闭环折叠 (L1..L4 → H1 → H2: 4→2→1步) + 漂移拦截 + 半/全陷阱安全");
+    println!("===========================================================================");
+    let mut rng = Rng64::new(7701);
+    let protos = rng.orthogonal_prototypes(10); // 8 clean archetype facets + 2 unrelated trap facets
+    let mu_zero = [0.0; D];
+    let perturb = |base: &Vec64, scale: f64, r: &mut Rng64| -> Vec64 {
+        let n = r.unit_vec64();
+        let mut out = [0.0; D];
+        for i in 0..D {
+            out[i] = base[i] + scale * n[i];
+        }
+        out
+    };
+    let probe = norm8(&[0.5, -0.3, 0.7, 0.2, -0.6, 0.4, 0.1, -0.8]);
+
+    let mut eng = HierarchicalFoldingEngine::new(0.35, 0.35, 0.35);
+    // Archetype I: Seed A (`A0->A1->A2->A3->A4`), Seed B (`B0->...->B4`), Modern Analog (`M0->...->M4`)
+    for (prefix, noise) in [("A", 0.0), ("B", 0.12), ("M", 0.15)] {
+        for h in 0..4 {
+            let v = perturb(&protos[h], noise, &mut rng);
+            eng.insert_lower_edge(
+                h,
+                &format!("{}{}", prefix, h),
+                &format!("{}{}", prefix, h + 1),
+                "arch1",
+                &v,
+                &mu_zero,
+            );
+        }
+    }
+    // Archetype II: Seed C, Seed D, Modern Analog N
+    for (prefix, noise) in [("C", 0.0), ("D", 0.12), ("N", 0.15)] {
+        for h in 0..4 {
+            let v = perturb(&protos[4 + h], noise, &mut rng);
+            eng.insert_lower_edge(
+                h,
+                &format!("{}{}", prefix, h),
+                &format!("{}{}", prefix, h + 1),
+                "arch2",
+                &v,
+                &mu_zero,
+            );
+        }
+    }
+    // Full trap T (uses unrelated facets 8,9) & Half-broken trap H (matches Arch I front 0,1; breaks back 8,9!)
+    for (h, p_idx) in [(0, 8), (1, 9), (2, 8), (3, 9)] {
+        let v = perturb(&protos[p_idx], 0.05, &mut rng);
+        eng.insert_lower_edge(h, &format!("T{}", h), &format!("T{}", h + 1), "trap_full", &v, &mu_zero);
+    }
+    for (h, p_idx) in [(0, 0), (1, 1), (2, 8), (3, 9)] {
+        let v = perturb(&protos[p_idx], 0.10, &mut rng);
+        eng.insert_lower_edge(h, &format!("H{}", h), &format!("H{}", h + 1), "trap_half", &v, &mu_zero);
+    }
+    // Inject open-loop drift branches in L2 & L3
+    eng.insert_lower_edge(1, "A1", "DRIFT_1", "drift", &protos[8], &mu_zero);
+    eng.insert_lower_edge(2, "A2", "DRIFT_2", "drift", &protos[9], &mu_zero);
+
+    // Stage 0: Cold start (4 hops) + drift pruning -> fold into H1
+    let (es_a, drifts_a) = eng.crawl_4hop_broadcast("A0", "A4");
+    let es_a = es_a.unwrap();
+    let (_, _, lc_a) = eng.fold_cold_4hop_into_h1(&es_a, "H1_I_front", "H1_I_back", &probe).unwrap();
+    let es_c = eng.crawl_4hop_broadcast("C0", "C4").0.unwrap();
+    let (_, _, lc_c) = eng.fold_cold_4hop_into_h1(&es_c, "H1_II_front", "H1_II_back", &probe).unwrap();
+    assert_eq!(drifts_a, 2);
+    assert!(lc_a > 0.9999 && lc_c > 0.9999);
+
+    // Stage 1: H1 compresses 4 -> 2 steps and promotes verified pairs to H2!
+    let es_b = eng.crawl_4hop_broadcast("B0", "B4").0.unwrap();
+    let (hops_b, h2_i) = eng.promote_verified_h1_pair_to_h2(&es_b, "H2_Arch_I", &probe);
+    let es_d = eng.crawl_4hop_broadcast("D0", "D4").0.unwrap();
+    let (hops_d, h2_ii) = eng.promote_verified_h1_pair_to_h2(&es_d, "H2_Arch_II", &probe);
+    assert_eq!((hops_b, hops_d), (2, 2));
+    assert_eq!((h2_i, h2_ii), (Some(0), Some(1)));
+
+    // Stage 2: Unseen analogs M & N compress to 1 step on exact H2 concept; T rejected completely; H stops at H1_front!
+    let rep_m = eng.infer_4hop_with_early_stop(&eng.crawl_4hop_broadcast("M0", "M4").0.unwrap());
+    let rep_n = eng.infer_4hop_with_early_stop(&eng.crawl_4hop_broadcast("N0", "N4").0.unwrap());
+    let rep_t = eng.infer_4hop_with_early_stop(&eng.crawl_4hop_broadcast("T0", "T4").0.unwrap());
+    let rep_h = eng.infer_4hop_with_early_stop(&eng.crawl_4hop_broadcast("H0", "H4").0.unwrap());
+
+    // Stage 3: Pure 4-hop displacement separation
+    let disp_a = HierarchicalFoldingEngine::emergent_4hop_displacement(&es_a);
+    let disp_m = HierarchicalFoldingEngine::emergent_4hop_displacement(&eng.crawl_4hop_broadcast("M0", "M4").0.unwrap());
+    let disp_n = HierarchicalFoldingEngine::emergent_4hop_displacement(&eng.crawl_4hop_broadcast("N0", "N4").0.unwrap());
+    let same_c = mat8_cos(&disp_a, &disp_m);
+    let diff_c = mat8_cos(&disp_a, &disp_n);
+
+    println!(
+        "  阶梯跳数: 冷启动=4跳(拦漂移={}) → H1={}/{}步 → H2现代类比={}/{}步(分型={:?}/{:?})",
+        drifts_a, hops_b, hops_d, rep_m.hops_used, rep_n.hops_used, rep_m.h2_hit, rep_n.h2_hit
+    );
+    println!(
+        "  双反陷阱: 全破T(h1={:?}/{:?}, h2={:?}) | 半截H(h1_front={:?}, h1_back={:?}, h2={:?}) | 4跳位移同类={:+.3} vs 跨类={:+.3}",
+        rep_t.h1_front_hit, rep_t.h1_back_hit, rep_t.h2_hit, rep_h.h1_front_hit, rep_h.h1_back_hit, rep_h.h2_hit, same_c, diff_c
+    );
+    assert_eq!(rep_m.hops_used, 1);
+    assert_eq!(rep_m.h2_hit, Some(0));
+    assert_eq!(rep_n.hops_used, 1);
+    assert_eq!(rep_n.h2_hit, Some(1));
+    assert!(rep_t.h2_hit.is_none() && rep_t.h1_front_hit.is_none() && rep_t.h1_back_hit.is_none());
+    assert!(rep_h.h1_front_hit == Some(0) && rep_h.h1_back_hit.is_none() && rep_h.h2_hit.is_none());
+    assert!(same_c > 0.85 && diff_c.abs() < 0.25);
 }

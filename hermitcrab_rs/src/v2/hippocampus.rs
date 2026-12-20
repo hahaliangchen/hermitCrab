@@ -177,6 +177,53 @@ impl Hippocampus {
         out
     }
 
+    /// Open-vocabulary entity-preserving clause segmentation:
+    /// Keeps active anchor spans (`anchors`) intact as whole tokens (and dynamically interns them if requested),
+    /// preventing OOV names (`长桑君`, `小赵`, `黑心公司`) from being chopped and leaking fragments into relation bridges.
+    pub fn segment_clause_preserving_anchors(
+        &mut self,
+        clause: &str,
+        anchors: &[&str],
+        admit_new_tokens: bool,
+    ) -> (Vec<String>, Vec<Option<usize>>) {
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        for (ai, &ent) in anchors.iter().enumerate() {
+            if ent.is_empty() {
+                continue;
+            }
+            if admit_new_tokens {
+                self.intern_word(ent);
+            }
+            if let Some(p) = clause.find(ent) {
+                let end = p + ent.len();
+                let overlaps = spans.iter().any(|&(s, e, _)| p < e && end > s);
+                if !overlaps {
+                    spans.push((p, end, ai));
+                }
+            }
+        }
+        spans.sort_by_key(|x| x.0);
+
+        let mut toks = Vec::new();
+        let mut anchor_positions = vec![None; anchors.len()];
+        let mut cursor = 0usize;
+        for (s, e, ai) in spans {
+            if s > cursor {
+                let sub = self.segment_clause(&clause[cursor..s], admit_new_tokens);
+                toks.extend(sub);
+            }
+            let idx = toks.len();
+            toks.push(anchors[ai].to_string());
+            anchor_positions[ai] = Some(idx);
+            cursor = e;
+        }
+        if cursor < clause.len() {
+            let sub = self.segment_clause(&clause[cursor..], admit_new_tokens);
+            toks.extend(sub);
+        }
+        (toks, anchor_positions)
+    }
+
     /// Ingest a whole tokenized clause with exact `1× == 10,000×` deduplication.
     /// Identical clauses return `is_new_for_reasoning = false` so the reasoning core
     /// NEVER overweights repeated exposure!
