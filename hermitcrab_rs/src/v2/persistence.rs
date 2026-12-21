@@ -5,7 +5,9 @@
 //! Always writes via `.tmp` + rename into an isolated formal directory (`checkpoints/v2_formal/...`),
 //! never touching legacy weights or memories.
 
+use crate::hippocampus_v2::HippocampusV2;
 use crate::v2::bridge_qk::{DecoupledBridgeQK64, BRIDGE_REL_BUCKETS};
+use crate::v2::clamped_relay::{ClampedRelay4096, ClampedRelayConfig, DD};
 use crate::v2::converter::{WholeSentenceConverter, NUM_DIRS};
 use crate::v2::math64::{Mat8, Vec64, D, S};
 use crate::v2::projector_logic::{ProjectorLogicRoom, SparsePolarityGate};
@@ -15,9 +17,13 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 pub const HCV2_MAGIC: &[u8; 4] = b"HCV2";
-pub const HCV2_FORMAT_VERSION: u32 = 1;
+pub const HCV2_FORMAT_VERSION_V1: u32 = 1;
+pub const HCV2_FORMAT_VERSION: u32 = 2;
 
 /// Complete, self-contained, bit-exact formal checkpoint for HermitCrab V2.
+///
+/// Format v2 adds optional bit-exact persistence for [`ClampedRelay4096`] and
+/// Mini-BERT [`HippocampusV2`], while staying 100% backward-compatible with v1 files!
 #[derive(Clone)]
 pub struct V2FormalCheckpoint {
     pub version: u32,
@@ -36,6 +42,10 @@ pub struct V2FormalCheckpoint {
     pub r_bg_proto: Vec64,
     pub logic_rooms: Vec<(String, ProjectorLogicRoom)>,
     pub shortcuts: Vec<DistilledShortcut8x8>,
+    /// Optional V2 second-stage 4,096D bilateral clamped relay organ (HCV2 v2+).
+    pub clamped_relay: Option<ClampedRelay4096>,
+    /// Optional Mini-BERT Hippocampus V2 (open vocab + episodic bank + function gate + surface recall, HCV2 v2+).
+    pub hippo_bert: Option<HippocampusV2>,
 }
 
 /// Summary returned after verifying every `0-bit` checksum inside a loaded or in-memory checkpoint.
@@ -48,6 +58,8 @@ pub struct CheckpointIntegrityAudit {
     pub pol_bridge_ck: u64,
     pub pol_gate_ck: u64,
     pub room_cks: Vec<(String, u64)>,
+    pub clamped_relay_ck: Option<u64>,
+    pub hippo_bert_ck: Option<u64>,
 }
 
 impl V2FormalCheckpoint {
@@ -73,14 +85,30 @@ impl V2FormalCheckpoint {
             }
             room_cks.push((name.clone(), rm.checksum()));
         }
+        let (cr_ok, clamped_relay_ck) = match &self.clamped_relay {
+            Some(cr) => (
+                !cr.is_frozen() || cr.verify_frozen_0bit(),
+                Some(cr.checksum()),
+            ),
+            None => (true, None),
+        };
+        let (hb_ok, hippo_bert_ck) = match &self.hippo_bert {
+            Some(hb) => (
+                !hb.is_surface_recall_frozen() || hb.verify_surface_recall_frozen_0bit(),
+                Some(hb.checksum_all()),
+            ),
+            None => (true, None),
+        };
         CheckpointIntegrityAudit {
-            all_ok: w_ok && c_ok && s_ok && pb_ok && pg_ok && r_ok,
+            all_ok: w_ok && c_ok && s_ok && pb_ok && pg_ok && r_ok && cr_ok && hb_ok,
             word_conv_ck: self.word_conv_role.checksum(),
             char_conv_ck: self.char_conv_role.checksum(),
             shell_cks,
             pol_bridge_ck: self.pol_bridge.checksum(),
             pol_gate_ck: self.pol_gate.checksum(),
             room_cks,
+            clamped_relay_ck,
+            hippo_bert_ck,
         }
     }
 
@@ -133,6 +161,22 @@ impl V2FormalCheckpoint {
             for sc in &self.shortcuts {
                 write_shortcut(&mut w, sc)?;
             }
+
+            // HCV2 v2 extensions: ClampedRelay4096 & Mini-BERT HippocampusV2
+            match &self.clamped_relay {
+                Some(cr) => {
+                    write_u8(&mut w, 1)?;
+                    write_clamped_relay(&mut w, cr)?;
+                }
+                None => write_u8(&mut w, 0)?,
+            }
+            match &self.hippo_bert {
+                Some(hb) => {
+                    write_u8(&mut w, 1)?;
+                    hb.write_binary(&mut w)?;
+                }
+                None => write_u8(&mut w, 0)?,
+            }
             w.flush().map_err(io_err)?;
         }
         if path.exists() {
@@ -155,7 +199,7 @@ impl V2FormalCheckpoint {
             return Err(format!("Invalid HCV2 magic header: {:?}", magic));
         }
         let version = read_u32(&mut r)?;
-        if version != HCV2_FORMAT_VERSION {
+        if version != HCV2_FORMAT_VERSION_V1 && version != HCV2_FORMAT_VERSION {
             return Err(format!("Unsupported HCV2 version: {}", version));
         }
         let run_id = read_str(&mut r)?;
@@ -201,6 +245,22 @@ impl V2FormalCheckpoint {
             shortcuts.push(read_shortcut(&mut r)?);
         }
 
+        let (clamped_relay, hippo_bert) = if version >= HCV2_FORMAT_VERSION {
+            let cr = if read_u8(&mut r)? == 1 {
+                Some(read_clamped_relay(&mut r, seed.wrapping_add(1750))?)
+            } else {
+                None
+            };
+            let hb = if read_u8(&mut r)? == 1 {
+                Some(HippocampusV2::read_binary(&mut r)?)
+            } else {
+                None
+            };
+            (cr, hb)
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             version,
             run_id,
@@ -218,6 +278,8 @@ impl V2FormalCheckpoint {
             r_bg_proto,
             logic_rooms,
             shortcuts,
+            clamped_relay,
+            hippo_bert,
         })
     }
 }
@@ -528,4 +590,82 @@ fn read_shortcut<R: Read>(r: &mut R) -> Result<DistilledShortcut8x8, String> {
         hops,
         hits,
     })
+}
+
+fn write_f64_slice<W: Write>(w: &mut W, s: &[f64]) -> Result<(), String> {
+    for &x in s {
+        write_f64(w, x)?;
+    }
+    Ok(())
+}
+
+fn read_f64_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f64>, String> {
+    let mut out = vec![0.0; len];
+    for x in &mut out {
+        *x = read_f64(r)?;
+    }
+    Ok(out)
+}
+
+fn write_clamped_relay<W: Write>(w: &mut W, cr: &ClampedRelay4096) -> Result<(), String> {
+    write_u8(w, u8::from(cr.cfg.use_spotlight))?;
+    write_f64(w, cr.cfg.rel_decay)?;
+    write_f64(w, cr.cfg.init_tau)?;
+    write_f64(w, cr.cfg.tau_min)?;
+    write_f64(w, cr.cfg.tau_max)?;
+
+    write_vec64(w, &cr.bos)?;
+    write_f64_slice(w, &cr.l1)?;
+    write_f64_slice(w, &cr.r1)?;
+    write_f64_slice(w, &cr.l2)?;
+    write_f64_slice(w, &cr.r2)?;
+    write_f64_slice(w, &cr.p8)?;
+    write_f64_slice(w, &cr.q8)?;
+    write_f64_slice(w, &cr.w_src)?;
+    write_f64_slice(w, &cr.w_gap)?;
+    write_vec64(w, &cr.q_event)?;
+    for v in &cr.v_reg {
+        write_vec64(w, v)?;
+    }
+    for v in &cr.v_dir {
+        write_vec64(w, v)?;
+    }
+    write_f64(w, cr.tau1)?;
+    write_f64(w, cr.tau2)?;
+    write_f64(w, cr.forget_logit)?;
+    write_opt_u64(w, cr.frozen_checksum())
+}
+
+#[inline(never)]
+fn read_clamped_relay<R: Read>(r: &mut R, seed: u64) -> Result<ClampedRelay4096, String> {
+    let cfg = ClampedRelayConfig {
+        use_spotlight: read_u8(r)? != 0,
+        rel_decay: read_f64(r)?,
+        init_tau: read_f64(r)?,
+        tau_min: read_f64(r)?,
+        tau_max: read_f64(r)?,
+    };
+    let mut cr = ClampedRelay4096::new(seed, cfg);
+    cr.bos = read_vec64(r)?;
+    cr.l1 = read_f64_vec(r, DD)?;
+    cr.r1 = read_f64_vec(r, DD)?;
+    cr.l2 = read_f64_vec(r, DD)?;
+    cr.r2 = read_f64_vec(r, DD)?;
+    cr.p8 = read_f64_vec(r, S * D)?;
+    cr.q8 = read_f64_vec(r, S * D)?;
+    cr.w_src = read_f64_vec(r, DD)?;
+    cr.w_gap = read_f64_vec(r, DD)?;
+    cr.q_event = read_vec64(r)?;
+    for v in &mut cr.v_reg {
+        *v = read_vec64(r)?;
+    }
+    for v in &mut cr.v_dir {
+        *v = read_vec64(r)?;
+    }
+    cr.tau1 = read_f64(r)?;
+    cr.tau2 = read_f64(r)?;
+    cr.forget_logit = read_f64(r)?;
+    let frozen_ck = read_opt_u64(r)?;
+    cr.restore_and_verify_frozen(frozen_ck)?;
+    Ok(cr)
 }

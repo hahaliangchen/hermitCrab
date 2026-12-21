@@ -9,6 +9,7 @@
 //!    - 拿到关键客观词一次性排座快速造句（不逐字猜，并回报 `used_words` / `unused_words`）。
 //! 3. 注意力默认采用稀疏 `ReLU²`（无 Softmax 平均稀释），并保留 `Softmax` 对照开关。
 
+pub mod bert512;
 pub mod bootstrap_seg;
 pub mod encoder;
 pub mod episodic;
@@ -1190,6 +1191,199 @@ impl HippocampusV2 {
     /// 快速造句接口：接收推理层推出的关键客观词（及可选方向约束），一次性排座出句（严格只读、不反哺）。
     pub fn realize_sentence(&self, req: &RealizeRequest) -> RealizeResult {
         self.episodic.realize(req, &self.encoder)
+    }
+
+    /// 综合位级校验和（覆盖编码器、虚词三态门、表层检索头、死记情景前缀）。
+    pub fn checksum_all(&self) -> u64 {
+        let mut h = self.encoder.checksum();
+        h = h.rotate_left(13) ^ self.function_gate.checksum();
+        h = h.rotate_left(13) ^ self.surface_recall.checksum();
+        h = h.rotate_left(13) ^ self.episodic.prefix_checksum(self.episodic.len());
+        h
+    }
+
+    /// 位级无损序列化海马体全部私有状态（绝不向推理层暴露 64D 表层向量）。
+    pub fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        use bin_io::*;
+        write_f64(w, self.cfg.cut_threshold)?;
+        write_f64(w, self.cfg.swap_pos_weight)?;
+        write_u64(w, self.cfg.swaps_per_sentence as u64)?;
+        write_u64(w, self.cfg.bootstrap_cfg.max_word_len as u64)?;
+        write_u64(w, self.cfg.bootstrap_cfg.min_count as u64)?;
+        write_f64(w, self.cfg.bootstrap_cfg.pmi_weight)?;
+        write_f64(w, self.cfg.bootstrap_cfg.entropy_weight)?;
+        write_f64(w, self.cfg.bootstrap_cfg.length_bonus)?;
+        write_f64(w, self.cfg.bootstrap_cfg.min_word_score)?;
+
+        match &self.bootstrapper {
+            Some(boot) => {
+                write_u8(w, 1)?;
+                boot.write_binary(w)?;
+            }
+            None => write_u8(w, 0)?,
+        }
+        self.encoder.write_binary(w)?;
+        self.episodic.write_binary(w)?;
+        self.function_gate.write_binary(w)?;
+        self.surface_recall.write_binary(w)
+    }
+
+    /// 位级无损反序列化海马体并硬校验表层检索头 `0-bit` 冻结指纹。
+    #[inline(never)]
+    pub fn read_binary<R: std::io::Read>(r: &mut R) -> Result<Self, String> {
+        use bin_io::*;
+        let cut_threshold = read_f64(r)?;
+        let swap_pos_weight = read_f64(r)?;
+        let swaps_per_sentence = read_u64(r)? as usize;
+        let bootstrap_cfg = BootstrapSegConfig {
+            max_word_len: read_u64(r)? as usize,
+            min_count: read_u64(r)? as usize,
+            pmi_weight: read_f64(r)?,
+            entropy_weight: read_f64(r)?,
+            length_bonus: read_f64(r)?,
+            min_word_score: read_f64(r)?,
+        };
+        let bootstrapper = if read_u8(r)? == 1 {
+            Some(UnsupervisedBootstrapper::read_binary(r)?)
+        } else {
+            None
+        };
+        let encoder = BertHippocampusEncoder::read_binary(r)?;
+        let encoder_cfg = encoder.cfg.clone();
+        let episodic = SparseEpisodicBank::read_binary(r)?;
+        let function_gate = FunctionWordGate::read_binary(r, encoder_cfg.seed)?;
+        let surface_recall = SurfaceRecallHead::read_binary(r)?;
+        Ok(Self {
+            cfg: HippocampusV2Config {
+                bootstrap_cfg,
+                encoder_cfg,
+                cut_threshold,
+                swap_pos_weight,
+                swaps_per_sentence,
+            },
+            bootstrapper,
+            encoder,
+            episodic,
+            function_gate,
+            surface_recall,
+        })
+    }
+}
+
+impl SurfaceRecallHead {
+    fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        use bin_io::*;
+        write_f64_slice(w, &self.w_q)?;
+        write_f64_slice(w, &self.w_k)?;
+        write_f64_slice(w, &self.mu_sig)?;
+        write_u64(w, self.step as u64)?;
+        write_f64(w, self.null_floor)?;
+        match self.frozen_checksum {
+            Some(ck) => {
+                write_u8(w, 1)?;
+                write_u64(w, ck)
+            }
+            None => write_u8(w, 0),
+        }
+    }
+
+    fn read_binary<R: std::io::Read>(r: &mut R) -> Result<Self, String> {
+        use bin_io::*;
+        let w_q = read_f64_vec(r, D_MODEL * D_MODEL)?;
+        let w_k = read_f64_vec(r, D_MODEL * D_MODEL)?;
+        let mut mu_sig = [0.0; D_MODEL];
+        read_f64_slice(r, &mut mu_sig)?;
+        let step = read_u64(r)? as usize;
+        let null_floor = read_f64(r)?;
+        let frozen_checksum = if read_u8(r)? == 1 {
+            Some(read_u64(r)?)
+        } else {
+            None
+        };
+        let head = Self {
+            w_q,
+            w_k,
+            mu_sig,
+            m_q: vec![0.0; D_MODEL * D_MODEL],
+            v_q: vec![0.0; D_MODEL * D_MODEL],
+            m_k: vec![0.0; D_MODEL * D_MODEL],
+            v_k: vec![0.0; D_MODEL * D_MODEL],
+            step,
+            null_floor,
+            frozen_checksum,
+        };
+        if !head.verify_frozen_0bit() {
+            return Err("HippocampusV2 SurfaceRecallHead 0-bit checksum mismatch!".to_string());
+        }
+        Ok(head)
+    }
+}
+
+pub(crate) mod bin_io {
+    use std::io::{Read, Write};
+
+    fn io_err(e: std::io::Error) -> String {
+        format!("HippocampusV2 I/O error: {}", e)
+    }
+    pub fn write_u8<W: Write>(w: &mut W, v: u8) -> Result<(), String> {
+        w.write_all(&[v]).map_err(io_err)
+    }
+    pub fn read_u8<R: Read>(r: &mut R) -> Result<u8, String> {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).map_err(io_err)?;
+        Ok(b[0])
+    }
+    pub fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<(), String> {
+        w.write_all(&v.to_le_bytes()).map_err(io_err)
+    }
+    pub fn read_u32<R: Read>(r: &mut R) -> Result<u32, String> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).map_err(io_err)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    pub fn write_u64<W: Write>(w: &mut W, v: u64) -> Result<(), String> {
+        w.write_all(&v.to_le_bytes()).map_err(io_err)
+    }
+    pub fn read_u64<R: Read>(r: &mut R) -> Result<u64, String> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).map_err(io_err)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    pub fn write_f64<W: Write>(w: &mut W, v: f64) -> Result<(), String> {
+        w.write_all(&v.to_le_bytes()).map_err(io_err)
+    }
+    pub fn read_f64<R: Read>(r: &mut R) -> Result<f64, String> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).map_err(io_err)?;
+        Ok(f64::from_le_bytes(b))
+    }
+    pub fn write_f64_slice<W: Write>(w: &mut W, s: &[f64]) -> Result<(), String> {
+        for &v in s {
+            write_f64(w, v)?;
+        }
+        Ok(())
+    }
+    pub fn read_f64_slice<R: Read>(r: &mut R, dst: &mut [f64]) -> Result<(), String> {
+        for v in dst.iter_mut() {
+            *v = read_f64(r)?;
+        }
+        Ok(())
+    }
+    pub fn read_f64_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f64>, String> {
+        let mut out = vec![0.0; len];
+        read_f64_slice(r, &mut out)?;
+        Ok(out)
+    }
+    pub fn write_str<W: Write>(w: &mut W, s: &str) -> Result<(), String> {
+        let b = s.as_bytes();
+        write_u32(w, b.len() as u32)?;
+        w.write_all(b).map_err(io_err)
+    }
+    pub fn read_str<R: Read>(r: &mut R) -> Result<String, String> {
+        let len = read_u32(r)? as usize;
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf).map_err(io_err)?;
+        String::from_utf8(buf).map_err(|e| format!("HippocampusV2 UTF-8 error: {}", e))
     }
 }
 

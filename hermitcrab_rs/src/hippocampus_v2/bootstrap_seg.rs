@@ -480,4 +480,114 @@ impl UnsupervisedBootstrapper {
         }
         (tokens, cuts)
     }
+
+    pub(crate) fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        use crate::hippocampus_v2::bin_io::*;
+        write_u64(w, self.cfg.max_word_len as u64)?;
+        write_u64(w, self.cfg.min_count as u64)?;
+        write_f64(w, self.cfg.pmi_weight)?;
+        write_f64(w, self.cfg.entropy_weight)?;
+        write_f64(w, self.cfg.length_bonus)?;
+        write_f64(w, self.cfg.min_word_score)?;
+        write_f64(w, self.total_chars)?;
+
+        let mut ng: Vec<(&String, &usize)> = self.ngram_counts.iter().collect();
+        ng.sort_by(|a, b| a.0.cmp(b.0));
+        write_u64(w, ng.len() as u64)?;
+        for (k, &v) in ng {
+            write_str(w, k)?;
+            write_u64(w, v as u64)?;
+        }
+
+        let write_nb = |w: &mut W, m: &FxHashMap<String, FxHashMap<char, usize>>| -> Result<(), String> {
+            let mut ks: Vec<(&String, &FxHashMap<char, usize>)> = m.iter().collect();
+            ks.sort_by(|a, b| a.0.cmp(b.0));
+            write_u64(w, ks.len() as u64)?;
+            for (k, inner) in ks {
+                write_str(w, k)?;
+                let mut cs: Vec<(u32, usize)> = inner.iter().map(|(&ch, &c)| (ch as u32, c)).collect();
+                cs.sort_by_key(|x| x.0);
+                write_u64(w, cs.len() as u64)?;
+                for (ch_u32, c) in cs {
+                    write_u32(w, ch_u32)?;
+                    write_u64(w, c as u64)?;
+                }
+            }
+            Ok(())
+        };
+        write_nb(w, &self.left_neighbors)?;
+        write_nb(w, &self.right_neighbors)?;
+
+        let mut ws: Vec<(&String, &f64)> = self.word_scores.iter().collect();
+        ws.sort_by(|a, b| a.0.cmp(b.0));
+        write_u64(w, ws.len() as u64)?;
+        for (k, &v) in ws {
+            write_str(w, k)?;
+            write_f64(w, v)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_binary<R: std::io::Read>(r: &mut R) -> Result<Self, String> {
+        use crate::hippocampus_v2::bin_io::*;
+        let cfg = BootstrapSegConfig {
+            max_word_len: read_u64(r)? as usize,
+            min_count: read_u64(r)? as usize,
+            pmi_weight: read_f64(r)?,
+            entropy_weight: read_f64(r)?,
+            length_bonus: read_f64(r)?,
+            min_word_score: read_f64(r)?,
+        };
+        let total_chars = read_f64(r)?;
+
+        let ng_n = read_u64(r)? as usize;
+        let mut ngram_counts = FxHashMap::default();
+        ngram_counts.reserve(ng_n);
+        for _ in 0..ng_n {
+            let k = read_str(r)?;
+            let v = read_u64(r)? as usize;
+            ngram_counts.insert(k, v);
+        }
+
+        let read_nb = |r: &mut R| -> Result<FxHashMap<String, FxHashMap<char, usize>>, String> {
+            let n = read_u64(r)? as usize;
+            let mut out = FxHashMap::default();
+            out.reserve(n);
+            for _ in 0..n {
+                let k = read_str(r)?;
+                let m = read_u64(r)? as usize;
+                let mut inner = FxHashMap::default();
+                inner.reserve(m);
+                for _ in 0..m {
+                    let ch_u32 = read_u32(r)?;
+                    let ch = char::from_u32(ch_u32)
+                        .ok_or_else(|| format!("Invalid char code in bootstrapper: {}", ch_u32))?;
+                    let c = read_u64(r)? as usize;
+                    inner.insert(ch, c);
+                }
+                out.insert(k, inner);
+            }
+            Ok(out)
+        };
+        let left_neighbors = read_nb(r)?;
+        let right_neighbors = read_nb(r)?;
+
+        let ws_n = read_u64(r)? as usize;
+        let mut word_scores = FxHashMap::default();
+        word_scores.reserve(ws_n);
+        for _ in 0..ws_n {
+            let k = read_str(r)?;
+            let v = read_f64(r)?;
+            word_scores.insert(k, v);
+        }
+
+        Ok(Self {
+            cfg,
+            total_chars,
+            ngram_counts,
+            left_neighbors,
+            right_neighbors,
+            word_scores,
+        })
+    }
 }

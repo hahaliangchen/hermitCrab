@@ -436,6 +436,21 @@ impl ClampedRelay4096 {
         }
     }
 
+    /// Restore a persisted frozen checksum and hard-verify bit-exact `0-bit` fidelity.
+    pub fn restore_and_verify_frozen(&mut self, frozen_ck: Option<u64>) -> Result<(), String> {
+        if let Some(expected) = frozen_ck {
+            let actual = self.checksum();
+            if actual != expected {
+                return Err(format!(
+                    "ClampedRelay4096 0-bit checksum mismatch: expected {:#x}, got {:#x}",
+                    expected, actual
+                ));
+            }
+        }
+        self.frozen_checksum = frozen_ck;
+        Ok(())
+    }
+
     // ========================================================================
     // 1. Mainline Fusion Interface with `DecoupledBridgeQK64`
     // ========================================================================

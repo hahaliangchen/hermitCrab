@@ -910,3 +910,86 @@ pub fn load_curriculum_tsv(path: &Path) -> Vec<FunctionWordLesson> {
     }
     lessons
 }
+
+impl ReLuSqMlp3 {
+    fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        use crate::hippocampus_v2::bin_io::*;
+        write_u64(w, self.in_dim as u64)?;
+        write_u64(w, self.hid_dim as u64)?;
+        write_f64_slice(w, &self.w1)?;
+        write_f64_slice(w, &self.b1)?;
+        write_f64_slice(w, &self.w2)?;
+        write_f64_slice(w, &self.b2)
+    }
+
+    fn read_binary<R: std::io::Read>(r: &mut R) -> Result<Self, String> {
+        use crate::hippocampus_v2::bin_io::*;
+        let in_dim = read_u64(r)? as usize;
+        let hid_dim = read_u64(r)? as usize;
+        let w1 = read_f64_vec(r, hid_dim * in_dim)?;
+        let b1 = read_f64_vec(r, hid_dim)?;
+        let w2 = read_f64_vec(r, ROLE_CLASSES * hid_dim)?;
+        let b2 = read_f64_vec(r, ROLE_CLASSES)?;
+        Ok(Self {
+            in_dim,
+            hid_dim,
+            m_w1: vec![0.0; w1.len()],
+            v_w1: vec![0.0; w1.len()],
+            m_b1: vec![0.0; b1.len()],
+            v_b1: vec![0.0; b1.len()],
+            m_w2: vec![0.0; w2.len()],
+            v_w2: vec![0.0; w2.len()],
+            m_b2: vec![0.0; b2.len()],
+            v_b2: vec![0.0; b2.len()],
+            w1,
+            b1,
+            w2,
+            b2,
+        })
+    }
+}
+
+impl FunctionWordGate {
+    pub(crate) fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        use crate::hippocampus_v2::bin_io::*;
+        self.ctx_mlp.write_binary(w)?;
+        self.tok_mlp.write_binary(w)?;
+        let mut lex: Vec<(&String, &[u32; ROLE_CLASSES])> = self.lex_counts.iter().collect();
+        lex.sort_by(|a, b| a.0.cmp(b.0));
+        write_u64(w, lex.len() as u64)?;
+        for (k, counts) in lex {
+            write_str(w, k)?;
+            for &c in counts {
+                write_u32(w, c)?;
+            }
+        }
+        write_u64(w, self.step as u64)?;
+        write_u8(w, u8::from(self.trained))
+    }
+
+    pub(crate) fn read_binary<R: std::io::Read>(r: &mut R, seed: u64) -> Result<Self, String> {
+        use crate::hippocampus_v2::bin_io::*;
+        let ctx_mlp = ReLuSqMlp3::read_binary(r)?;
+        let tok_mlp = ReLuSqMlp3::read_binary(r)?;
+        let lex_n = read_u64(r)? as usize;
+        let mut lex_counts = FxHashMap::default();
+        lex_counts.reserve(lex_n);
+        for _ in 0..lex_n {
+            let k = read_str(r)?;
+            let c0 = read_u32(r)?;
+            let c1 = read_u32(r)?;
+            let c2 = read_u32(r)?;
+            lex_counts.insert(k, [c0, c1, c2]);
+        }
+        let step = read_u64(r)? as usize;
+        let trained = read_u8(r)? != 0;
+        Ok(Self {
+            ctx_mlp,
+            tok_mlp,
+            lex_counts,
+            step,
+            trained,
+            rng: Rng::new(seed.wrapping_add(step as u64)),
+        })
+    }
+}

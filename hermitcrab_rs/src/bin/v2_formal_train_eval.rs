@@ -16,16 +16,21 @@
 //!     4. Ephemeral `128×128` scratchpad + `beam=3` fast/slow real-language ancient->modern 16-slot transfer;
 //!     5. Held-out `CMRC2018` / `C3` validation OOV coverage & structured JSON formal report (`eval_report.json`).
 
+use hermitcrab_rs::hippocampus_v2::bootstrap_seg::is_boundary_punct;
+use hermitcrab_rs::hippocampus_v2::function_gate::load_curriculum_tsv;
 use hermitcrab_rs::v2::math64::{
     bridge64_to_gl8, cos64, mat8_cos, mat8_mul, mat8_sub_identity, smooth_unit64, Rng64, Vec64, D,
 };
 use hermitcrab_rs::v2::{
     compatible_volume, convert_clause_hybrid_v2, implies_violation, negate_proj,
-    segment_preserving_spans, DecoupledBridgeQK64, DualSpeedAlgebraicSolver, MultiRoomProblem,
-    ProjectorLogicRoom, SaturationShellPool, ScratchEdge, SparsePolarityGate,
-    UnsupervisedCausalExtractor, V2FormalCheckpoint, WholeSentenceConverter, HCV2_FORMAT_VERSION,
+    segment_preserving_spans, ClampedRelay4096, DecoupledBridgeQK64, DualSpeedAlgebraicSolver,
+    HermitCrabV2, Hippocampus, Hippocampus512, HippocampusV2, HippocampusV2Config,
+    MultiRoomProblem, ProjectorLogicRoom, QaResolutionKind, SaturationShellPool, ScratchEdge,
+    SparsePolarityGate, UnsupervisedCausalExtractor, V2FormalCheckpoint, WholeSentenceConverter,
+    HCV2_FORMAT_VERSION,
 };
 use jieba_rs::Jieba;
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use serde_json::{json, Value};
 use std::env;
@@ -44,18 +49,71 @@ fn data_path(rel: &str) -> PathBuf {
     workspace_root().join("data").join(rel)
 }
 
-fn seg_zh(jb: &Jieba, text: &str) -> Vec<String> {
-    jb.cut(text, false)
+/// Unified tokenizer: new V2 training & HCV2 v2 evaluation run 100% on Mini-BERT `HippocampusV2`
+/// open-vocab segmentation (ZERO `jieba`!); `LegacyJieba` is kept ONLY for backward-compatible
+/// `--eval-only` checks of legacy HCV2 v1 archives that lack `hippo_bert`.
+enum Segmenter<'a> {
+    Hippo512(&'a Hippocampus512),
+    Hippo(&'a HippocampusV2),
+    LegacyJieba(Jieba),
+}
+
+impl<'a> Segmenter<'a> {
+    fn cut_words(&self, text: &str) -> Vec<String> {
+        match self {
+            Segmenter::Hippo512(h5) => {
+                let (toks, _) = h5.segment_text(text.trim());
+                toks.into_iter()
+                    .filter(|s| !s.is_empty() && !s.chars().all(is_boundary_punct))
+                    .collect()
+            }
+            Segmenter::Hippo(hb) => {
+                let (toks, _) = hb.segment_text(text.trim());
+                toks.into_iter()
+                    .filter(|s| !s.is_empty() && !s.chars().all(is_boundary_punct))
+                    .collect()
+            }
+            Segmenter::LegacyJieba(jb) => jb
+                .cut(text, false)
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.chars().all(is_boundary_punct))
+                .collect(),
+        }
+    }
+}
+
+/// Load locked pre-tokenized scope manifest exported by `scripts/train_hippo_512d.py`
+/// so V2 reasoning NEVER exceeds Hippocampus knowledge scope!
+fn load_locked_scope_manifest(path: &Path) -> Vec<(String, Vec<Vec<String>>)> {
+    let mut wave_order: Vec<String> = Vec::new();
+    let mut by_wave: std::collections::HashMap<String, Vec<Vec<String>>> =
+        std::collections::HashMap::new();
+    let file = File::open(path)
+        .unwrap_or_else(|e| panic!("open scope manifest {} failed: {}", path.display(), e));
+    for ln in BufReader::new(file).lines().flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
+        let wname = v["wave"].as_str().unwrap_or("Wave1").to_string();
+        let Some(arr) = v["tokens"].as_array() else { continue };
+        let toks: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty() && !s.chars().all(is_boundary_punct))
+            .collect();
+        if !(5..=28).contains(&toks.len()) {
+            continue;
+        }
+        if !by_wave.contains_key(&wname) {
+            wave_order.push(wname.clone());
+        }
+        by_wave.entry(wname).or_default().push(toks);
+    }
+    wave_order
         .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| {
-            !s.is_empty()
-                && !matches!(
-                    s.as_str(),
-                    "，" | "。" | "！" | "？" | "；" | "：" | "、" | "“" | "”" | "（" | "）"
-                        | "《" | "》" | "‘" | "’" | "?" | "!" | "," | "." | ":" | "-" | "—"
-                        | "(" | ")" | "「" | "」" | "\"" | "'" | "…" | "~" | "～"
-                )
+        .map(|w| {
+            let sents = by_wave.remove(&w).unwrap_or_default();
+            (w, sents)
         })
         .collect()
 }
@@ -158,23 +216,41 @@ fn audit_relation_family(rel: &str) -> &'static str {
     }
 }
 
-fn find_entity_pos(toks: &[String], entity: &str) -> Option<usize> {
-    if let Some(p) = toks.iter().position(|t| t == entity) {
-        return Some(p);
-    }
-    toks.iter()
-        .position(|t| t.contains(entity) || (t.chars().count() >= 2 && entity.contains(t.as_str())))
-}
-
 struct FactSent {
     raw: String,
-    toks: Vec<String>,
     subj: String,
     obj: String,
     fam: &'static str,
 }
 
-fn load_shiji_blind_suite(jb: &Jieba) -> (Vec<FactSent>, Vec<Vec<String>>, FxHashSet<String>) {
+fn load_shiji_leak_windows() -> FxHashSet<String> {
+    let mut shiji_leak = FxHashSet::default();
+    if let Ok(units_raw) = fs::read_to_string(data_path("shiji/units/shiji_units_merged_173.jsonl")) {
+        for ln in units_raw.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
+            let Some(facts) = v["facts"].as_array() else { continue };
+            for f in facts {
+                let quote = f["evidence"]["quote"].as_str().unwrap_or("").replace(' ', "");
+                for s in split_sentences(&quote) {
+                    if s.chars().count() >= 8 {
+                        add_leak_windows(&s, &mut shiji_leak);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(shiji_txt) = fs::read_to_string(data_path("shiji/sentences/shiji_sentences.txt")) {
+        for ln in shiji_txt.lines().take(2_500) {
+            let t = ln.trim();
+            if (14..=45).contains(&t.chars().count()) {
+                add_leak_windows(t, &mut shiji_leak);
+            }
+        }
+    }
+    shiji_leak
+}
+
+fn load_shiji_blind_suite(seg: &Segmenter<'_>) -> (Vec<FactSent>, Vec<Vec<String>>, FxHashSet<String>) {
     let mut all_facts = Vec::new();
     let mut seen_f = FxHashSet::default();
     let units_raw = fs::read_to_string(data_path("shiji/units/shiji_units_merged_173.jsonl"))
@@ -198,16 +274,12 @@ fn load_shiji_blind_suite(jb: &Jieba) -> (Vec<FactSent>, Vec<Vec<String>>, FxHas
                 .find(|s| s.contains(subj) && s.contains(obj) && s.chars().count() >= 8)
             {
                 if seen_f.insert(sent.clone()) {
-                    let toks = seg_zh(jb, &sent);
-                    if (4..=28).contains(&toks.len()) {
-                        all_facts.push(FactSent {
-                            raw: sent,
-                            toks,
-                            subj: subj.to_string(),
-                            obj: obj.to_string(),
-                            fam,
-                        });
-                    }
+                    all_facts.push(FactSent {
+                        raw: sent,
+                        subj: subj.to_string(),
+                        obj: obj.to_string(),
+                        fam,
+                    });
                 }
             }
         }
@@ -219,31 +291,36 @@ fn load_shiji_blind_suite(jb: &Jieba) -> (Vec<FactSent>, Vec<Vec<String>>, FxHas
     }
     let shiji_txt = fs::read_to_string(data_path("shiji/sentences/shiji_sentences.txt"))
         .expect("read shiji_sentences.txt");
-    let mut shiji_eval_sents: Vec<Vec<String>> = Vec::new();
+    let mut cand_lines: Vec<&str> = Vec::new();
     for ln in shiji_txt.lines().take(2_500) {
         let t = ln.trim();
         if (14..=45).contains(&t.chars().count()) {
             add_leak_windows(t, &mut shiji_leak);
-            let ws = seg_zh(jb, t);
-            if (6..=20).contains(&ws.len()) && shiji_eval_sents.len() < 400 {
-                shiji_eval_sents.push(ws);
+            if cand_lines.len() < 460 {
+                cand_lines.push(t);
             }
         }
     }
+    let shiji_eval_sents: Vec<Vec<String>> = cand_lines
+        .par_iter()
+        .map(|t| seg.cut_words(t))
+        .filter(|ws| (6..=20).contains(&ws.len()))
+        .take_any(400)
+        .collect();
     (all_facts, shiji_eval_sents, shiji_leak)
 }
 
-/// Load 4 clean deduplicated waves (`target_per_wave` sentences each -> 100,000 total for Profile A).
-fn load_4wave_modern_corpus(
-    jb: &Jieba,
+/// Load 4 clean deduplicated raw modern sentence waves (`target_per_wave` each) BEFORE segmentation,
+/// plus clean `(question, answer)` training pairs from `baike_qa_train` for `HippocampusV2`.
+fn load_4wave_raw_modern_corpus(
     target_per_wave: usize,
     leak_set: &FxHashSet<String>,
-) -> Vec<(String, Vec<Vec<String>>)> {
+) -> (Vec<(String, Vec<String>)>, Vec<(String, String)>) {
     let mut seen_s: FxHashSet<String> = FxHashSet::default();
     let mut rejected_leak = 0usize;
     let mut rejected_noise = 0usize;
 
-    let mut accept_sent = |s: &str, dst: &mut Vec<Vec<String>>, cap: usize| {
+    let mut accept_raw = |s: &str, dst: &mut Vec<String>, cap: usize| {
         if dst.len() >= cap {
             return;
         }
@@ -255,9 +332,10 @@ fn load_4wave_modern_corpus(
             rejected_leak += 1;
             return;
         }
-        let ws = seg_zh(jb, s);
-        if (6..=22).contains(&ws.len()) && seen_s.insert(ws.join("")) {
-            dst.push(ws);
+        let clean = s.trim();
+        let cc = clean.chars().count();
+        if (10..=42).contains(&cc) && seen_s.insert(strip_zh(clean)) {
+            dst.push(clean.to_string());
         }
     };
 
@@ -276,7 +354,7 @@ fn load_4wave_modern_corpus(
             let txt = v["context"].as_str().unwrap_or("").trim();
             if !txt.is_empty() && sc.insert(txt.to_string()) {
                 for s in split_sentences(txt) {
-                    accept_sent(&s, &mut w1, target_per_wave);
+                    accept_raw(&s, &mut w1, target_per_wave);
                 }
             }
         }
@@ -297,7 +375,7 @@ fn load_4wave_modern_corpus(
             let txt = v["context"].as_str().unwrap_or("").trim();
             if !txt.is_empty() && sc.insert(txt.to_string()) {
                 for s in split_sentences(txt) {
-                    accept_sent(&s, &mut w2, target_per_wave);
+                    accept_raw(&s, &mut w2, target_per_wave);
                 }
             }
         }
@@ -314,7 +392,7 @@ fn load_4wave_modern_corpus(
             let txt = v["zh"].as_str().unwrap_or("").trim();
             if !txt.is_empty() {
                 for s in split_sentences(txt) {
-                    accept_sent(&s, &mut w3, target_per_wave);
+                    accept_raw(&s, &mut w3, target_per_wave);
                 }
             }
         }
@@ -322,6 +400,8 @@ fn load_4wave_modern_corpus(
 
     // Wave 4 (and topping up Wave 1/2/3 if smaller than target): Clean open-domain `BaikeQA2019 train`
     let mut w4 = Vec::with_capacity(target_per_wave);
+    let mut qa_pairs: Vec<(String, String)> = Vec::with_capacity(1_000);
+    let mut seen_qa_a: FxHashSet<String> = FxHashSet::default();
     if let Ok(f) = File::open(data_path("chinese_open/baike_qa2019/baike_qa_train.json")) {
         let reader = BufReader::new(f);
         for ln in reader.lines().flatten() {
@@ -329,14 +409,38 @@ fn load_4wave_modern_corpus(
                 && w2.len() >= target_per_wave
                 && w3.len() >= target_per_wave
                 && w4.len() >= target_per_wave
+                && qa_pairs.len() >= 1_000
             {
                 break;
             }
             let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
+            let q = v["title"].as_str().unwrap_or("").trim();
             let ans = v["answer"].as_str().unwrap_or("").trim();
             let cc = ans.chars().count();
             if !(18..=320).contains(&cc) {
                 continue;
+            }
+            if qa_pairs.len() < 1_000
+                && !is_forum_noise(q)
+                && !is_forum_noise(ans)
+                && !mentions_forbidden_eval(q)
+                && !mentions_forbidden_eval(ans)
+                && !hits_leak(ans, leak_set)
+            {
+                let qn = strip_zh(q).chars().count();
+                if (6..=28).contains(&qn) {
+                    if let Some(a_clause) = Hippocampus::split_natural_clauses(ans)
+                        .into_iter()
+                        .find(|c| {
+                            let n = strip_zh(c).chars().count();
+                            (10..=38).contains(&n)
+                        })
+                    {
+                        if seen_qa_a.insert(a_clause.clone()) {
+                            qa_pairs.push((q.to_string(), a_clause));
+                        }
+                    }
+                }
             }
             let cat = v["category"].as_str().unwrap_or("");
             for s in split_sentences(ans).into_iter().take(2) {
@@ -346,36 +450,40 @@ fn load_4wave_modern_corpus(
                 if w1.len() < target_per_wave
                     && (cat.contains("教育") || cat.contains("科学") || cat.contains("文化") || cat.contains("历史") || cat.contains("理工"))
                 {
-                    accept_sent(&s, &mut w1, target_per_wave);
+                    accept_raw(&s, &mut w1, target_per_wave);
                 } else if w2.len() < target_per_wave
                     && (cat.contains("情感") || cat.contains("生活") || cat.contains("社会") || cat.contains("健康"))
                 {
-                    accept_sent(&s, &mut w2, target_per_wave);
+                    accept_raw(&s, &mut w2, target_per_wave);
                 } else if w3.len() < target_per_wave {
-                    accept_sent(&s, &mut w3, target_per_wave);
+                    accept_raw(&s, &mut w3, target_per_wave);
                 } else if w4.len() < target_per_wave {
-                    accept_sent(&s, &mut w4, target_per_wave);
+                    accept_raw(&s, &mut w4, target_per_wave);
                 }
             }
         }
     }
 
     println!(
-        "  [4波干净语料加载完成] Wave1_百科={} | Wave2_对话推理={} | Wave3_步骤常识={} | Wave4_开放问答={} | 总计={}句 (严剔泄漏={}条, 剔除噪声={}条)",
+        "  [4波原始干净语料加载完成] Wave1_百科={} | Wave2_对话推理={} | Wave3_步骤常识={} | Wave4_开放问答={} | 总计={}句 | 海马体表层QA对={} (严剔泄漏={}条, 剔除噪声={}条)",
         w1.len(),
         w2.len(),
         w3.len(),
         w4.len(),
         w1.len() + w2.len() + w3.len() + w4.len(),
+        qa_pairs.len(),
         rejected_leak,
         rejected_noise
     );
-    vec![
-        ("Wave1_百科结构".to_string(), w1),
-        ("Wave2_对话推理".to_string(), w2),
-        ("Wave3_步骤常识".to_string(), w3),
-        ("Wave4_开放问答".to_string(), w4),
-    ]
+    (
+        vec![
+            ("Wave1_百科结构".to_string(), w1),
+            ("Wave2_对话推理".to_string(), w2),
+            ("Wave3_步骤常识".to_string(), w3),
+            ("Wave4_开放问答".to_string(), w4),
+        ],
+        qa_pairs,
+    )
 }
 
 fn train_bridge_chunk(
@@ -447,21 +555,185 @@ fn sample_chunk_anchors(ys_chunk: &[Vec<Vec64>], count: usize, rng: &mut Rng64) 
     out
 }
 
-/// Run the full A-tier formal online streaming training pipeline and return the saved checkpoint path.
-fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) -> PathBuf {
+/// Train downstream `ClampedRelay4096` fused with frozen `shell0` dual-anchor sparse QK weights.
+fn train_clamped_relay_fused(
+    relay: &mut ClampedRelay4096,
+    shell0: &DecoupledBridgeQK64,
+    ys_sents: &[Vec<Vec64>],
+    pool: &[Vec64],
+    rng: &mut Rng64,
+    epochs: usize,
+    lr0: f64,
+) {
+    let n_sents = ys_sents.len();
+    if n_sents == 0 || pool.is_empty() {
+        return;
+    }
+    for ep in 0..epochs {
+        let mut order: Vec<usize> = (0..n_sents).collect();
+        for i in (1..order.len()).rev() {
+            let j = rng.usize_below(i + 1);
+            order.swap(i, j);
+        }
+        let lr = if ep == 0 { lr0 } else { lr0 * 0.65 };
+        for &si in &order {
+            let ys = &ys_sents[si];
+            let n = ys.len();
+            if n < 5 {
+                continue;
+            }
+            for _ in 0..2 {
+                let tgt_m = rng.usize_below(n);
+                let mut src_i = rng.usize_below(n);
+                if src_i == tgt_m {
+                    src_i = (tgt_m + 1) % n;
+                }
+                let ws = ClampedRelay4096::dual_anchor_qk_weights(shell0, ys, src_i, tgt_m, true);
+                let negs: Vec<Vec64> = (0..4)
+                    .map(|_| pool[rng.usize_below(pool.len())])
+                    .collect();
+                let (_loss, grad) = relay.bridge_loss_and_grad(ys, &ws, src_i, tgt_m, &negs);
+                relay.apply_grad(&grad, lr);
+            }
+        }
+    }
+}
+
+/// Run the full V2 pure-CPU online streaming training pipeline.
+/// When `hippo_512_path` + `scope_manifest_path` are supplied, strictly locks V2 reasoning to the
+/// exact corpus mastered by the GPU-trained 512D Transformer Hippocampus (NEVER exceeds scope!).
+fn run_formal_training_a100k(
+    out_dir: &Path,
+    seed: u64,
+    target_per_wave: usize,
+    hippo_512_path: Option<&Path>,
+    scope_manifest_path: Option<&Path>,
+) -> PathBuf {
     let t_total = Instant::now();
     fs::create_dir_all(out_dir).expect("create formal out_dir");
+    let run_id = out_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("run_v2")
+        .to_string();
     println!("\n===============================================================================");
-    println!("  [HermitCrab V2 · 正式纯 CPU 在线流式训练 · Profile A (100k 4波自动切壳)]");
-    println!("  独立输出目录: {}", out_dir.display());
-    println!("  架构铁律: 零旧权重覆写 | 开放词表 | 饱和自动回滚+0-bit冻结 | 纯CPU可复现");
+    println!("  [HermitCrab V2 · 纯 CPU 整机在线流式训练 (HCV2 v2: 锁定海马体范围 + 4096D夹逼 + 零jieba)]");
+    println!("  独立输出目录: {} (per_wave={})", out_dir.display(), target_per_wave);
+    println!("  架构铁律: 零旧权重覆写 | 推理范围不超海马体 | 饱和回滚+0-bit冻结 | 纯CPU可复现");
     println!("===============================================================================");
     let _ = io::stdout().flush();
 
-    let jb = Jieba::new();
-    let (_, _, shiji_leak) = load_shiji_blind_suite(&jb);
-    let waves = load_4wave_modern_corpus(&jb, target_per_wave, &shiji_leak);
+    let (hippo_512_opt, hippo_bert_opt, waves): (
+        Option<Hippocampus512>,
+        Option<HippocampusV2>,
+        Vec<(String, Vec<Vec<String>>)>,
+    ) = if let (Some(hp), Some(sp)) = (hippo_512_path, scope_manifest_path) {
+        let t_hb = Instant::now();
+        let h5 = Hippocampus512::load_hcb5(hp).expect("load HCB5 512D Hippocampus");
+        assert!(h5.verify_frozen_0bit(), "Loaded HCB5 failed 0-bit check");
+        let w = load_locked_scope_manifest(sp);
+        let n_tot: usize = w.iter().map(|(_, s)| s.len()).sum();
+        println!(
+            "\n  [阶段 0/5 · 冷加载 GPU 练稳 512D 海马体 & 锁定范围语料] 耗时={:.2}s | 字表={} | 自举词表={} | 范围句数={} (严格不超纲!)",
+            t_hb.elapsed().as_secs_f64(),
+            h5.char_vocab_size(),
+            h5.bootstrap_vocab_size(),
+            n_tot
+        );
+        let _ = io::stdout().flush();
+        (Some(h5), None, w)
+    } else {
+        let shiji_leak = load_shiji_leak_windows();
+        let (raw_waves, qa_pairs) = load_4wave_raw_modern_corpus(target_per_wave, &shiji_leak);
 
+        let t_hb = Instant::now();
+        println!("\n  [阶段 0/5 · 小 BERT 海马体 HippocampusV2 自主地基 + 虚词三态课 + 表层检索头]");
+        let _ = io::stdout().flush();
+        let mut hb_cfg = HippocampusV2Config::default();
+        hb_cfg.encoder_cfg.seed = seed.wrapping_add(500);
+        let mut hippo_bert = HippocampusV2::new(hb_cfg);
+
+        let mut foundation_sents: Vec<String> = Vec::with_capacity(420);
+        for (_, sents) in &raw_waves {
+            for s in sents.iter().take(100) {
+                foundation_sents.push(s.clone());
+            }
+        }
+        let hb_rep = hippo_bert.train_foundation(&foundation_sents, 3);
+        let extra_boot: Vec<String> = raw_waves
+            .iter()
+            .flat_map(|(_, sents)| sents.iter().take(1_000).cloned())
+            .collect();
+        if let Some(ref mut boot) = hippo_bert.bootstrapper {
+            boot.observe_sentences(&extra_boot);
+        }
+        let curr_path = data_path("function_word_curriculum.tsv");
+        let lessons = load_curriculum_tsv(&curr_path);
+        let fg_rep = if !lessons.is_empty() {
+            Some(hippo_bert.train_function_word_curriculum(&lessons, 40))
+        } else {
+            None
+        };
+        if qa_pairs.len() >= 20 {
+            let train_n = (qa_pairs.len() * 4 / 5).max(16).min(800);
+            hippo_bert.train_surface_recall(&qa_pairs[..train_n], 10, 8e-3, seed + 55);
+            let cal_slice = &qa_pairs[train_n..];
+            let mut unrelated = Vec::new();
+            for i in 0..cal_slice.len().min(120) {
+                let j = (i + 7) % cal_slice.len();
+                if i != j {
+                    unrelated.push((cal_slice[i].0.clone(), cal_slice[j].1.clone()));
+                }
+            }
+            let floor = hippo_bert.calibrate_surface_null_floor(&unrelated, 0.96);
+            hippo_bert.freeze_surface_recall();
+            println!(
+                "    · 表层语义头训完并 0-bit 冻结 | 训练QA={}对 | 零噪声底 null_floor={:.3}",
+                train_n, floor
+            );
+        } else {
+            hippo_bert.freeze_surface_recall();
+        }
+        println!(
+            "  [阶段 0/5 完成] 耗时={:.1}s | 开放字表={} | 自举词表={} | 切分acc={:.3} | 虚词门comb={:.3} | 海马体校验={:#x}",
+            t_hb.elapsed().as_secs_f64(),
+            hb_rep.char_vocab,
+            hb_rep.bootstrap_vocab,
+            hb_rep.cut_boundary_acc,
+            fg_rep.as_ref().map(|r| r.combined_acc).unwrap_or(0.0),
+            hippo_bert.checksum_all()
+        );
+        let _ = io::stdout().flush();
+
+        let t_seg = Instant::now();
+        let seg_tmp = Segmenter::Hippo(&hippo_bert);
+        let cut_waves: Vec<(String, Vec<Vec<String>>)> = raw_waves
+            .into_iter()
+            .map(|(wname, raw_s)| {
+                let cut: Vec<Vec<String>> = raw_s
+                    .par_iter()
+                    .map(|s| seg_tmp.cut_words(s))
+                    .filter(|ws| (5..=24).contains(&ws.len()))
+                    .collect();
+                (wname, cut)
+            })
+            .collect();
+        let n_tot: usize = cut_waves.iter().map(|(_, s)| s.len()).sum();
+        println!(
+            "  [海马体自主并行切词完成] 有效句数={} | 耗时={:.1}s (零外部词典/零jieba)",
+            n_tot,
+            t_seg.elapsed().as_secs_f64()
+        );
+        let _ = io::stdout().flush();
+        (None, Some(hippo_bert), cut_waves)
+    };
+    let seg = if let Some(ref h5) = hippo_512_opt {
+        Segmenter::Hippo512(h5)
+    } else if let Some(ref hb) = hippo_bert_opt {
+        Segmenter::Hippo(hb)
+    } else {
+        unreachable!()
+    };
     let wave_boundaries: Vec<(String, usize)> = waves.iter().map(|(n, s)| (n.clone(), s.len())).collect();
     let total_sents: usize = waves.iter().map(|(_, s)| s.len()).sum();
 
@@ -481,7 +753,7 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
         }
     }
     println!(
-        "  [阶段 1/4 · 开放词表底座训练] 句数={} | 词表={} 词 + {} 字 (零<UNK>)",
+        "\n  [阶段 1/5 · 开放词表底座训练] 句数={} | 词表={} 词 + {} 字 (零<UNK>)",
         total_sents,
         word_conv_role.vocab_size(),
         char_conv_role.vocab_size()
@@ -492,7 +764,7 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     word_conv_role.freeze();
     char_conv_role.freeze();
     println!(
-        "  [阶段 1/4 完成] 耗时={:.1}s | word_ck={:#x} | char_ck={:#x}",
+        "  [阶段 1/5 完成] 耗时={:.1}s | word_ck={:#x} | char_ck={:#x}",
         t_conv.elapsed().as_secs_f64(),
         word_conv_role.checksum(),
         char_conv_role.checksum()
@@ -503,16 +775,20 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     let word_conv_pol = word_conv_role.build_identity_anchored_view(0.85);
     let char_conv_pol = char_conv_role.build_identity_anchored_view(0.85);
 
-    // 2. Streaming 4-Wave `SaturationShellPool` Growth (5,000-sentence chunks, automatic crowding rollback & 0-bit freeze!)
+    // 2. Streaming 4-Wave `SaturationShellPool` Growth (automatic crowding rollback & 0-bit freeze!)
     let t_pool = Instant::now();
-    println!("\n  [阶段 2/4 · 4波流式 SaturationShellPool 自动饱和切壳生长 (chunk=5000句, delta_sat=0.016, max=6壳)]");
+    let chunk_size = (target_per_wave / 5).clamp(500, 5_000);
+    println!(
+        "\n  [阶段 2/5 · 4波流式 SaturationShellPool 自动饱和切壳生长 (chunk={}句, delta_sat=0.016, max=6壳)]",
+        chunk_size
+    );
     let _ = io::stdout().flush();
     let mut shell_pool = SaturationShellPool::new(seed + 100, 0.016, 2, 6);
     let mut rng = Rng64::new(seed + 101);
     let mut ys_sample_for_mu: Vec<Vec<Vec64>> = Vec::with_capacity(400);
+    let mut ys_sample_for_clamp: Vec<Vec<Vec64>> = Vec::with_capacity(4_000);
     let mut global_neg_pool: Vec<Vec64> = Vec::with_capacity(4096);
     let mut chunk_idx = 0usize;
-    let chunk_size = 5_000usize;
 
     for (wi, (wname, sents)) in waves.iter().enumerate() {
         let mut cursor = 0usize;
@@ -536,6 +812,14 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
                 for ys in ys_chunk.iter().take(25) {
                     if ys_sample_for_mu.len() < 400 {
                         ys_sample_for_mu.push(ys.clone());
+                    }
+                }
+            }
+            if ys_sample_for_clamp.len() < 4_000 {
+                let per_chunk = (1_000 / (sents.len() / chunk_size.max(1)).max(1)).max(100);
+                for ys in ys_chunk.iter().take(per_chunk) {
+                    if ys_sample_for_clamp.len() < 4_000 {
+                        ys_sample_for_clamp.push(ys.clone());
                     }
                 }
             }
@@ -592,7 +876,7 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
 
     // 3. Identity-Anchored Polarity Bridge (`pol_bridge`) + Unit-Sphere `SparsePolarityGate`
     let t_pol = Instant::now();
-    println!("\n  [阶段 3/4 · 身份锚定极性桥 (20k混合句) + 单位球 S^63 稀疏ReLU²极性门校准]");
+    println!("\n  [阶段 3/5 · 身份锚定极性桥 + 单位球 S^63 稀疏ReLU²极性门校准]");
     let _ = io::stdout().flush();
     let mut pol_sents: Vec<Vec<Vec64>> = Vec::with_capacity(20_000);
     for (_, sents) in &waves {
@@ -636,7 +920,7 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     ];
     let mut s_imp = [0.0; D];
     for &(c, a, b) in &imp_exemplars {
-        let r = ext0.centered_bridge_vec(c, a, b, |t| seg_zh(&jb, t));
+        let r = ext0.centered_bridge_vec(c, a, b, |t| seg.cut_words(t));
         for d in 0..D {
             s_imp[d] += r[d];
         }
@@ -644,7 +928,7 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     let r_imp_proto = smooth_unit64(&s_imp).0;
     let mut s_bg = [0.0; D];
     for &(c, a, b) in &bg_exemplars {
-        let r = ext0.centered_bridge_vec(c, a, b, |t| seg_zh(&jb, t));
+        let r = ext0.centered_bridge_vec(c, a, b, |t| seg.cut_words(t));
         for d in 0..D {
             s_bg[d] += r[d];
         }
@@ -652,7 +936,6 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     let r_bg_proto = smooth_unit64(&s_bg).0;
 
     // Calibrate unit-sphere `SparsePolarityGate` strictly on 6 basic everyday pairs + 6 unrelated everyday positives
-    // (HOLDING OUT `从未 / 不会 / 并未 / 并没有 / 完全没有 / 绝不 / 毫无` as 100% unseen zero-shot!)
     let pol_pairs = [
         ("房间灯亮着", "房间灯没亮", "房间灯"),
         ("大门是开着的", "大门不是开着的", "大门"),
@@ -671,8 +954,8 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     ];
     let mut pol_pair_feats = Vec::new();
     for &(pos_c, neg_c, ent) in &pol_pairs {
-        let (pt, pp) = segment_preserving_spans(pos_c, &[ent], |t| seg_zh(&jb, t));
-        let (nt, np) = segment_preserving_spans(neg_c, &[ent], |t| seg_zh(&jb, t));
+        let (pt, pp) = segment_preserving_spans(pos_c, &[ent], |t| seg.cut_words(t));
+        let (nt, np) = segment_preserving_spans(neg_c, &[ent], |t| seg.cut_words(t));
         pol_pair_feats.push((
             SparsePolarityGate::extract_features(&word_conv_pol, &char_conv_pol, &pol_bridge, &pt, pp[0]),
             SparsePolarityGate::extract_features(&word_conv_pol, &char_conv_pol, &pol_bridge, &nt, np[0]),
@@ -680,7 +963,7 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     }
     let mut extra_pos_feats = Vec::new();
     for &(pos_c, ent) in &neutral_pos_extras {
-        let (pt, pp) = segment_preserving_spans(pos_c, &[ent], |t| seg_zh(&jb, t));
+        let (pt, pp) = segment_preserving_spans(pos_c, &[ent], |t| seg.cut_words(t));
         extra_pos_feats.push(SparsePolarityGate::extract_features(
             &word_conv_pol,
             &char_conv_pol,
@@ -693,17 +976,45 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     pol_gate.fit_from_minimal_pairs(&pol_pair_feats, &extra_pos_feats, 240, 0.08);
     pol_gate.freeze();
     println!(
-        "  [阶段 3/4 完成] 耗时={:.1}s | pol_bridge={:#x} | pol_gate={:#x}",
+        "  [阶段 3/5 完成] 耗时={:.1}s | pol_bridge={:#x} | pol_gate={:#x}",
         t_pol.elapsed().as_secs_f64(),
         pol_bridge.checksum(),
         pol_gate.checksum()
     );
 
-    // 4. Atomic Bit-Exact `HCV2` Binary Checkpoint Save!
+    // 4. Downstream 4,096D Bilateral Clamped Relay (`ClampedRelay4096`) Fused Training + 0-bit Freeze
+    let t_cr = Instant::now();
+    println!(
+        "\n  [阶段 4/5 · 下游 4,096D 双边夹逼器官 ClampedRelay4096 双锚点融合训练 ({}句) + 0-bit冻结]",
+        ys_sample_for_clamp.len()
+    );
+    let _ = io::stdout().flush();
+    let mut clamped_relay = ClampedRelay4096::default_fused(seed + 1750);
+    let mut cr_rng = Rng64::new(seed + 1751);
+    train_clamped_relay_fused(
+        &mut clamped_relay,
+        &shell_pool.frozen_shells[0],
+        &ys_sample_for_clamp,
+        &global_neg_pool,
+        &mut cr_rng,
+        2,
+        6e-3,
+    );
+    clamped_relay.freeze();
+    println!(
+        "  [阶段 4/5 完成] 耗时={:.1}s | clamped_relay={:#x} | 0-bit={}",
+        t_cr.elapsed().as_secs_f64(),
+        clamped_relay.checksum(),
+        clamped_relay.verify_frozen_0bit()
+    );
+    let _ = io::stdout().flush();
+
+    // 5. Atomic Bit-Exact `HCV2 v2` Binary Checkpoint Save!
+    let profile_label = format!("V2-{}x4", target_per_wave);
     let ckpt = V2FormalCheckpoint {
         version: HCV2_FORMAT_VERSION,
-        run_id: "run_a_100k".to_string(),
-        profile: "A-100k".to_string(),
+        run_id,
+        profile: profile_label,
         seed,
         total_sentences_trained: total_sents,
         wave_boundaries,
@@ -717,15 +1028,17 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
         r_bg_proto,
         logic_rooms: Vec::new(),
         shortcuts: Vec::new(),
+        clamped_relay: Some(clamped_relay),
+        hippo_bert: hippo_bert_opt,
     };
     let audit_before = ckpt.audit_0bit();
     assert!(audit_before.all_ok, "Pre-save 0-bit integrity audit failed!");
 
-    let ckpt_path = out_dir.join("v2_formal_a100k.hcv2");
+    let ckpt_path = out_dir.join("v2_formal_full.hcv2");
     let t_save = Instant::now();
     let bytes = ckpt.save_to_file(&ckpt_path).expect("save formal checkpoint");
     println!(
-        "\n  [阶段 4/4 · 位级无损持久化完成] 文件={} | 大小={:.2} MB | 落盘耗时={:.2}s | 训练总耗时={:.1}s 纯CPU",
+        "\n  [阶段 5/5 · HCV2 v2 位级无损持久化完成] 文件={} | 大小={:.2} MB | 落盘耗时={:.2}s | 训练总耗时={:.1}s 纯CPU",
         ckpt_path.display(),
         (bytes as f64) / (1024.0 * 1024.0),
         t_save.elapsed().as_secs_f64(),
@@ -735,29 +1048,44 @@ fn run_formal_training_a100k(out_dir: &Path, seed: u64, target_per_wave: usize) 
     ckpt_path
 }
 
-/// Cold-load a saved `HCV2` checkpoint from disk and run the complete 5-Dimension Zero-Leak Formal Eval!
-fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
+/// Cold-load a saved `HCV2` checkpoint from disk and run the complete 6-Dimension Zero-Leak Formal Eval!
+fn run_formal_eval(ckpt_path: &Path, report_path: &Path, hippo_512_path: Option<&Path>) {
     let t_eval = Instant::now();
     println!("\n===============================================================================");
-    println!("  [HermitCrab V2 · 冷加载正式盲测评测台账 (5 大零泄漏维度)]");
+    println!("  [HermitCrab V2 · 冷加载正式盲测评测台账 (6 大零泄漏维度)]");
     println!("  加载权重: {}", ckpt_path.display());
     println!("===============================================================================");
     let _ = io::stdout().flush();
 
     let t_load = Instant::now();
     let ckpt = V2FormalCheckpoint::load_from_file(ckpt_path).expect("cold load HCV2 checkpoint");
+    let hippo_512_loaded = hippo_512_path.map(|p| {
+        let h5 = Hippocampus512::load_hcb5(p).expect("load HCB5 512D Hippocampus for eval");
+        assert!(h5.verify_frozen_0bit());
+        h5
+    });
     let audit = ckpt.audit_0bit();
     println!(
-        "  [维度 1 · 0-bit 物理零遗忘审计] 冷加载耗时={:.2}s | 全器官0-bit通过={} | 词表={}词+{}字 | 冻结专长壳={}枚",
+        "  [维度 1 · 0-bit 物理零遗忘审计] 格式=HCV2 v{} | 冷加载耗时={:.2}s | 全器官0-bit通过={} | 词表={}词+{}字 | 冻结专长壳={}枚 | 4096D夹逼={} | 512D海马体={} | 64D海马体={}",
+        ckpt.version,
         t_load.elapsed().as_secs_f64(),
         audit.all_ok,
         ckpt.word_conv_role.vocab_size(),
         ckpt.char_conv_role.vocab_size(),
-        ckpt.role_shells.len()
+        ckpt.role_shells.len(),
+        ckpt.clamped_relay.is_some(),
+        hippo_512_loaded.is_some(),
+        ckpt.hippo_bert.is_some()
     );
     assert!(audit.all_ok, "Cold-loaded checkpoint failed 0-bit integrity audit!");
 
-    let jb = Jieba::new();
+    let seg = if let Some(ref h5) = hippo_512_loaded {
+        Segmenter::Hippo512(h5)
+    } else if let Some(ref hb) = ckpt.hippo_bert {
+        Segmenter::Hippo(hb)
+    } else {
+        Segmenter::LegacyJieba(Jieba::new())
+    };
     let word_conv_pol = ckpt.word_conv_role.build_identity_anchored_view(0.85);
     let char_conv_pol = ckpt.char_conv_role.build_identity_anchored_view(0.85);
 
@@ -765,7 +1093,7 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
     // DIMENSION 2: Unfamiliar `《史记》` 4-Piece Zero-Shot Cross-Era Benchmark
     // ------------------------------------------------------------------------
     println!("\n  ==================== [维度 2 · 陌生《史记》零样本四件套 (零古文训练接触)] ====================");
-    let (all_facts, shiji_eval_sents, _) = load_shiji_blind_suite(&jb);
+    let (all_facts, shiji_eval_sents, _) = load_shiji_blind_suite(&seg);
     let bal_facts: Vec<&FactSent> = all_facts.iter().filter(|f| f.fam != "TITLE_LINK").collect();
 
     // Measure Shiji OOV rate!
@@ -781,18 +1109,20 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
     let shiji_oov_pct = 100.0 * (shiji_toks_oov as f64) / (shiji_toks_tot.max(1) as f64);
 
     // Precompute readouts for all frozen shells on `bal_facts` and `all_facts`
+    // Use `segment_preserving_spans` (matching RK-4) so zero-leak ancient names split into sub-tokens are aligned cleanly!
     let n_shells = ckpt.role_shells.len();
     let mut bal_ro: Vec<Option<Vec<hermitcrab_rs::v2::BridgeReadout>>> = Vec::with_capacity(bal_facts.len());
     for f in &bal_facts {
-        let (Some(sp), Some(op)) = (find_entity_pos(&f.toks, &f.subj), find_entity_pos(&f.toks, &f.obj)) else {
+        let (toks, pos) = segment_preserving_spans(&f.raw, &[&f.subj, &f.obj], |t| seg.cut_words(t));
+        let (Some(sp), Some(op)) = (pos[0], pos[1]) else {
             bal_ro.push(None);
             continue;
         };
-        if sp == op {
+        if sp == op || toks.len() < 3 {
             bal_ro.push(None);
             continue;
         }
-        let ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &f.toks);
+        let ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &toks);
         let ros = ckpt
             .role_shells
             .iter()
@@ -803,15 +1133,16 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
 
     let mut all_ro: Vec<Option<Vec<hermitcrab_rs::v2::BridgeReadout>>> = Vec::with_capacity(all_facts.len());
     for f in &all_facts {
-        let (Some(sp), Some(op)) = (find_entity_pos(&f.toks, &f.subj), find_entity_pos(&f.toks, &f.obj)) else {
+        let (toks, pos) = segment_preserving_spans(&f.raw, &[&f.subj, &f.obj], |t| seg.cut_words(t));
+        let (Some(sp), Some(op)) = (pos[0], pos[1]) else {
             all_ro.push(None);
             continue;
         };
-        if sp == op {
+        if sp == op || toks.len() < 3 {
             all_ro.push(None);
             continue;
         }
-        let ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &f.toks);
+        let ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &toks);
         let ros = ckpt
             .role_shells
             .iter()
@@ -840,7 +1171,7 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
         .iter()
         .map(|&(tn, sa, as_, ao, sb, bs, bo, sc, cs, co)| {
             let ext = |sent: &str, se: &str, oe: &str| -> Vec<hermitcrab_rs::v2::BridgeReadout> {
-                let (toks, pos) = segment_preserving_spans(sent, &[se, oe], |t| seg_zh(&jb, t));
+                let (toks, pos) = segment_preserving_spans(sent, &[se, oe], |t| seg.cut_words(t));
                 let sp = pos[0].unwrap_or(0);
                 let op = pos[1].unwrap_or(toks.len().saturating_sub(1));
                 let ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &toks);
@@ -1038,6 +1369,68 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
     let top1_sc = eval_routing("★ Top-1 ΔProgress 早停", None, 0.0);
     let adapt_sc = eval_routing("★ 查询稀疏自适应路由", None, 0.06);
 
+    // Optional Dimension 2B: ClampedRelay4096 Margin-Routed Fusion on Shiji RK-3
+    let clamped_rk3_pct: Option<f64> = if let Some(ref cr) = ckpt.clamped_relay {
+        let mut cr_hit = 0usize;
+        let mut fused_hit = 0usize;
+        let mut cr_won = 0usize;
+        let mut tot = 0usize;
+        for (ys, m_pos, anchor_i, cands) in &rk3_items {
+            let ones = vec![1.0; ys.len()];
+            let best_sh = (0..n_shells)
+                .max_by(|&a, &b| {
+                    let sa = -ckpt.role_shells[a].slot_error(ys, *m_pos);
+                    let sb = -ckpt.role_shells[b].slot_error(ys, *m_pos);
+                    sa.total_cmp(&sb)
+                })
+                .unwrap_or(0);
+            let (us, ue) = ckpt.role_shells[best_sh].predict_slot_and_bridge(ys, &ones, *m_pos, Some(*anchor_i));
+            let main_sc: Vec<f64> = (0..4)
+                .map(|c| cos64(&us, &cands[c]) + 0.5 * cos64(&ue, &cands[c]))
+                .collect();
+
+            let tw = ClampedRelay4096::dual_anchor_qk_weights(
+                &ckpt.role_shells[0],
+                ys,
+                *anchor_i,
+                *m_pos,
+                true,
+            );
+            let ro_c = cr.extract_gated_bridge_and_crystallize(ys, &tw, *anchor_i, *m_pos, 0.35);
+            let cr_sc: Vec<f64> = (0..4).map(|c| cos64(&ro_c.u_eq, &cands[c])).collect();
+
+            let margin_of = |xs: &[f64]| -> (usize, f64) {
+                let mut idx: Vec<usize> = (0..xs.len()).collect();
+                idx.sort_by(|&a, &b| xs[b].total_cmp(&xs[a]));
+                (idx[0], xs[idx[0]] - xs[idx[1]])
+            };
+            let (m_best, m_mar) = margin_of(&main_sc);
+            let (c_best, c_mar) = margin_of(&cr_sc);
+            let f_best = if c_mar > m_mar * 1.15 {
+                cr_won += 1;
+                c_best
+            } else {
+                m_best
+            };
+            if c_best == 0 {
+                cr_hit += 1;
+            }
+            if f_best == 0 {
+                fused_hit += 1;
+            }
+            tot += 1;
+        }
+        let cp = 100.0 * (cr_hit as f64) / (tot.max(1) as f64);
+        let fp = 100.0 * (fused_hit as f64) / (tot.max(1) as f64);
+        println!(
+            "    · ★ 4096D夹逼单头/自适应融合 | RK-3 单头={:5.1}% ({}/{}) | Margin融合={:5.1}% ({}/{}, 夹逼主导={}题)",
+            cp, cr_hit, tot, fp, fused_hit, tot, cr_won
+        );
+        Some(fp)
+    } else {
+        None
+    };
+
     // ------------------------------------------------------------------------
     // DIMENSION 3: Zero-Concept-List 5-Domain Natural-Language Multi-Hop Logic QA!
     // ------------------------------------------------------------------------
@@ -1141,7 +1534,7 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
     let (mut l_tp, mut l_fn, mut l_fp, mut l_tn) = (0usize, 0usize, 0usize, 0usize);
     for (di, dom) in logic_domains.iter().enumerate() {
         let raw_list: Vec<&str> = dom.sentences.iter().map(|x| x.0).collect();
-        let (auto_c, edge_reps) = extractor.extract_edges_from_raw_sentences(&raw_list, |t| seg_zh(&jb, t));
+        let (auto_c, edge_reps) = extractor.extract_edges_from_raw_sentences(&raw_list, |t| seg.cut_words(t));
         let mut accepted = Vec::new();
         let (mut d_tp, mut d_fp, mut d_tn) = (0, 0, 0);
         for &(raw_s, gt) in &dom.sentences {
@@ -1209,8 +1602,8 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
             println!("    ✕ [{}] 概念未自动匹配!", item.label);
             continue;
         };
-        let (pt, pp) = segment_preserving_spans(item.premise_sent, &[pc.as_str()], |t| seg_zh(&jb, t));
-        let (qt, qp) = segment_preserving_spans(item.query_sent, &[qc.as_str()], |t| seg_zh(&jb, t));
+        let (pt, pp) = segment_preserving_spans(item.premise_sent, &[pc.as_str()], |t| seg.cut_words(t));
+        let (qt, qp) = segment_preserving_spans(item.query_sent, &[qc.as_str()], |t| seg.cut_words(t));
         let pf = SparsePolarityGate::extract_features(&word_conv_pol, &char_conv_pol, &ckpt.pol_bridge, &pt, pp[0]);
         let qf = SparsePolarityGate::extract_features(&word_conv_pol, &char_conv_pol, &ckpt.pol_bridge, &qt, qp[0]);
         let pe = ckpt.pol_gate.negation_energy(&pf).2;
@@ -1262,7 +1655,7 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
     println!("\n  ==================== [维度 4 · 临时 128×128 草稿板 + beam=3 正式底座跨界迁移] ====================");
     let alpha = 0.35;
     let extract_sig = |clause: &str, a: &str, b: &str| -> Vec64 {
-        extractor.centered_bridge_vec(clause, a, b, |t| seg_zh(&jb, t))
+        extractor.centered_bridge_vec(clause, a, b, |t| seg.cut_words(t))
     };
     let anc_edges = vec![
         ScratchEdge::from_bridge_sig(0, 1, extract_sig("刘邦任命韩信担任三军统帅", "刘邦", "韩信"), alpha, false),
@@ -1348,7 +1741,7 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
     // ------------------------------------------------------------------------
     // DIMENSION 5: Held-Out Modern Validation (`CMRC2018 dev` & `C3 dev`) OOV Coverage + JSON Ledger
     // ------------------------------------------------------------------------
-    let (mut val_toks, mut val_oov) = (0usize, 0usize);
+    let mut val_short_sents: Vec<String> = Vec::new();
     for &(rel, split_name) in &[
         ("chinese_open/qg_datasets/cmrc2018_qa.jsonl", "validation"),
         ("chinese_open/qg_datasets/c3_reasoning_qa.jsonl", "validation"),
@@ -1362,13 +1755,31 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
                 }
                 let txt = v["context"].as_str().unwrap_or("").trim();
                 if !txt.is_empty() && seen_ctx.insert(txt.to_string()) {
-                    for w in seg_zh(&jb, txt) {
-                        val_toks += 1;
-                        if ckpt.word_conv_role.token_id(&w).is_none() {
-                            val_oov += 1;
+                    for s in split_sentences(txt) {
+                        if s.chars().count() <= 45 {
+                            val_short_sents.push(s);
+                            if val_short_sents.len() >= 1_200 {
+                                break;
+                            }
                         }
                     }
+                    if val_short_sents.len() >= 1_200 {
+                        break;
+                    }
                 }
+            }
+        }
+    }
+    let val_tok_lists: Vec<Vec<String>> = val_short_sents
+        .par_iter()
+        .map(|s| seg.cut_words(s))
+        .collect();
+    let (mut val_toks, mut val_oov) = (0usize, 0usize);
+    for ws in &val_tok_lists {
+        for w in ws {
+            val_toks += 1;
+            if ckpt.word_conv_role.token_id(w).is_none() {
+                val_oov += 1;
             }
         }
     }
@@ -1382,16 +1793,108 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
         t_eval.elapsed().as_secs_f64()
     );
 
+    // ------------------------------------------------------------------------
+    // DIMENSION 6: Unified Live `HermitCrabV2::from_checkpoint` End-to-End Closed-Loop Audit
+    // ------------------------------------------------------------------------
+    println!("\n  ==================== [维度 6 · 整机 HermitCrabV2::from_checkpoint 端到端闭环实战体检] ====================");
+    let mut live = HermitCrabV2::from_checkpoint(ckpt.clone());
+    if let Some(h5) = hippo_512_loaded {
+        live.attach_hippo_512(h5);
+    }
+    // Feed 40 unseen real `baike_qa_valid` entries + hold out 20 unmemorized mystery traps
+    let mut valid_baike: Vec<(String, String)> = Vec::new();
+    let mut seen_va = FxHashSet::default();
+    if let Ok(f) = File::open(data_path("chinese_open/baike_qa2019/baike_qa_valid.json")) {
+        for ln in BufReader::new(f).lines().flatten() {
+            if valid_baike.len() >= 60 {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&ln) else { continue };
+            let q = v["title"].as_str().unwrap_or("").trim();
+            let a_full = v["answer"].as_str().unwrap_or("").trim();
+            let qn = strip_zh(q).chars().count();
+            if !(6..=26).contains(&qn) || is_forum_noise(q) || is_forum_noise(a_full) {
+                continue;
+            }
+            if let Some(a) = Hippocampus::split_natural_clauses(a_full).into_iter().find(|c| {
+                let n = strip_zh(c).chars().count();
+                (10..=36).contains(&n)
+            }) {
+                if seen_va.insert(a.clone()) {
+                    valid_baike.push((q.to_string(), a));
+                }
+            }
+        }
+    }
+    let mem_n = valid_baike.len().min(40);
+    for (idx, (_, a)) in valid_baike.iter().take(mem_n).enumerate() {
+        live.learn_paragraph(100 + idx, a, None);
+    }
+    let mut baike_hit = 0usize;
+    for (q, a) in valid_baike.iter().take(mem_n) {
+        let out = live.answer_question(q, 3);
+        if out.kind == QaResolutionKind::HippocampusVerbatim && out.answer == *a {
+            baike_hit += 1;
+        }
+    }
+    let trap_slice = if valid_baike.len() > mem_n {
+        &valid_baike[mem_n..]
+    } else {
+        &[]
+    };
+    let mut trap_abstain = 0usize;
+    for (q, _) in trap_slice {
+        let out = live.answer_question(q, 3);
+        if out.kind == QaResolutionKind::AbstainedEmpty {
+            trap_abstain += 1;
+        }
+    }
+
+    // Role-reversal trap check
+    live.learn_paragraph(200, "刘邦封韩信为齐王。周宁封林青为队长。", None);
+    let swap1 = live.answer_question("韩信封刘邦为齐王", 3);
+    let swap2 = live.answer_question("林青封周宁为队长", 3);
+    let swap_ok = usize::from(swap1.kind == QaResolutionKind::OrderConflictRejected)
+        + usize::from(swap2.kind == QaResolutionKind::OrderConflictRejected);
+
+    // Cross-paragraph backward `q_gap` recovery via live `learn_paragraph` + `answer_question`
+    live.learn_paragraph(300, "上周小李在高原徒步时出现高海拔缺氧。", None);
+    live.learn_paragraph(301, "昨天天气不错，小李在公园散步并买了两本书。", None);
+    if let Some((_, med_room)) = built_rooms.get(2) {
+        live.logic_rooms.push(("临床医疗诊断网".to_string(), med_room.clone()));
+    }
+    let gap_out = live.answer_question("患者出现呼吸困难，但没有肺部炎症，也没有严重过敏水肿。", 3);
+    let gap_ok = gap_out.kind == QaResolutionKind::GapRecoveredFromHippocampus
+        && gap_out
+            .gap_recovery
+            .as_ref()
+            .map(|r| r.concept_name.contains("海拔缺氧"))
+            .unwrap_or(false);
+
+    println!(
+        "  ★ [整机闭环体检] BaikeQA未见记忆召回={}/{} | 未记悬案诚实拒答∅={}/{} | 换位冲突拦截={}/2 | 跨段q_gap伏笔回捞={} ({})",
+        baike_hit,
+        mem_n,
+        trap_abstain,
+        trap_slice.len(),
+        swap_ok,
+        gap_ok,
+        gap_out.answer
+    );
+
     // Write structured formal JSON ledger
     let report = json!({
         "run_id": ckpt.run_id,
         "profile": ckpt.profile,
+        "hcv2_version": ckpt.version,
         "seed": ckpt.seed,
         "total_sentences_trained": ckpt.total_sentences_trained,
         "wave_boundaries": ckpt.wave_boundaries,
         "vocab_words": ckpt.word_conv_role.vocab_size(),
         "vocab_chars": ckpt.char_conv_role.vocab_size(),
         "frozen_shells": ckpt.role_shells.len(),
+        "has_clamped_relay": ckpt.clamped_relay.is_some(),
+        "has_hippo_bert": ckpt.hippo_bert.is_some(),
         "audit_0bit_all_ok": audit.all_ok,
         "shiji_zeroshot": {
             "oov_pct": shiji_oov_pct,
@@ -1400,6 +1903,7 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
             })).collect::<Vec<_>>(),
             "top1_progress": { "rk1b": top1_sc.0, "rk2": top1_sc.1, "rk3": top1_sc.2, "rk4": top1_sc.3, "avg_shells": top1_sc.4 },
             "adaptive_sparse": { "rk1b": adapt_sc.0, "rk2": adapt_sc.1, "rk3": adapt_sc.2, "rk4": adapt_sc.3, "avg_shells": adapt_sc.4 },
+            "clamped_margin_fused_rk3": clamped_rk3_pct,
         },
         "zero_concept_5domain_logic": {
             "edges_tp": l_tp, "edges_fn": l_fn, "distractors_tn": l_tn, "distractors_fp": l_fp,
@@ -1413,6 +1917,15 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path) {
             "cross_eq_cos": true_cross_cos,
             "macs": out_mod.total_macs,
             "live_scratch_after": out_mod.live_scratch_floats_after,
+        },
+        "live_closed_loop_audit": {
+            "baike_verbatim_hit": baike_hit,
+            "baike_verbatim_tot": mem_n,
+            "mystery_abstain_ok": trap_abstain,
+            "mystery_abstain_tot": trap_slice.len(),
+            "order_conflict_ok": swap_ok,
+            "order_conflict_tot": 2,
+            "cross_paragraph_gap_recovery_ok": gap_ok,
         },
         "modern_val_oov_pct": modern_val_oov_pct,
     });
@@ -1433,10 +1946,12 @@ fn main() {
             let mut out_dir = workspace_root()
                 .join("checkpoints")
                 .join("v2_formal")
-                .join("run_a_100k");
+                .join("run_v2_smoke");
             let mut eval_only: Option<PathBuf> = None;
-            let mut seed = 20261220u64;
-            let mut per_wave = 25_000usize;
+            let mut hippo_512: Option<PathBuf> = None;
+            let mut scope_corpus: Option<PathBuf> = None;
+            let mut seed = 20261221u64;
+            let mut per_wave = 2_500usize;
 
             let mut i = 1usize;
             while i < args.len() {
@@ -1447,6 +1962,14 @@ fn main() {
                     }
                     "--eval-only" if i + 1 < args.len() => {
                         eval_only = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--hippo-512" if i + 1 < args.len() => {
+                        hippo_512 = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--scope-corpus" if i + 1 < args.len() => {
+                        scope_corpus = Some(PathBuf::from(&args[i + 1]));
                         i += 2;
                     }
                     "--seed" if i + 1 < args.len() => {
@@ -1466,10 +1989,16 @@ fn main() {
             let ckpt_path = if let Some(p) = eval_only {
                 p
             } else {
-                run_formal_training_a100k(&out_dir, seed, per_wave)
+                run_formal_training_a100k(
+                    &out_dir,
+                    seed,
+                    per_wave,
+                    hippo_512.as_deref(),
+                    scope_corpus.as_deref(),
+                )
             };
             let report_path = out_dir.join("eval_report.json");
-            run_formal_eval(&ckpt_path, &report_path);
+            run_formal_eval(&ckpt_path, &report_path, hippo_512.as_deref());
         })
         .expect("spawn 32MB worker thread");
     handle.join().expect("v2 formal worker panicked");

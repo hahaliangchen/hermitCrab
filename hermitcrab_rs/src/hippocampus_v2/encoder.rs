@@ -1463,3 +1463,226 @@ fn adam_mlp(
     adam_linear(&mut head.fc1, &g.dfc1, &mut a.fc1, lr, wd, clip_scale, bc1, bc2);
     adam_linear(&mut head.fc2, &g.dfc2, &mut a.fc2, lr, wd, clip_scale, bc1, bc2);
 }
+
+impl Linear {
+    fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        use crate::hippocampus_v2::bin_io::*;
+        write_u64(w, self.in_dim as u64)?;
+        write_u64(w, self.out_dim as u64)?;
+        write_f64_slice(w, &self.w)?;
+        write_f64_slice(w, &self.b)
+    }
+
+    fn read_binary<R: std::io::Read>(r: &mut R) -> Result<Self, String> {
+        use crate::hippocampus_v2::bin_io::*;
+        let in_dim = read_u64(r)? as usize;
+        let out_dim = read_u64(r)? as usize;
+        let w = read_f64_vec(r, out_dim * in_dim)?;
+        let b = read_f64_vec(r, out_dim)?;
+        Ok(Self {
+            in_dim,
+            out_dim,
+            w,
+            b,
+        })
+    }
+
+    fn mix_checksum(&self, h: &mut u64) {
+        for &v in self.w.iter().chain(self.b.iter()) {
+            *h = h.rotate_left(7) ^ v.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+}
+
+impl MlpHead {
+    fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        self.fc1.write_binary(w)?;
+        self.fc2.write_binary(w)
+    }
+
+    fn read_binary<R: std::io::Read>(r: &mut R) -> Result<Self, String> {
+        let fc1 = Linear::read_binary(r)?;
+        let fc2 = Linear::read_binary(r)?;
+        Ok(Self { fc1, fc2 })
+    }
+
+    fn mix_checksum(&self, h: &mut u64) {
+        self.fc1.mix_checksum(h);
+        self.fc2.mix_checksum(h);
+    }
+}
+
+impl BertHippocampusEncoder {
+    /// Bit-exact deterministic checksum over all encoder weights & open char embeddings.
+    pub fn checksum(&self) -> u64 {
+        let mut h = 0x736F_6D65_7073_6575u64;
+        let mut chars: Vec<(u32, [f64; D_MODEL])> =
+            self.char_emb.iter().map(|(&c, &v)| (c as u32, v)).collect();
+        chars.sort_by_key(|x| x.0);
+        for (cu, emb) in chars {
+            h = h.rotate_left(5) ^ (cu as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            for v in emb {
+                h = h.rotate_left(7) ^ v.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+        }
+        for layer in &self.layers {
+            for &v in &layer.norm1_g {
+                h = h.rotate_left(7) ^ v.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            layer.wq.mix_checksum(&mut h);
+            layer.wk.mix_checksum(&mut h);
+            layer.wv.mix_checksum(&mut h);
+            layer.wo.mix_checksum(&mut h);
+            for row in &layer.rel_bias {
+                for &v in row {
+                    h = h.rotate_left(7) ^ v.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                }
+            }
+            for &v in &layer.norm2_g {
+                h = h.rotate_left(7) ^ v.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            layer.ffn1.mix_checksum(&mut h);
+            layer.ffn2.mix_checksum(&mut h);
+        }
+        for &v in &self.final_norm_g {
+            h = h.rotate_left(7) ^ v.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        self.cut_head.mix_checksum(&mut h);
+        self.swap_head.mix_checksum(&mut h);
+        h
+    }
+
+    pub(crate) fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        use crate::hippocampus_v2::bin_io::*;
+        write_u64(w, self.cfg.num_layers as u64)?;
+        let mode_b: u8 = match self.cfg.attn_mode {
+            AttentionMode::SparseReLuSq => 0,
+            AttentionMode::Softmax => 1,
+        };
+        write_u8(w, mode_b)?;
+        write_u64(w, self.cfg.seed)?;
+        write_f64(w, self.cfg.lr)?;
+        write_f64(w, self.cfg.weight_decay)?;
+        write_f64(w, self.cfg.grad_clip)?;
+        write_u64(w, self.step as u64)?;
+
+        let mut chars: Vec<(u32, &[f64; D_MODEL])> =
+            self.char_emb.iter().map(|(&c, v)| (c as u32, v)).collect();
+        chars.sort_by_key(|x| x.0);
+        write_u64(w, chars.len() as u64)?;
+        for (cu, emb) in chars {
+            write_u32(w, cu)?;
+            write_f64_slice(w, emb)?;
+        }
+
+        write_u64(w, self.layers.len() as u64)?;
+        for layer in &self.layers {
+            write_f64_slice(w, &layer.norm1_g)?;
+            layer.wq.write_binary(w)?;
+            layer.wk.write_binary(w)?;
+            layer.wv.write_binary(w)?;
+            layer.wo.write_binary(w)?;
+            for row in &layer.rel_bias {
+                write_f64_slice(w, row)?;
+            }
+            write_f64_slice(w, &layer.norm2_g)?;
+            layer.ffn1.write_binary(w)?;
+            layer.ffn2.write_binary(w)?;
+        }
+
+        write_f64_slice(w, &self.final_norm_g)?;
+        self.cut_head.write_binary(w)?;
+        self.swap_head.write_binary(w)
+    }
+
+    pub(crate) fn read_binary<R: std::io::Read>(r: &mut R) -> Result<Self, String> {
+        use crate::hippocampus_v2::bin_io::*;
+        let num_layers = read_u64(r)? as usize;
+        let attn_mode = match read_u8(r)? {
+            0 => AttentionMode::SparseReLuSq,
+            1 => AttentionMode::Softmax,
+            m => return Err(format!("Unknown AttentionMode byte: {}", m)),
+        };
+        let seed = read_u64(r)?;
+        let lr = read_f64(r)?;
+        let weight_decay = read_f64(r)?;
+        let grad_clip = read_f64(r)?;
+        let step = read_u64(r)? as usize;
+
+        let char_n = read_u64(r)? as usize;
+        let mut char_emb = FxHashMap::default();
+        char_emb.reserve(char_n);
+        for _ in 0..char_n {
+            let cu = read_u32(r)?;
+            let ch = char::from_u32(cu)
+                .ok_or_else(|| format!("Invalid char code in encoder: {}", cu))?;
+            let mut emb = [0.0; D_MODEL];
+            read_f64_slice(r, &mut emb)?;
+            char_emb.insert(ch, emb);
+        }
+
+        let layer_n = read_u64(r)? as usize;
+        let mut layers = Vec::with_capacity(layer_n);
+        let mut layer_adam = Vec::with_capacity(layer_n);
+        for _ in 0..layer_n {
+            let mut norm1_g = [0.0; D_MODEL];
+            read_f64_slice(r, &mut norm1_g)?;
+            let wq = Linear::read_binary(r)?;
+            let wk = Linear::read_binary(r)?;
+            let wv = Linear::read_binary(r)?;
+            let wo = Linear::read_binary(r)?;
+            let mut rel_bias = [[0.0; REL_BUCKETS]; NUM_HEADS];
+            for row in &mut rel_bias {
+                read_f64_slice(r, row)?;
+            }
+            let mut norm2_g = [0.0; D_MODEL];
+            read_f64_slice(r, &mut norm2_g)?;
+            let ffn1 = Linear::read_binary(r)?;
+            let ffn2 = Linear::read_binary(r)?;
+            let layer = EncoderLayer {
+                norm1_g,
+                wq,
+                wk,
+                wv,
+                wo,
+                rel_bias,
+                norm2_g,
+                ffn1,
+                ffn2,
+            };
+            layer_adam.push(layer.new_adam());
+            layers.push(layer);
+        }
+
+        let mut final_norm_g = [0.0; D_MODEL];
+        read_f64_slice(r, &mut final_norm_g)?;
+        let cut_head = MlpHead::read_binary(r)?;
+        let swap_head = MlpHead::read_binary(r)?;
+        let cut_adam = cut_head.new_adam();
+        let swap_adam = swap_head.new_adam();
+
+        Ok(Self {
+            cfg: EncoderConfig {
+                num_layers,
+                attn_mode,
+                seed,
+                lr,
+                weight_decay,
+                grad_clip,
+            },
+            rng: Rng::new(seed.wrapping_add(step as u64)),
+            char_emb,
+            layers,
+            final_norm_g,
+            cut_head,
+            swap_head,
+            step,
+            char_adam: FxHashMap::default(),
+            layer_adam,
+            final_norm_m: [0.0; D_MODEL],
+            final_norm_v: [0.0; D_MODEL],
+            cut_adam,
+            swap_adam,
+        })
+    }
+}

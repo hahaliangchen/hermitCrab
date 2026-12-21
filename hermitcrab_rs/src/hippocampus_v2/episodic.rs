@@ -412,6 +412,53 @@ impl SparseEpisodicBank {
                 });
             }
         }
+
+        // 兜底：若分词边界在换位前后微调导致 token 数差 1，仍以严格 100% 同字袋（非标点字符多重集相等且序列不同）拦截角色反转！
+        if conflicts.is_empty() {
+            let q_chars: Vec<char> = q_content.iter().flat_map(|s| s.chars()).collect();
+            if q_chars.len() >= 4 {
+                let mut q_sorted = q_chars.clone();
+                q_sorted.sort_unstable();
+                let mut exact_char_match = false;
+                let mut bag_hits: Vec<&EpisodicEntry> = Vec::new();
+                for entry in &self.entries {
+                    let e_chars: Vec<char> =
+                        entry.content_tokens.iter().flat_map(|s| s.chars()).collect();
+                    if e_chars.len() != q_chars.len() {
+                        continue;
+                    }
+                    if e_chars == q_chars {
+                        exact_char_match = true;
+                        break;
+                    }
+                    let mut e_sorted = e_chars;
+                    e_sorted.sort_unstable();
+                    if e_sorted == q_sorted {
+                        bag_hits.push(entry);
+                    }
+                }
+                if !exact_char_match {
+                    for entry in bag_hits {
+                        let e_chars: Vec<char> =
+                            entry.content_tokens.iter().flat_map(|s| s.chars()).collect();
+                        let mut first_diff = (String::new(), String::new());
+                        for (qc, ec) in q_chars.iter().zip(e_chars.iter()) {
+                            if qc != ec {
+                                first_diff = (qc.to_string(), ec.to_string());
+                                break;
+                            }
+                        }
+                        conflicts.push(EpisodicOrderConflict {
+                            memory_id: entry.id,
+                            memory_text: entry.raw_text.clone(),
+                            reversed_pair: first_diff,
+                            shared_tokens: q_chars.len(),
+                        });
+                    }
+                }
+            }
+        }
+
         conflicts
     }
 
@@ -1168,4 +1215,50 @@ fn sentence_matches_skeleton(tokens: &[String], parts: &[SkeletonPart]) -> bool 
         }
     }
     true
+}
+
+impl SparseEpisodicBank {
+    pub(crate) fn write_binary<W: std::io::Write>(&self, w: &mut W) -> Result<(), String> {
+        use crate::hippocampus_v2::bin_io::*;
+        write_u64(w, self.entries.len() as u64)?;
+        for (idx, e) in self.entries.iter().enumerate() {
+            write_str(w, &e.raw_text)?;
+            write_u64(w, e.tokens.len() as u64)?;
+            for tok in &e.tokens {
+                write_str(w, tok)?;
+            }
+            match self.surface_keys.get(idx).and_then(|o| o.as_ref()) {
+                Some(k) => {
+                    write_u8(w, 1)?;
+                    write_f64_slice(w, k)?;
+                }
+                None => write_u8(w, 0)?,
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_binary<R: std::io::Read>(r: &mut R) -> Result<Self, String> {
+        use crate::hippocampus_v2::bin_io::*;
+        let n = read_u64(r)? as usize;
+        let mut bank = SparseEpisodicBank::new();
+        for _ in 0..n {
+            let raw_text = read_str(r)?;
+            let tn = read_u64(r)? as usize;
+            let mut tokens = Vec::with_capacity(tn);
+            for _ in 0..tn {
+                tokens.push(read_str(r)?);
+            }
+            let id = bank.memorize(&raw_text, tokens);
+            if read_u8(r)? == 1 {
+                let mut key = [0.0; 64];
+                read_f64_slice(r, &mut key)?;
+                bank.set_surface_key(id, key);
+            }
+        }
+        if !bank.is_empty() {
+            bank.rebuild_skeletons();
+        }
+        Ok(bank)
+    }
 }

@@ -51,7 +51,8 @@ use hermitcrab_rs::v2::math64::{
 use hermitcrab_rs::v2::{
     intersect_proj, negate_proj, union_proj, ClampedRelay4096, ClampedRelayConfig,
     ClausePolarityFeatures, DecoupledBridgeQK64, DualTrackNarrativeTracker, HermitCrabV2,
-    HierarchicalFoldingEngine, Hippocampus, InnerAlgebra8, InverseFamily, MultiRoomProblem,
+    HierarchicalFoldingEngine, Hippocampus, HippocampusV2, HippocampusV2Config, InnerAlgebra8,
+    InverseFamily, MultiRoomProblem,
     OuterBlockPool, ProjectorLogicRoom, SaturationShellPool, ScratchEdge, SparsePolarityGate,
     Spotlight64, TwoLayerCausalEngine, V2FormalCheckpoint, WholeSentenceConverter,
     BRIDGE_REL_BUCKETS, HCV2_FORMAT_VERSION,
@@ -1445,6 +1446,21 @@ fn v2_acc11_bit_exact_persistence_save_and_cold_reload() {
         11006,
     );
 
+    let mut cr = ClampedRelay4096::default_fused(11008);
+    cr.freeze();
+    let mut hb_cfg = HippocampusV2Config::default();
+    hb_cfg.encoder_cfg.seed = 11009;
+    let mut hb = HippocampusV2::new(hb_cfg);
+    hb.train_foundation(
+        &[
+            "刘邦封韩信为齐王。".to_string(),
+            "刘邦封彭越为梁王。".to_string(),
+            "萧何推荐韩信为大将。".to_string(),
+        ],
+        2,
+    );
+    hb.freeze_surface_recall();
+
     let mut rng = Rng64::new(11007);
     let ckpt = V2FormalCheckpoint {
         version: HCV2_FORMAT_VERSION,
@@ -1463,6 +1479,8 @@ fn v2_acc11_bit_exact_persistence_save_and_cold_reload() {
         r_bg_proto: rng.unit_vec64(),
         logic_rooms: vec![("天气房".to_string(), rm)],
         shortcuts: Vec::new(),
+        clamped_relay: Some(cr),
+        hippo_bert: Some(hb),
     };
     let before = ckpt.audit_0bit();
     assert!(before.all_ok);
@@ -1474,14 +1492,16 @@ fn v2_acc11_bit_exact_persistence_save_and_cold_reload() {
 
     let after = loaded.audit_0bit();
     println!(
-        "  落盘体积={:.1} KB | 冷加载0-bit全过={} | 词底座={:#x}=={:#x} | 壳数={} ({:#x}=={:#x})",
+        "  落盘体积={:.1} KB | 冷加载0-bit全过={} | 词底座={:#x}=={:#x} | 壳数={} ({:#x}=={:#x}) | 夹逼={:?} | 海马体={:?}",
         (bytes as f64) / 1024.0,
         after.all_ok,
         before.word_conv_ck,
         after.word_conv_ck,
         after.shell_cks.len(),
         before.shell_cks[0],
-        after.shell_cks[0]
+        after.shell_cks[0],
+        after.clamped_relay_ck,
+        after.hippo_bert_ck
     );
     assert!(after.all_ok);
     assert_eq!(before.word_conv_ck, after.word_conv_ck);
@@ -1490,6 +1510,20 @@ fn v2_acc11_bit_exact_persistence_save_and_cold_reload() {
     assert_eq!(before.pol_bridge_ck, after.pol_bridge_ck);
     assert_eq!(before.pol_gate_ck, after.pol_gate_ck);
     assert_eq!(before.room_cks, after.room_cks);
+    assert_eq!(before.clamped_relay_ck, after.clamped_relay_ck);
+    assert_eq!(before.hippo_bert_ck, after.hippo_bert_ck);
+
+    // Boot a live HermitCrabV2 directly from the cold-loaded HCV2 v2 checkpoint & verify unified QA!
+    let live = HermitCrabV2::from_checkpoint(loaded);
+    let q_ok = live.answer_question("刘邦封韩信为齐王", 3);
+    assert_eq!(q_ok.kind, hermitcrab_rs::v2::QaResolutionKind::HippocampusVerbatim);
+    let q_swap = live.answer_question("韩信封刘邦为齐王", 3);
+    assert_eq!(q_swap.kind, hermitcrab_rs::v2::QaResolutionKind::OrderConflictRejected);
+    let q_logic = live.answer_question("如果出现暴雨，是否会地湿？", 3);
+    assert_eq!(q_logic.kind, hermitcrab_rs::v2::QaResolutionKind::LogicMultiHopVerified);
+    assert!(q_logic.trace.logic_violation.unwrap_or(1.0) < 0.08);
+    let q_abs = live.answer_question("火星探测器今天发回了什么照片？", 3);
+    assert_eq!(q_abs.kind, hermitcrab_rs::v2::QaResolutionKind::AbstainedEmpty);
 }
 
 #[test]

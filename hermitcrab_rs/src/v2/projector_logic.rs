@@ -1031,9 +1031,10 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
             sent_neural_op.push(nop);
         }
 
-        // Pass 1: Collect candidate contiguous non-glue token spans (1..=3 tokens, 2..=6 chars) containing >=1 rare stem.
-        // Note: allow moderate-freq modifiers/stems (`bf < mod_cap`, e.g. `银行` in `银行抽贷`, `空` in `空指针异常`,
-        // `服务` in `服务中断`) ONLY when paired with a domain-rare stem and NOT a neural bridge operator!
+        // Pass 1: Collect candidate contiguous non-glue token spans (1..=5 tokens, 2..=6 chars) containing >=1 rare stem.
+        // Strictly forbids leading/trailing boundary tokens from being neural relational operators or general glue
+        // (prevents leading causal verbs like `导致/致/引发` from gluing onto effect concepts while still allowing
+        // 4–5 fine-grained tokens to form complete 4–6 char compounds like `资金链断裂 / 高海拔缺氧 / 逾期交货`!).
         let mut span_sent_sets: FxHashMap<String, FxHashSet<usize>> = FxHashMap::default();
         let mut span_tokens_repr: FxHashMap<String, Vec<String>> = FxHashMap::default();
 
@@ -1041,7 +1042,12 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         for (si, toks) in sent_toks.iter().enumerate() {
             let n = toks.len();
             for l in 0..n {
-                for r in l..(l + 3).min(n) {
+                let mut acc_chars = 0usize;
+                for r in l..(l + 5).min(n) {
+                    acc_chars += toks[r].chars().count();
+                    if acc_chars > 6 {
+                        break;
+                    }
                     let mut ok_boundary = true;
                     let mut has_rare = false;
                     for k in l..=r {
@@ -1049,11 +1055,13 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                         if sent_is_rare[si][k] {
                             has_rare = true;
                         }
-                        // Single-token candidate must not be general glue or a neural bridge operator;
-                        // multi-token compound allows moderate stems (`bf < mod_cap`) without neighbor-blurred
-                        // QK masking (leading bridge verbs like `招致` are stripped cleanly by Pass 2b!).
                         if l == r {
                             if sent_is_glue[si][k] || sent_neural_op[si][k] {
+                                ok_boundary = false;
+                                break;
+                            }
+                        } else if k == l || k == r {
+                            if sent_neural_op[si][k] || bf >= mod_cap {
                                 ok_boundary = false;
                                 break;
                             }
@@ -1065,11 +1073,10 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                     if !ok_boundary || !has_rare {
                         continue;
                     }
-                    let joined: String = toks[l..=r].concat();
-                    let ch_len = joined.chars().count();
-                    if !(2..=6).contains(&ch_len) {
+                    if !(2..=6).contains(&acc_chars) {
                         continue;
                     }
+                    let joined: String = toks[l..=r].concat();
                     span_sent_sets.entry(joined.clone()).or_default().insert(si);
                     span_tokens_repr
                         .entry(joined)
@@ -1106,11 +1113,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         for sp in &recurring {
             let mut cur_sp = sp.clone();
             if let Some(tvec) = span_tokens_repr.get(sp) {
-                if tvec.len() >= 2
-                    && cur_sp.chars().count() >= 5
-                    && tvec[0].chars().count() >= 2
-                    && tvec[1].chars().count() >= 2
-                {
+                if tvec.len() >= 2 && cur_sp.chars().count() >= 5 {
                     let trimmed: String = tvec[1..].concat();
                     if trimmed.chars().count() >= 3 {
                         let mut gain_sum = 0.0;
@@ -1177,7 +1180,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                 }
                 let mut r = l;
                 let mut acc_chars = toks[l].chars().count();
-                while r + 1 < n && sent_is_rare[si][r + 1] && (r + 1 - l) < 3 {
+                while r + 1 < n && sent_is_rare[si][r + 1] && (r + 1 - l) < 5 {
                     let next_chars = toks[r + 1].chars().count();
                     if acc_chars + next_chars > 6 {
                         break;

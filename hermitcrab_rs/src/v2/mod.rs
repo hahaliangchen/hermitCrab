@@ -42,6 +42,7 @@ pub use bridge_qk::{
     TokenLooStats, BRIDGE_REL_BUCKETS,
 };
 pub use crate::hippocampus_v2::{
+    bert512::Hippocampus512,
     episodic::{EpisodicOrderConflict, RealizeRequest, RealizeResult, RealizeSource},
     function_gate::WordRoleClass,
     HippocampusV2, HippocampusV2Config, MaterialBriefing, MaterialRecallSource, ReadOutput,
@@ -61,7 +62,8 @@ pub use inner_algebra::{InnerAlgebra8, InverseFamily, Spotlight64};
 pub use math64::{Mat8, Rng64, Vec64, D, S};
 pub use outer_blocks::{EventCompressor64, MultiCauseJudge64, OuterBlockPool, StreamIngestReport};
 pub use persistence::{
-    CheckpointIntegrityAudit, V2FormalCheckpoint, HCV2_FORMAT_VERSION, HCV2_MAGIC,
+    CheckpointIntegrityAudit, V2FormalCheckpoint, HCV2_FORMAT_VERSION, HCV2_FORMAT_VERSION_V1,
+    HCV2_MAGIC,
 };
 pub use projector_logic::{
     build_projector, compatible_volume, convert_clause_hybrid_v2, crystallize_proj,
@@ -105,18 +107,88 @@ pub struct VerifiedGapRecovery {
     pub realized: RealizeResult,
 }
 
+/// Summary returned by [`HermitCrabV2::learn_paragraph`] during online streaming learning.
+#[derive(Clone, Debug)]
+pub struct LearnParagraphReport {
+    pub paragraph_id: usize,
+    pub clauses_seen: usize,
+    pub new_clauses_memorized: usize,
+    pub duplicate_clauses_skipped: usize,
+    pub extracted_causal_edges: Vec<(String, String)>,
+    pub created_logic_room: Option<(String, Vec<String>)>,
+}
+
+/// Honest resolution category for [`HermitCrabV2::answer_question`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QaResolutionKind {
+    /// Mini-BERT Hippocampus caught a same-bag reversed-order conflict (`A封B` vs `B封A`).
+    OrderConflictRejected,
+    /// Verified by an `8×8` Subspace Projector Logic Room (implies / contrapositive / fallacy / contradiction).
+    LogicMultiHopVerified,
+    /// Missing premise recovered via backward `Π_gap -> q_gap` on distance-agnostic `Z_0` into Hippocampus.
+    GapRecoveredFromHippocampus,
+    /// Verbatim source material recalled directly by Hippocampus (exact sparse IDF and/or private surface key).
+    HippocampusVerbatim,
+    /// No organ cleared the verification floor — honest abstention (`∅`).
+    AbstainedEmpty,
+}
+
+/// Per-organ diagnostic trace attached to every [`UnifiedQaOutcome`] so real-world failures expose
+/// exactly which organ fired, abstained, or hit its capacity ceiling.
+#[derive(Clone, Debug)]
+pub struct QaDiagnosticTrace {
+    pub tokens: Vec<String>,
+    pub token_roles: Vec<WordRoleClass>,
+    pub query_fluency_energy: f64,
+    pub hippo_hits: usize,
+    pub hippo_top_source: Option<MaterialRecallSource>,
+    pub hippo_top_idf: f64,
+    pub hippo_top_surface_sim: f64,
+    pub hippo_null_floor: f64,
+    pub order_conflict_count: usize,
+    pub matched_logic_room: Option<String>,
+    pub matched_concepts: Vec<(String, bool)>,
+    pub logic_violation: Option<f64>,
+    pub logic_compat_vol: Option<f64>,
+    pub logic_counterexamples: Vec<String>,
+    pub gap_recovery_score: Option<f64>,
+    pub latency_us: u128,
+}
+
+/// Unified end-to-end QA result from [`HermitCrabV2::answer_question`].
+#[derive(Clone, Debug)]
+pub struct UnifiedQaOutcome {
+    pub kind: QaResolutionKind,
+    /// Primary natural-language response (verbatim evidence, realized recovery, logic verdict, or `∅`).
+    pub answer: String,
+    /// Supporting verbatim source hits from Hippocampus (never overwritten).
+    pub material_hits: Vec<VerifiedMaterialHit>,
+    /// Optional backward gap-recovery record when `GapRecoveredFromHippocampus` triggered.
+    pub gap_recovery: Option<VerifiedGapRecovery>,
+    /// Detailed per-organ diagnostic trace.
+    pub trace: QaDiagnosticTrace,
+}
+
 /// Unified top-level HermitCrab V2 system container bundling the Mini-BERT Base Hippocampus
-/// (`hippo_bert`), Legacy Timeline Ledger (`hippo`), Entry Whole-Sentence Converter,
-/// Outer `64×64` Frozen Specialist Pool, Decoupled Bridge Shell Pool, Ephemeral 4,096D
-/// Clamped Relay (`clamped_relay`), Inner `8×8` Algebra, Multi-Level Hierarchical Folding Engine,
-/// Independent `8×8` Subspace Projector Logic Rooms, Zero-Dilution `SparsePolarityGate`,
-/// and Fast/Slow Ephemeral `(8K)×(8K)` Scratchpad Solver (`beam=3`).
+/// (`hippo_bert`), Legacy Timeline Ledger (`hippo`), Entry Whole-Sentence Converters (`converter` +
+/// `char_converter`), Outer `64×64` Frozen Specialist Pool, Decoupled Bridge Shell Pool, Ephemeral
+/// 4,096D Clamped Relay (`clamped_relay`), Inner `8×8` Algebra, Multi-Level Hierarchical Folding
+/// Engine, Independent `8×8` Subspace Projector Logic Rooms, Identity-Anchored Polarity Bridge +
+/// Zero-Dilution `SparsePolarityGate`, and Fast/Slow Ephemeral `(8K)×(8K)` Scratchpad Solver (`beam=3`).
 pub struct HermitCrabV2 {
     pub hippo: Hippocampus,
     pub hippo_bert: HippocampusV2,
+    /// Optional GPU-trained 512D × 4-Layer Standard Transformer Hippocampus (`HCB5`, `0-bit` frozen).
+    /// When attached, takes priority over the lightweight 64D `hippo_bert` for all read/recall/seg ops.
+    pub hippo_512: Option<Hippocampus512>,
     pub converter: WholeSentenceConverter,
+    pub char_converter: WholeSentenceConverter,
     pub outer_pool: OuterBlockPool,
     pub bridge_pool: SaturationShellPool,
+    pub role_shell_mu: Vec<Vec64>,
+    pub pol_bridge: Option<Box<DecoupledBridgeQK64>>,
+    pub r_imp_proto: Vec64,
+    pub r_bg_proto: Vec64,
     pub clamped_relay: ClampedRelay4096,
     pub inner_algebra: InnerAlgebra8,
     pub folding: HierarchicalFoldingEngine,
@@ -133,9 +205,15 @@ impl HermitCrabV2 {
         Self {
             hippo: Hippocampus::new(),
             hippo_bert: HippocampusV2::new(hb_cfg),
+            hippo_512: None,
             converter: WholeSentenceConverter::new(seed),
+            char_converter: WholeSentenceConverter::new(seed.wrapping_add(1)),
             outer_pool: OuterBlockPool::new(0.22, 0.95, 0.25, seed + 1000),
             bridge_pool: SaturationShellPool::new(seed + 1500, 0.018, 3, 4),
+            role_shell_mu: Vec::new(),
+            pol_bridge: None,
+            r_imp_proto: [0.0; D],
+            r_bg_proto: [0.0; D],
             clamped_relay: ClampedRelay4096::default_fused(seed + 1750),
             inner_algebra: InnerAlgebra8::new(rel_names, self_name, seed + 2000),
             folding: HierarchicalFoldingEngine::new(0.35, 0.35, 0.35),
@@ -143,6 +221,481 @@ impl HermitCrabV2 {
             polarity_gate: SparsePolarityGate::new(seed + 2500),
             dual_speed_solver: DualSpeedAlgebraicSolver::new(),
             spotlight: Spotlight64::new(),
+        }
+    }
+
+    /// Boot a live [`HermitCrabV2`] engine directly from a cold-loaded [`V2FormalCheckpoint`]
+    /// (supports both `HCV2 v1` and `HCV2 v2` files, keeping every frozen organ `0-bit` intact).
+    pub fn from_checkpoint(ckpt: V2FormalCheckpoint) -> Self {
+        let seed = ckpt.seed;
+        let mut engine = Self::new(&["己", "引发", "排除"], "己", seed);
+        engine.converter = ckpt.word_conv_role;
+        engine.char_converter = ckpt.char_conv_role;
+        engine.bridge_pool.frozen_shells = ckpt.role_shells;
+        engine.role_shell_mu = ckpt.role_shell_mu;
+        engine.pol_bridge = Some(ckpt.pol_bridge);
+        engine.polarity_gate = ckpt.pol_gate;
+        engine.r_imp_proto = ckpt.r_imp_proto;
+        engine.r_bg_proto = ckpt.r_bg_proto;
+        engine.logic_rooms = ckpt.logic_rooms;
+        engine.dual_speed_solver.shortcuts = ckpt.shortcuts;
+        if let Some(cr) = ckpt.clamped_relay {
+            engine.clamped_relay = cr;
+        }
+        if let Some(hb) = ckpt.hippo_bert {
+            // Mirror memorized verbatim entries into the lightweight episode ledger (paragraph 0)
+            for (idx, e) in hb.episodic.entries().iter().enumerate() {
+                let _ = engine.hippo.ingest_words(idx, &e.tokens);
+            }
+            engine.hippo_bert = hb;
+        }
+        engine
+    }
+
+    /// Snapshot the current live [`HermitCrabV2`] engine into a bit-exact `HCV2 v2` checkpoint.
+    /// Requires at least one frozen bridge shell and a calibrated polarity bridge.
+    pub fn to_checkpoint(
+        &self,
+        run_id: &str,
+        profile: &str,
+        seed: u64,
+        total_sentences_trained: usize,
+        wave_boundaries: Vec<(String, usize)>,
+    ) -> Result<V2FormalCheckpoint, String> {
+        let pol_bridge = self
+            .pol_bridge
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "Cannot export V2FormalCheckpoint without pol_bridge".to_string())?;
+        Ok(V2FormalCheckpoint {
+            version: HCV2_FORMAT_VERSION,
+            run_id: run_id.to_string(),
+            profile: profile.to_string(),
+            seed,
+            total_sentences_trained,
+            wave_boundaries,
+            word_conv_role: self.converter.clone(),
+            char_conv_role: self.char_converter.clone(),
+            role_shells: self.bridge_pool.frozen_shells.clone(),
+            role_shell_mu: self.role_shell_mu.clone(),
+            pol_bridge,
+            pol_gate: self.polarity_gate.clone(),
+            r_imp_proto: self.r_imp_proto,
+            r_bg_proto: self.r_bg_proto,
+            logic_rooms: self.logic_rooms.clone(),
+            shortcuts: self.dual_speed_solver.shortcuts.clone(),
+            clamped_relay: Some(self.clamped_relay.clone()),
+            hippo_bert: Some(self.hippo_bert.clone()),
+        })
+    }
+
+    /// Attach a GPU-trained 512D × 4-Layer Transformer Hippocampus (`HCB5`) to this live engine.
+    pub fn attach_hippo_512(&mut self, hb512: Hippocampus512) {
+        self.hippo_512 = Some(hb512);
+    }
+
+    /// Cold-load and attach a `HCB5` 512D Hippocampus binary file directly from disk.
+    pub fn load_hippo_512<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), String> {
+        let hb512 = Hippocampus512::load_hcb5(path)?;
+        self.hippo_512 = Some(hb512);
+        Ok(())
+    }
+
+    /// Segment a Chinese clause using the active Hippocampus (`Hippocampus512` if attached, else
+    /// 64D `HippocampusV2`) open vocabulary (strips pure punctuation tokens; ZERO `jieba`!).
+    pub fn segment_open_words(&self, text: &str) -> Vec<String> {
+        let (toks, _) = if let Some(ref h5) = self.hippo_512 {
+            h5.segment_text(text.trim())
+        } else {
+            self.hippo_bert.segment_text(text.trim())
+        };
+        toks.into_iter()
+            .filter(|t| {
+                !t.is_empty()
+                    && !t.chars().all(|c| {
+                        crate::hippocampus_v2::bootstrap_seg::is_boundary_punct(c)
+                    })
+            })
+            .collect()
+    }
+
+    /// Unified online streaming learning entrypoint for a raw natural-language paragraph:
+    /// 1. Splits natural clauses and memorizes each verbatim into `hippo_bert` (`0%` forgetting)
+    ///    and the deduplicated timeline ledger `hippo` (`1× == 10,000×`).
+    /// 2. If a frozen bridge shell + causal prototypes are available and the paragraph has `>= 2`
+    ///    clauses (or an explicit `room_name`), runs zero-concept-list [`UnsupervisedCausalExtractor`]
+    ///    using `hippo_bert` open segmentation and grows a new `0-bit`-frozen `8×8`
+    ///    [`ProjectorLogicRoom`] whenever valid causal edges emerge (never touching older rooms!).
+    pub fn learn_paragraph(
+        &mut self,
+        paragraph_id: usize,
+        raw_text: &str,
+        room_name: Option<&str>,
+    ) -> LearnParagraphReport {
+        let clauses = Hippocampus::split_natural_clauses(raw_text);
+        let mut new_cnt = 0usize;
+        let mut dup_cnt = 0usize;
+        let mut clean_clauses = Vec::new();
+
+        for clause in clauses {
+            let trimmed = clause.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            clean_clauses.push(trimmed.to_string());
+            let words: Vec<String> = if let Some(ref mut h5) = self.hippo_512 {
+                let ep_id = h5.memorize_new_sentence(trimmed);
+                h5.episodic
+                    .entry(ep_id)
+                    .map(|e| e.content_tokens.clone())
+                    .unwrap_or_default()
+            } else {
+                let ep_id = self.hippo_bert.memorize_new_sentence(trimmed);
+                self.hippo_bert
+                    .episodic
+                    .entry(ep_id)
+                    .map(|e| e.content_tokens.clone())
+                    .unwrap_or_else(|| self.segment_open_words(trimmed))
+            };
+            let outcome = self.hippo.ingest_words(paragraph_id, &words);
+            if outcome.is_new_for_reasoning {
+                new_cnt += 1;
+                if !self.converter.is_frozen() {
+                    let _ = self.converter.encode_strings_mut(&outcome.words);
+                }
+            } else {
+                dup_cnt += 1;
+            }
+        }
+
+        let mut extracted_causal_edges = Vec::new();
+        let mut created_logic_room = None;
+        let imp_norm2: f64 = self.r_imp_proto.iter().map(|v| v * v).sum();
+        if !self.bridge_pool.frozen_shells.is_empty()
+            && !self.role_shell_mu.is_empty()
+            && imp_norm2 > 1e-6
+            && (clean_clauses.len() >= 2 || room_name.is_some())
+        {
+            let extractor = UnsupervisedCausalExtractor {
+                word_conv_role: &self.converter,
+                char_conv: &self.char_converter,
+                bridge_role: &self.bridge_pool.frozen_shells[0],
+                mu_sem: self.role_shell_mu[0],
+                r_imp_proto: self.r_imp_proto,
+                r_bg_proto: self.r_bg_proto,
+            };
+            let refs: Vec<&str> = clean_clauses.iter().map(|s| s.as_str()).collect();
+            let (_cands, reps) =
+                extractor.extract_edges_from_raw_sentences(&refs, |t| self.segment_open_words(t));
+            for rep in reps {
+                if rep.accepted {
+                    extracted_causal_edges.push((rep.src, rep.dst));
+                }
+            }
+            if !extracted_causal_edges.is_empty() {
+                let rname = room_name
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("auto_room_p{}_{}", paragraph_id, self.logic_rooms.len()));
+                let seed = 0x51A7_0000u64 ^ ((self.logic_rooms.len() as u64 + 1) * 0x9E37_79B9);
+                let idx = self.add_projector_logic_room(&rname, &extracted_causal_edges, seed);
+                let concepts = self.logic_rooms[idx].1.concepts.clone();
+                created_logic_room = Some((rname, concepts));
+            }
+        }
+
+        LearnParagraphReport {
+            paragraph_id,
+            clauses_seen: clean_clauses.len(),
+            new_clauses_memorized: new_cnt,
+            duplicate_clauses_skipped: dup_cnt,
+            extracted_causal_edges,
+            created_logic_room,
+        }
+    }
+
+    /// Evaluate the learned polarity of `concept` within its containing natural sub-clause of `text`
+    /// using `SparsePolarityGate` (ZERO hardcoded negation words!). Defaults to `true` (positive)
+    /// if `pol_bridge` has not yet been calibrated.
+    fn judge_concept_polarity_in_text(&self, text: &str, concept: &str) -> bool {
+        let Some(ref pb) = self.pol_bridge else {
+            return true;
+        };
+        let sub_clause = Hippocampus::split_natural_clauses(text)
+            .into_iter()
+            .find(|c| c.contains(concept))
+            .unwrap_or_else(|| text.to_string());
+        let word_pol = self.converter.build_identity_anchored_view(0.85);
+        let char_pol = self.char_converter.build_identity_anchored_view(0.85);
+        let (toks, pos) = segment_preserving_spans(&sub_clause, &[concept], |t| {
+            self.segment_open_words(t)
+        });
+        let Some(cp) = pos.first().and_then(|&o| o) else {
+            return true;
+        };
+        if cp >= toks.len() {
+            return true;
+        }
+        let feats = SparsePolarityGate::extract_features(&word_pol, &char_pol, pb, &toks, Some(cp));
+        self.polarity_gate.negation_energy(&feats).2 < 0.08
+    }
+
+    /// Find non-overlapping concept occurrences from `room.concepts` inside `query`, ordered by byte
+    /// offset (longest match first at overlapping spans; zero hardcoded rules).
+    fn match_room_concepts_in_query(room: &ProjectorLogicRoom, query: &str) -> Vec<(usize, String)> {
+        let mut ordered: Vec<&String> = room.concepts.iter().collect();
+        ordered.sort_by(|a, b| b.len().cmp(&a.len()));
+        let mut occupied = vec![false; query.len()];
+        let mut hits: Vec<(usize, String)> = Vec::new();
+        for c in ordered {
+            if c.is_empty() {
+                continue;
+            }
+            if let Some(pos) = query.find(c.as_str()) {
+                let end = pos + c.len();
+                if !occupied[pos..end].iter().any(|&b| b) {
+                    for b in &mut occupied[pos..end] {
+                        *b = true;
+                    }
+                    hits.push((pos, c.clone()));
+                }
+            }
+        }
+        hits.sort_by_key(|x| x.0);
+        hits
+    }
+
+    /// Unified end-to-end closed-loop QA entrypoint coordinating Hippocampus + Logic Rooms +
+    /// Distance-Agnostic Backward `q_gap` Recovery:
+    /// 1. Reads query via `hippo_bert` and retrieves verbatim/surface materials (`recall_and_verify_qa`).
+    /// 2. **Role-reversal trap defense**: if Hippocampus detects a same-bag order conflict (`A封B` vs
+    ///    `B封A`) without an exact-order match, immediately flags `OrderConflictRejected`.
+    /// 3. **Logic room & backward `q_gap` recovery**: scans registered `8×8` `ProjectorLogicRoom`s:
+    ///    - If 1 positive observation + `>=1` ruled-out negative concept(s) (via `SparsePolarityGate`):
+    ///      triggers `recover_logic_gap_via_hippo_bert` (`Π_gap -> q_gap -> distance-agnostic Z_0`)!
+    ///    - If `>=2` concepts in the same room: verifies `Π_a -> Π_b` (including zero-shot contrapositive
+    ///      `I - Π`), checks contradiction `compatible_volume`, and extracts pure matrix-subtraction
+    ///      counterexamples when implication fails.
+    /// 4. **Verbatim Hippocampus fast path**: if Hippocampus cleared its null floor, returns the
+    ///    intact verbatim memory (`HippocampusVerbatim`).
+    /// 5. Otherwise abstains honestly (`AbstainedEmpty`, `∅`).
+    pub fn answer_question(&self, query: &str, top_k: usize) -> UnifiedQaOutcome {
+        let t0 = std::time::Instant::now();
+        let trimmed = query.trim();
+        let read = if let Some(ref h5) = self.hippo_512 {
+            h5.read_sentence(trimmed)
+        } else {
+            self.hippo_bert.read_sentence(trimmed)
+        };
+        let material_hits = self.recall_and_verify_qa(trimmed, top_k.max(1));
+
+        let top_hit = material_hits.first();
+        let order_conflict_count: usize = material_hits
+            .iter()
+            .map(|h| h.order_conflicts.len())
+            .sum();
+
+        let mut trace = QaDiagnosticTrace {
+            tokens: read.tokens.clone(),
+            token_roles: read.token_roles.clone(),
+            query_fluency_energy: read.fluency_energy,
+            hippo_hits: material_hits.len(),
+            hippo_top_source: top_hit.map(|h| h.recall_source),
+            hippo_top_idf: top_hit.map(|h| h.verbatim_idf).unwrap_or(0.0),
+            hippo_top_surface_sim: top_hit.map(|h| h.surface_sim).unwrap_or(0.0),
+            hippo_null_floor: self
+                .hippo_512
+                .as_ref()
+                .map(|h5| h5.surface_null_floor)
+                .unwrap_or_else(|| self.hippo_bert.surface_null_floor()),
+            order_conflict_count,
+            matched_logic_room: None,
+            matched_concepts: Vec::new(),
+            logic_violation: None,
+            logic_compat_vol: None,
+            logic_counterexamples: Vec::new(),
+            gap_recovery_score: None,
+            latency_us: 0,
+        };
+
+        // 1. Order-reversal conflict defense (e.g. `韩信封刘邦` vs memorized `刘邦封韩信为齐王`)
+        if let Some(hit) = top_hit {
+            if hit.order_conflict_detected && !hit.exact_order_match {
+                let conflict_desc = hit
+                    .order_conflicts
+                    .first()
+                    .map(|c| {
+                        format!(
+                            "角色换位冲突（{}/{} 顺序与已记事实相反）：「{}」",
+                            c.reversed_pair.0, c.reversed_pair.1, c.memory_text
+                        )
+                    })
+                    .unwrap_or_else(|| format!("顺序冲突：「{}」", hit.verbatim_text));
+                trace.latency_us = t0.elapsed().as_micros();
+                return UnifiedQaOutcome {
+                    kind: QaResolutionKind::OrderConflictRejected,
+                    answer: conflict_desc,
+                    material_hits,
+                    gap_recovery: None,
+                    trace,
+                };
+            }
+        }
+
+        // 2. Logic Room Multi-Hop / Contrapositive / Counterexample / Backward `q_gap` Recovery
+        let mut best_room_match: Option<(usize, Vec<(usize, String)>)> = None;
+        for (ri, (_, room)) in self.logic_rooms.iter().enumerate() {
+            let hits = Self::match_room_concepts_in_query(room, trimmed);
+            if hits.len() >= 2
+                && best_room_match
+                    .as_ref()
+                    .map(|(_, prev)| hits.len() > prev.len())
+                    .unwrap_or(true)
+            {
+                best_room_match = Some((ri, hits));
+            }
+        }
+
+        if let Some((ri, matched)) = best_room_match {
+            let (ref rname, ref room) = self.logic_rooms[ri];
+            trace.matched_logic_room = Some(rname.clone());
+            let mut polar_matched: Vec<(String, bool)> = Vec::with_capacity(matched.len());
+            for (_, cname) in &matched {
+                let is_pos = self.judge_concept_polarity_in_text(trimmed, cname);
+                polar_matched.push((cname.clone(), is_pos));
+            }
+            trace.matched_concepts = polar_matched.clone();
+
+            // 2A. Observation + Ruled-out cause(s) -> Backward `q_gap` recovery from Hippocampus!
+            let pos_concepts: Vec<&str> = polar_matched
+                .iter()
+                .filter(|(_, p)| *p)
+                .map(|(c, _)| c.as_str())
+                .collect();
+            let neg_concepts: Vec<&str> = polar_matched
+                .iter()
+                .filter(|(_, p)| !*p)
+                .map(|(c, _)| c.as_str())
+                .collect();
+
+            if pos_concepts.len() == 1 && !neg_concepts.is_empty() {
+                let obs = pos_concepts[0];
+                let current_pid = self
+                    .hippo
+                    .episodes()
+                    .last()
+                    .map(|e| e.paragraph_id)
+                    .unwrap_or(0);
+                if let Some(rec) =
+                    self.recover_logic_gap_via_hippo_bert(ri, obs, &neg_concepts, current_pid)
+                {
+                    trace.logic_violation = Some(rec.logic_violation);
+                    trace.gap_recovery_score = Some(rec.score);
+                    trace.latency_us = t0.elapsed().as_micros();
+                    let answer = format!(
+                        "{}（回捞证据：{} | 概念={} | viol={:.4}）",
+                        rec.realized.sentence, rec.verbatim_evidence, rec.concept_name, rec.logic_violation
+                    );
+                    return UnifiedQaOutcome {
+                        kind: QaResolutionKind::GapRecoveredFromHippocampus,
+                        answer,
+                        material_hits,
+                        gap_recovery: Some(rec),
+                        trace,
+                    };
+                }
+            }
+
+            // 2B. Direct 2-concept Projector Logic Room verification (`Π_a -> Π_b`, contrapositive, counterexample)
+            let (ref ca, pa) = polar_matched[0];
+            let (ref cb, pb) = polar_matched[polar_matched.len() - 1];
+            if let (Some(raw_a), Some(raw_b)) = (room.proj(ca), room.proj(cb)) {
+                let pi_a = if pa { raw_a } else { negate_proj(&raw_a) };
+                let pi_b = if pb { raw_b } else { negate_proj(&raw_b) };
+                let viol = implies_violation(&pi_a, &pi_b);
+                let compat = compatible_volume(&pi_a, &pi_b);
+                trace.logic_violation = Some(viol);
+                trace.logic_compat_vol = Some(compat);
+                let ces: Vec<String> = if pa && pb && viol >= 0.08 {
+                    room.find_counterexamples(ca, cb)
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                trace.logic_counterexamples = ces.clone();
+
+                let lbl = |c: &str, p: bool| {
+                    if p {
+                        c.to_string()
+                    } else {
+                        format!("¬{}", c)
+                    }
+                };
+                let verdict = if viol < 0.08 {
+                    format!(
+                        "成立：{} ⇒ {}（逻辑房「{}」，viol={:.4}）",
+                        lbl(ca, pa),
+                        lbl(cb, pb),
+                        rname,
+                        viol
+                    )
+                } else if compat < 0.08 {
+                    format!(
+                        "矛盾：{} 与 {} 不可共存（逻辑房「{}」，compat={:.4}）",
+                        lbl(ca, pa),
+                        lbl(cb, pb),
+                        rname,
+                        compat
+                    )
+                } else if !ces.is_empty() {
+                    format!(
+                        "不必然成立：{} ⇏ {}（viol={:.4}，矩阵反例：{}）",
+                        lbl(ca, pa),
+                        lbl(cb, pb),
+                        viol,
+                        ces.join("、")
+                    )
+                } else {
+                    format!(
+                        "相容但无必然蕴含：{} 与 {}（viol={:.4}, compat={:.4}）",
+                        lbl(ca, pa),
+                        lbl(cb, pb),
+                        viol,
+                        compat
+                    )
+                };
+                trace.latency_us = t0.elapsed().as_micros();
+                return UnifiedQaOutcome {
+                    kind: QaResolutionKind::LogicMultiHopVerified,
+                    answer: verdict,
+                    material_hits,
+                    gap_recovery: None,
+                    trace,
+                };
+            }
+        }
+
+        // 3. Verbatim / Surface Hippocampus Recall (never distorts memorized source text!)
+        if let Some(hit) = top_hit {
+            trace.latency_us = t0.elapsed().as_micros();
+            return UnifiedQaOutcome {
+                kind: QaResolutionKind::HippocampusVerbatim,
+                answer: hit.verbatim_text.clone(),
+                material_hits,
+                gap_recovery: None,
+                trace,
+            };
+        }
+
+        // 4. Honest Abstention (`∅`)
+        trace.latency_us = t0.elapsed().as_micros();
+        UnifiedQaOutcome {
+            kind: QaResolutionKind::AbstainedEmpty,
+            answer: "∅（未在海马体或逻辑房中查到充分闭环证据，拒绝编造）".to_string(),
+            material_hits,
+            gap_recovery: None,
+            trace,
         }
     }
 
@@ -154,13 +707,24 @@ impl HermitCrabV2 {
         paragraph_id: usize,
         raw_text: &str,
     ) -> (usize, Vec<usize>) {
-        let ep_id = self.hippo_bert.memorize_new_sentence(raw_text);
-        let words = self
-            .hippo_bert
-            .episodic
-            .entry(ep_id)
-            .map(|e| e.tokens.clone())
-            .unwrap_or_default();
+        let (ep_id, words) = if let Some(ref mut h5) = self.hippo_512 {
+            let id = h5.memorize_new_sentence(raw_text);
+            let ws = h5
+                .episodic
+                .entry(id)
+                .map(|e| e.tokens.clone())
+                .unwrap_or_default();
+            (id, ws)
+        } else {
+            let id = self.hippo_bert.memorize_new_sentence(raw_text);
+            let ws = self
+                .hippo_bert
+                .episodic
+                .entry(id)
+                .map(|e| e.tokens.clone())
+                .unwrap_or_default();
+            (id, ws)
+        };
         let outcome = self.hippo.ingest_words(paragraph_id, &words);
         let enc = if outcome.is_new_for_reasoning {
             self.converter.encode_strings_mut(&outcome.words)
@@ -170,17 +734,15 @@ impl HermitCrabV2 {
         (ep_id, enc)
     }
 
-    /// Hippocampus-first QA retrieval & reasoning verification:
-    /// 1. Mini-BERT Hippocampus (`hippo_bert`) retrieves verbatim source materials via BOTH exact
-    ///    un-diluted sparse IDF AND private Mini-BERT surface semantics (catches zero-overlap queries
-    ///    without any hardcoded `y + 0.85 * x_raw` patch!).
-    /// 2. Preserves every verbatim source text intact (NEVER distorts or overwrites original facts!).
-    /// 3. Attaches Mini-BERT order-conflict (`EpisodicOrderConflict`) and fluency (`SwapHead`) flags
-    ///    so role-reversals (`韩信封刘邦` vs `刘邦封韩信`) are explicitly caught!
-    /// 4. Returns empty (`∅`) when neither exact cues nor Mini-BERT surface recall clear the null floor.
     pub fn recall_and_verify_qa(&self, query: &str, top_k: usize) -> Vec<VerifiedMaterialHit> {
-        let read = self.hippo_bert.read_sentence(query);
-        let materials = self.hippo_bert.recall_materials(query, top_k);
+        let (read, materials) = if let Some(ref h5) = self.hippo_512 {
+            (h5.read_sentence(query), h5.recall_materials(query, top_k))
+        } else {
+            (
+                self.hippo_bert.read_sentence(query),
+                self.hippo_bert.recall_materials(query, top_k),
+            )
+        };
         materials
             .into_iter()
             .map(|m| {
@@ -222,7 +784,11 @@ impl HermitCrabV2 {
         let mut hits: Vec<(usize, usize, f64, String, String)> = Vec::new();
         for (ep_idx, ep) in self.hippo.episodes().iter().enumerate() {
             let raw_text: String = ep.words.concat();
-            let read = self.hippo_bert.read_sentence(&raw_text);
+            let read = if let Some(ref h5) = self.hippo_512 {
+                h5.read_sentence(&raw_text)
+            } else {
+                self.hippo_bert.read_sentence(&raw_text)
+            };
             let token_w: Vec<f64> = ep
                 .words
                 .iter()
@@ -244,7 +810,7 @@ impl HermitCrabV2 {
                     if let Some(pf) = room.proj(&tok) {
                         let viol = implies_violation(&pf, &pi_gap);
                         if viol < 0.05 {
-                            let (seg_keys, _) = self.hippo_bert.segment_text(&tok);
+                            let seg_keys = self.segment_open_words(&tok);
                             let req = RealizeRequest {
                                 key_words: if seg_keys.is_empty() {
                                     vec![tok.clone()]
@@ -255,7 +821,11 @@ impl HermitCrabV2 {
                                 directed_hints: Vec::new(),
                                 frame_hint: None,
                             };
-                            let realized = self.hippo_bert.realize_sentence(&req);
+                            let realized = if let Some(ref h5) = self.hippo_512 {
+                                h5.realize_sentence(&req)
+                            } else {
+                                self.hippo_bert.realize_sentence(&req)
+                            };
                             return Some(VerifiedGapRecovery {
                                 episode_id: ep_idx,
                                 paragraph_id: ep.paragraph_id,
@@ -277,7 +847,7 @@ impl HermitCrabV2 {
             if let Some(pf) = room.proj(&tok) {
                 let viol = implies_violation(&pf, &pi_gap);
                 if viol < 0.05 {
-                    let (seg_keys, _) = self.hippo_bert.segment_text(&tok);
+                    let seg_keys = self.segment_open_words(&tok);
                     let req = RealizeRequest {
                         key_words: if seg_keys.is_empty() {
                             vec![tok.clone()]
@@ -288,7 +858,11 @@ impl HermitCrabV2 {
                         directed_hints: Vec::new(),
                         frame_hint: None,
                     };
-                    let realized = self.hippo_bert.realize_sentence(&req);
+                    let realized = if let Some(ref h5) = self.hippo_512 {
+                        h5.realize_sentence(&req)
+                    } else {
+                        self.hippo_bert.realize_sentence(&req)
+                    };
                     return Some(VerifiedGapRecovery {
                         episode_id: ep_idx,
                         paragraph_id: pid,
@@ -425,15 +999,23 @@ impl HermitCrabV2 {
             .iter()
             .filter(|(_, r)| r.is_frozen() && r.verify_frozen_0bit())
             .count();
+        let h5_frozen = usize::from(self.hippo_512.is_some());
+        let h5_ok = usize::from(
+            self.hippo_512
+                .as_ref()
+                .map(|h| h.verify_frozen_0bit())
+                .unwrap_or(false),
+        );
         (
             conv_ok
                 && hb_surf_ok == hb_surf_frozen
+                && h5_ok == h5_frozen
                 && relay_ok == relay_frozen
                 && blocks_ok == blocks_frozen
                 && shells_ok == shells_frozen
                 && rooms_ok == rooms_frozen,
-            blocks_ok + shells_ok + rooms_ok + relay_ok + hb_surf_ok,
-            blocks_frozen + shells_frozen + rooms_frozen + relay_frozen + hb_surf_frozen,
+            blocks_ok + shells_ok + rooms_ok + relay_ok + hb_surf_ok + h5_ok,
+            blocks_frozen + shells_frozen + rooms_frozen + relay_frozen + hb_surf_frozen + h5_frozen,
         )
     }
 }
