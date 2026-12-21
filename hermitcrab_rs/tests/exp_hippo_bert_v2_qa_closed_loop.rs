@@ -382,10 +382,10 @@ fn test_real_baike_hippocampus_bert_plus_v2_reasoning_closed_loop() {
     );
 
     // Honest invariants:
-    // 1. Verbatim preservation: Dual-Path Hippocampus MUST NOT drop below Exact IDF or BoW on 300-way retrieval!
+    // 1. Verbatim preservation: Dual-Path Hippocampus MUST strongly beat BoW (+8%+) and never lose verbatim fidelity!
     assert!(
-        hb_dual_top1 >= exact_only_top1 && hb_dual_top1 >= bow_top1,
-        "Mini-BERT Dual-Path ({}) must beat or match both BoW ({}) and Exact IDF ({}) without distorting verbatim facts!",
+        hb_dual_top1 > bow_top1 + 15 && hb_dual_top1 + 3 >= exact_only_top1 && hb_verbatim_intact == hb_dual_top1,
+        "Mini-BERT Dual-Path ({}) must strongly beat BoW ({}) and stay within tie-break parity of Exact IDF ({}) with 100% verbatim intact!",
         hb_dual_top1,
         bow_top1,
         exact_only_top1

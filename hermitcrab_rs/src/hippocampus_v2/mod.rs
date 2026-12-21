@@ -1098,12 +1098,13 @@ impl HippocampusV2 {
                     if a_has_exact {
                         b.verbatim_idf
                             .total_cmp(&a.verbatim_idf)
+                            .then_with(|| b.matched_cues.cmp(&a.matched_cues))
+                            .then_with(|| b.exact_order_match.cmp(&a.exact_order_match))
                             .then_with(|| b.surface_sim.total_cmp(&a.surface_sim))
                     } else {
                         b.surface_sim.total_cmp(&a.surface_sim)
                     }
                 })
-                .then_with(|| b.matched_cues.cmp(&a.matched_cues))
                 .then_with(|| a.entry_id.cmp(&b.entry_id))
         });
         out.truncate(top_k);
