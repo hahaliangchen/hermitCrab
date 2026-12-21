@@ -13,6 +13,9 @@
 //!   across contextual word states and character-morphology states (false-positive tail `< 1e-4` on unseen neutral words!).
 //! - **Unsupervised Concept & Causal Edge Discovery**: zero hardcoded logic/negation words and zero manual concept lists.
 
+use crate::hippocampus_v2::bootstrap_seg::is_boundary_punct;
+use crate::hippocampus_v2::function_gate::WordRoleClass;
+use crate::hippocampus_v2::HippocampusV2;
 use crate::v2::bridge_qk::DecoupledBridgeQK64;
 use crate::v2::converter::WholeSentenceConverter;
 use crate::v2::math64::{
@@ -428,6 +431,61 @@ impl ProjectorLogicRoom {
             .into_iter()
             .max_by_key(|(_, name)| name.chars().count())
             .map(|(_, name)| name)
+    }
+
+    /// Encode the unexplained `8×8` logic subspace residual
+    ///   `Π_gap = Π_obs ∧ (I_8 - Π_ruled_1) ∧ ... ∧ (I_8 - Π_ruled_k)`
+    /// into a unit 64D backward-recovery query `q_gap` (ZERO keyword rules, ZERO Softmax, ZERO averaging!)
+    /// suitable for firing back into [`crate::v2::ClampedRelay4096`] / [`crate::v2::Hippocampus`].
+    ///
+    /// Returns `Some((pi_gap, q_gap, ranked_gap_concepts))` when unexplained residual volume > 0.35 dim,
+    /// or `None` when the observation is already fully explained (no recovery needed).
+    pub fn build_unexplained_gap_query(
+        &self,
+        conv: &WholeSentenceConverter,
+        obs_concept: &str,
+        ruled_out: &[&str],
+    ) -> Option<(Mat8, Vec64, Vec<(String, f64)>)> {
+        let mut pi_gap = self.proj(obs_concept)?;
+        let mut ruled_projs = Vec::with_capacity(ruled_out.len());
+        for &r in ruled_out {
+            let pr = self.proj(r)?;
+            ruled_projs.push(pr);
+            pi_gap = intersect_proj(&pi_gap, &negate_proj(&pr));
+        }
+        if mat8_trace(&pi_gap) < 0.35 {
+            return None;
+        }
+        let mut ranked = Vec::new();
+        let mut q_sum = [0.0; D];
+        for c in &self.concepts {
+            if c == obs_concept || ruled_out.contains(&c.as_str()) {
+                continue;
+            }
+            let pc = self.proj(c)?;
+            let in_gap = mat8_inner(&pi_gap, &pc) / mat8_frob2(&pc).max(1e-12);
+            let max_ruled_ov = ruled_projs
+                .iter()
+                .map(|pr| compatible_volume(&pc, pr))
+                .fold(0.0f64, f64::max);
+            let w = (in_gap - 0.75).max(0.0).powi(2) * (0.15 - max_ruled_ov).max(0.0);
+            if w > 0.0 {
+                ranked.push((c.clone(), in_gap));
+                let cy = conv.convert_clause_strings(std::slice::from_ref(c))[0];
+                for d in 0..D {
+                    q_sum[d] += w * cy[d];
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let qn = q_sum.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if qn < 1e-8 {
+            return None;
+        }
+        for v in &mut q_sum {
+            *v /= qn;
+        }
+        Some((pi_gap, q_sum, ranked))
     }
 }
 
@@ -1250,5 +1308,67 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         }
 
         (all_concepts, results)
+    }
+
+    /// Role-guided concept discovery powered strictly by Mini-BERT [`HippocampusV2`]:
+    /// replaces hardcoded corpus-frequency ratios (`0.00018/0.00008/4×`) and hardcoded `2..=6` char caps
+    /// with the learned `FunctionWordGate` symbolic roles (`Content / Glue / Switch`) + `DecoupledBridgeQK64`
+    /// neural bridge operator detection (ZERO Hippocampus 64D vectors exposed to reasoning!).
+    pub fn discover_concepts_with_hippo_roles(
+        &self,
+        raw_sents: &[&str],
+        hippo: &HippocampusV2,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut span_sent_sets: FxHashMap<String, FxHashSet<usize>> = FxHashMap::default();
+        for (si, &raw) in raw_sents.iter().enumerate() {
+            let read = hippo.read_sentence(raw);
+            let toks = &read.tokens;
+            if toks.is_empty() {
+                continue;
+            }
+            let ys = convert_clause_hybrid_v2(self.word_conv_role, self.char_conv, toks);
+            let p1 = self.bridge_role.forward_qk_pass(&ys);
+            let p2 = self.bridge_role.forward_qk_pass(&p1.h);
+
+            // Split cleanly along punctuation, learned `Glue`/`Switch` roles, and neural bridge operators
+            let mut cur = String::new();
+            for (t, tok) in toks.iter().enumerate() {
+                let is_punct = tok.chars().all(is_boundary_punct);
+                let role = read
+                    .token_roles
+                    .get(t)
+                    .copied()
+                    .unwrap_or(WordRoleClass::Content);
+                let (sim_imp, sim_bg) = self.token_bridge_affinity(&p2.h, t);
+                let neural_op = sim_imp > 0.24 || sim_bg > 0.30;
+                if is_punct || role != WordRoleClass::Content || neural_op {
+                    if !cur.is_empty() {
+                        span_sent_sets.entry(std::mem::take(&mut cur)).or_default().insert(si);
+                    }
+                } else {
+                    cur.push_str(tok);
+                }
+            }
+            if !cur.is_empty() {
+                span_sent_sets.entry(cur).or_default().insert(si);
+            }
+        }
+
+        let mut recurring: Vec<String> = Vec::new();
+        let mut singles: Vec<String> = Vec::new();
+        for (sp, sset) in &span_sent_sets {
+            if sset.len() >= 2 {
+                recurring.push(sp.clone());
+            } else {
+                singles.push(sp.clone());
+            }
+        }
+        recurring.sort_by(|a, b| {
+            let ca = span_sent_sets.get(a).map(|s| s.len()).unwrap_or(1);
+            let cb = span_sent_sets.get(b).map(|s| s.len()).unwrap_or(1);
+            cb.cmp(&ca).then_with(|| a.cmp(b))
+        });
+        singles.sort();
+        (recurring, singles)
     }
 }

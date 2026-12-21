@@ -97,6 +97,10 @@ pub struct SparseEpisodicBank {
     seen_raw: FxHashMap<String, usize>,
     /// 稀疏倒排索引：content token -> entry_ids
     inverted: FxHashMap<String, Vec<usize>>,
+    /// 形态学字符双字倒排索引（仅用于未整词命中的开放词表子词对齐，零硬编码同义词表）
+    bigram_inverted: FxHashMap<(char, char), Vec<usize>>,
+    /// 海马体内部私有 64 维表层语义键（严格禁止暴露给推理层！）
+    surface_keys: Vec<Option<[f64; 64]>>,
     /// 纯 LCS 自动沉淀出的句式骨架
     skeletons: Vec<LearnedSkeleton>,
     skeleton_index: FxHashMap<Vec<SkeletonPart>, usize>,
@@ -113,6 +117,28 @@ impl SparseEpisodicBank {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[EpisodicEntry] {
+        &self.entries
+    }
+
+    pub fn entry(&self, id: usize) -> Option<&EpisodicEntry> {
+        self.entries.get(id)
+    }
+
+    pub(crate) fn set_surface_key(&mut self, id: usize, key: [f64; 64]) {
+        if id < self.surface_keys.len() {
+            self.surface_keys[id] = Some(key);
+        }
+    }
+
+    pub(crate) fn surface_key(&self, id: usize) -> Option<&[f64; 64]> {
+        self.surface_keys.get(id).and_then(|o| o.as_ref())
     }
 
     pub fn skeleton_count(&self) -> usize {
@@ -160,6 +186,17 @@ impl SparseEpisodicBank {
                 self.inverted.entry(tok.clone()).or_default().push(id);
             }
         }
+        let raw_chars: Vec<char> = raw_text
+            .chars()
+            .filter(|c| !is_boundary_punct(*c) && !c.is_whitespace())
+            .collect();
+        let mut unique_bg: FxHashSet<(char, char)> = FxHashSet::default();
+        for w in raw_chars.windows(2) {
+            let bg = (w[0], w[1]);
+            if unique_bg.insert(bg) {
+                self.bigram_inverted.entry(bg).or_default().push(id);
+            }
+        }
 
         let entry = EpisodicEntry {
             id,
@@ -169,6 +206,7 @@ impl SparseEpisodicBank {
         };
         self.seen_raw.insert(raw_text.to_string(), id);
         self.entries.push(entry);
+        self.surface_keys.push(None);
         id
     }
 
@@ -225,6 +263,86 @@ impl SparseEpisodicBank {
         });
         hits.truncate(top_k);
         hits
+    }
+
+    /// 无平均稀释的稀疏 IDF 精确召回：
+    /// - 严格仅对倒排命中的实词/开关词做稀有度加权求和（`Σ ln(1 + N / df(c))`），绝不除以句长稀释；
+    /// - 对未整词命中的开放词表词，使用形态学相邻双字倒排作温和补充，零硬编码词表/停用词表。
+    pub fn recall_sparse_idf(&self, cue_tokens: &[String], top_k: usize) -> Vec<(EpisodicHit, f64)> {
+        let cues: Vec<&str> = cue_tokens
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty() && !is_punct_token(s))
+            .collect();
+        if cues.is_empty() || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let total_n = self.entries.len() as f64;
+        let mut hit_counts: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut idf_scores: FxHashMap<usize, f64> = FxHashMap::default();
+        let mut unique_cues: FxHashSet<&str> = FxHashSet::default();
+
+        for &c in &cues {
+            if !unique_cues.insert(c) {
+                continue;
+            }
+            if let Some(ids) = self.inverted.get(c) {
+                let df = ids.len().max(1) as f64;
+                let idf = (1.0 + total_n / df).ln();
+                for &id in ids {
+                    *hit_counts.entry(id).or_insert(0) += 1;
+                    *idf_scores.entry(id).or_insert(0.0) += idf;
+                }
+            } else {
+                // 开放词表子词形态学对齐：避免分词粒度差异（「金毛幼犬」vs「幼犬」）导致精确库漏检
+                let chs: Vec<char> = c
+                    .chars()
+                    .filter(|ch| !is_boundary_punct(*ch) && !ch.is_whitespace())
+                    .collect();
+                let mut seen_bg_entry: FxHashSet<usize> = FxHashSet::default();
+                for w in chs.windows(2) {
+                    if let Some(ids) = self.bigram_inverted.get(&(w[0], w[1])) {
+                        let df = ids.len().max(1) as f64;
+                        let idf = 0.5 * (1.0 + total_n / df).ln();
+                        for &id in ids {
+                            if seen_bg_entry.insert(id) {
+                                *hit_counts.entry(id).or_insert(0) += 1;
+                            }
+                            *idf_scores.entry(id).or_insert(0.0) += idf;
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_cues = unique_cues.len();
+        let mut scored: Vec<(EpisodicHit, f64)> = idf_scores
+            .into_iter()
+            .map(|(entry_id, idf_score)| {
+                let entry = &self.entries[entry_id];
+                let matched_cues = hit_counts.get(&entry_id).copied().unwrap_or(0);
+                let exact_order_match = check_subsequence_order(&cues, &entry.content_tokens);
+                (
+                    EpisodicHit {
+                        entry_id,
+                        raw_text: entry.raw_text.clone(),
+                        matched_cues,
+                        total_cues,
+                        exact_order_match,
+                    },
+                    idf_score,
+                )
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.matched_cues.cmp(&a.0.matched_cues))
+                .then_with(|| b.0.exact_order_match.cmp(&a.0.exact_order_match))
+                .then_with(|| a.0.entry_id.cmp(&b.0.entry_id))
+        });
+        scored.truncate(top_k);
+        scored
     }
 
     /// 实例级换位冲突检测：检查输入词序是否与死记库中已背过的原句「词集高度一致但顺序相反」。

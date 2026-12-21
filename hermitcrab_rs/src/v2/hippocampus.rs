@@ -305,8 +305,8 @@ impl Hippocampus {
 
     /// Dual-Track Entity Continuity Score (`x`-track):
     /// Measures whether `candidate` shares concrete identities/entities `x` with narrative history `hist`.
-    /// Uses IDF-like weighting (longer/rarer words count more than frequent single-char glue) with
-    /// ZERO hardcoded stopword lists!
+    /// Pure un-diluted sparse IDF sum with smooth saturation (ZERO `/ candidate.len()` averaging dilution,
+    /// ZERO hardcoded stopword lists, ZERO hardcoded char-length magic weights!).
     pub fn entity_continuity_score(&self, hist_clauses: &[Vec<String>], candidate: &[String]) -> f64 {
         if hist_clauses.is_empty() || candidate.is_empty() {
             return 0.0;
@@ -318,22 +318,21 @@ impl Hippocampus {
             }
         }
         let total_eps = (self.episodes.len().max(1)) as f64;
+        let mut seen_cand: FxHashSet<&str> = FxHashSet::default();
         let mut score = 0.0;
         for w in candidate {
-            if hist_set.contains(w.as_str()) {
+            if hist_set.contains(w.as_str()) && seen_cand.insert(w.as_str()) {
                 let df = self
                     .entity_to_episodes
                     .get(w)
                     .map(|v| v.len().max(1) as f64)
                     .unwrap_or(1.0);
                 let rarity = (1.0 + total_eps / df).ln();
-                let char_boost = if w.chars().count() >= 2 { 1.5 } else { 0.45 };
-                score += rarity * char_boost;
+                score += rarity;
             }
         }
-        // Soft saturating normalization into [0, 1) without averaging dilution
-        let raw = score / (candidate.len().max(1) as f64);
-        raw / (raw + 1.2)
+        // Un-diluted smooth saturation into [0, 1) (never divides by `candidate.len()`!)
+        score / (score + 2.5)
     }
 
     /// Automatically surface contrast sentence pairs sharing at least one anchor token while

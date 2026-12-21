@@ -15,13 +15,14 @@ pub mod episodic;
 pub mod function_gate;
 
 use bootstrap_seg::{is_boundary_punct, BootstrapSegConfig, UnsupervisedBootstrapper};
-use encoder::{AttentionMode, BertHippocampusEncoder, EncoderConfig, SwapScoreOutput};
+use encoder::{BertHippocampusEncoder, EncoderConfig, Rng, SwapScoreOutput, D_MODEL};
 use episodic::{
     EpisodicHit, EpisodicOrderConflict, RealizeRequest, RealizeResult, SparseEpisodicBank,
 };
 use function_gate::{
     FunctionGateTrainReport, FunctionWordGate, FunctionWordLesson, WordRoleClass,
 };
+use rustc_hash::FxHashMap;
 
 #[derive(Debug, Clone)]
 pub struct HippocampusV2Config {
@@ -86,6 +87,285 @@ pub struct SwapDiagnosis {
     pub episodic_conflicts: Vec<EpisodicOrderConflict>,
 }
 
+/// 海马体资料召回来源：严格区分精确字面命中、小 BERT 表层语义命中与双路互证。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterialRecallSource {
+    VerbatimExact,
+    MiniBertSurface,
+    DualConfirmed,
+}
+
+/// 海马体递交给推理层的纯符号原资料简报（绝不暴露海马体内部 64 维表层语言向量！）。
+#[derive(Debug, Clone)]
+pub struct MaterialBriefing {
+    pub entry_id: usize,
+    pub raw_text: String,
+    pub tokens: Vec<String>,
+    pub matched_cues: usize,
+    pub total_cues: usize,
+    pub verbatim_idf: f64,
+    pub exact_order_match: bool,
+    pub surface_sim: f64,
+    pub recall_source: MaterialRecallSource,
+    pub order_conflicts: Vec<EpisodicOrderConflict>,
+}
+
+/// 海马体内部私有表层语义检索头（64×64 双线性稀疏 `ReLU²` 检索，严格只读复用小 BERT 隐状态，
+/// 绝不暴露 64 维表层向量给推理层，支持 0-bit 冻结与无监督/自监督表层关联学习）。
+#[derive(Debug, Clone)]
+pub(crate) struct SurfaceRecallHead {
+    w_q: Vec<f64>, // D_MODEL * D_MODEL
+    w_k: Vec<f64>, // D_MODEL * D_MODEL
+    mu_sig: [f64; D_MODEL],
+    m_q: Vec<f64>,
+    v_q: Vec<f64>,
+    m_k: Vec<f64>,
+    v_k: Vec<f64>,
+    step: usize,
+    pub null_floor: f64,
+    frozen_checksum: Option<u64>,
+}
+
+impl SurfaceRecallHead {
+    fn new() -> Self {
+        let mut w_q = vec![0.0; D_MODEL * D_MODEL];
+        let mut w_k = vec![0.0; D_MODEL * D_MODEL];
+        for i in 0..D_MODEL {
+            w_q[i * D_MODEL + i] = 1.0;
+            w_k[i * D_MODEL + i] = 1.0;
+        }
+        Self {
+            w_q,
+            w_k,
+            mu_sig: [0.0; D_MODEL],
+            m_q: vec![0.0; D_MODEL * D_MODEL],
+            v_q: vec![0.0; D_MODEL * D_MODEL],
+            m_k: vec![0.0; D_MODEL * D_MODEL],
+            v_k: vec![0.0; D_MODEL * D_MODEL],
+            step: 0,
+            null_floor: 0.35,
+            frozen_checksum: None,
+        }
+    }
+
+    fn checksum(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &v in self
+            .w_q
+            .iter()
+            .chain(self.w_k.iter())
+            .chain(self.mu_sig.iter())
+        {
+            for b in v.to_bits().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    fn freeze(&mut self) {
+        self.frozen_checksum = Some(self.checksum());
+    }
+
+    fn is_frozen(&self) -> bool {
+        self.frozen_checksum.is_some()
+    }
+
+    fn verify_frozen_0bit(&self) -> bool {
+        match self.frozen_checksum {
+            Some(ck) => self.checksum() == ck,
+            None => true,
+        }
+    }
+
+    fn matvec_unit(w: &[f64], x: &[f64; D_MODEL]) -> ([f64; D_MODEL], [f64; D_MODEL], f64) {
+        let mut raw = [0.0; D_MODEL];
+        let mut n2 = 0.0;
+        for i in 0..D_MODEL {
+            let row = &w[i * D_MODEL..(i + 1) * D_MODEL];
+            let mut s = 0.0;
+            for j in 0..D_MODEL {
+                s += row[j] * x[j];
+            }
+            raw[i] = s;
+            n2 += s * s;
+        }
+        let den = (n2 + 1e-8).sqrt();
+        let mut u = [0.0; D_MODEL];
+        for i in 0..D_MODEL {
+            u[i] = raw[i] / den;
+        }
+        (raw, u, den)
+    }
+
+    fn unit_bwd(raw: &[f64; D_MODEL], den: f64, g_u: &[f64; D_MODEL]) -> [f64; D_MODEL] {
+        let mut dot = 0.0;
+        for i in 0..D_MODEL {
+            dot += raw[i] * g_u[i];
+        }
+        let inv = 1.0 / den;
+        let coeff = dot / (den * den * den);
+        let mut g_raw = [0.0; D_MODEL];
+        for i in 0..D_MODEL {
+            g_raw[i] = g_u[i] * inv - raw[i] * coeff;
+        }
+        g_raw
+    }
+
+    fn center_unit(&self, sig: &[f64; D_MODEL]) -> [f64; D_MODEL] {
+        let mut c = [0.0; D_MODEL];
+        let mut n2 = 0.0;
+        for d in 0..D_MODEL {
+            let v = sig[d] - self.mu_sig[d];
+            c[d] = v;
+            n2 += v * v;
+        }
+        let den = (n2 + 1e-8).sqrt();
+        for d in 0..D_MODEL {
+            c[d] /= den;
+        }
+        c
+    }
+
+    fn encode_query(&self, sig: &[f64; D_MODEL]) -> [f64; D_MODEL] {
+        let c = self.center_unit(sig);
+        Self::matvec_unit(&self.w_q, &c).1
+    }
+
+    fn encode_key(&self, sig: &[f64; D_MODEL]) -> [f64; D_MODEL] {
+        let c = self.center_unit(sig);
+        Self::matvec_unit(&self.w_k, &c).1
+    }
+
+    fn train_pairs(
+        &mut self,
+        pairs: &[([f64; D_MODEL], [f64; D_MODEL])],
+        epochs: usize,
+        lr: f64,
+        seed: u64,
+    ) {
+        assert!(
+            self.frozen_checksum.is_none(),
+            "Refusing to modify 0-bit frozen HippocampusV2 SurfaceRecallHead!"
+        );
+        let n = pairs.len();
+        if n < 2 {
+            return;
+        }
+        // Strip unlabeled Mini-BERT cone mean strictly on training signatures (eliminates RMSNorm anisotropy!)
+        let mut mu = [0.0; D_MODEL];
+        for (sq, sk) in pairs {
+            for d in 0..D_MODEL {
+                mu[d] += sq[d] + sk[d];
+            }
+        }
+        let inv_tot = 1.0 / ((2 * n) as f64);
+        for d in 0..D_MODEL {
+            self.mu_sig[d] = mu[d] * inv_tot;
+        }
+        let centered_pairs: Vec<([f64; D_MODEL], [f64; D_MODEL])> = pairs
+            .iter()
+            .map(|(sq, sk)| (self.center_unit(sq), self.center_unit(sk)))
+            .collect();
+        let pairs = &centered_pairs;
+        let mut rng = Rng::new(seed);
+        let mut order: Vec<usize> = (0..n).collect();
+        let margin = 0.42;
+        let num_negs = 4usize.min(n - 1);
+
+        for ep in 0..epochs {
+            let cur_lr = lr * (1.0 - 0.5 * (ep as f64) / (epochs.max(1) as f64));
+            for i in (1..n).rev() {
+                let j = rng.usize_range(i + 1);
+                order.swap(i, j);
+            }
+            for &idx in &order {
+                let (ref sq, ref sk_pos) = pairs[idx];
+                let (rq, uq, dq) = Self::matvec_unit(&self.w_q, sq);
+                let (rk_pos, uk_pos, dk_pos) = Self::matvec_unit(&self.w_k, sk_pos);
+                let mut s_pos = 0.0;
+                for d in 0..D_MODEL {
+                    s_pos += uq[d] * uk_pos[d];
+                }
+
+                let mut g_uq = [0.0; D_MODEL];
+                let mut g_uk_pos = [0.0; D_MODEL];
+                let mut neg_updates: Vec<(usize, [f64; D_MODEL], f64, [f64; D_MODEL])> = Vec::new();
+                let mut active = false;
+
+                for _ in 0..num_negs {
+                    let mut j = rng.usize_range(n);
+                    if j == idx {
+                        j = (j + 1) % n;
+                    }
+                    let sk_neg = &pairs[j].1;
+                    let (rk_neg, uk_neg, dk_neg) = Self::matvec_unit(&self.w_k, sk_neg);
+                    let mut s_neg = 0.0;
+                    for d in 0..D_MODEL {
+                        s_neg += uq[d] * uk_neg[d];
+                    }
+                    let diff = margin - (s_pos - s_neg);
+                    if diff > 0.0 {
+                        active = true;
+                        let w = 2.0 * diff;
+                        let mut g_uk_neg = [0.0; D_MODEL];
+                        for d in 0..D_MODEL {
+                            g_uq[d] += w * (uk_neg[d] - uk_pos[d]);
+                            g_uk_pos[d] += -w * uq[d];
+                            g_uk_neg[d] = w * uq[d];
+                        }
+                        neg_updates.push((j, rk_neg, dk_neg, g_uk_neg));
+                    }
+                }
+                if !active {
+                    continue;
+                }
+                let g_rq = Self::unit_bwd(&rq, dq, &g_uq);
+                let g_rk_pos = Self::unit_bwd(&rk_pos, dk_pos, &g_uk_pos);
+                let mut gw_q = vec![0.0; D_MODEL * D_MODEL];
+                let mut gw_k = vec![0.0; D_MODEL * D_MODEL];
+                for i in 0..D_MODEL {
+                    let gqi = g_rq[i];
+                    let gki = g_rk_pos[i];
+                    let rq_row = &mut gw_q[i * D_MODEL..(i + 1) * D_MODEL];
+                    let rk_row = &mut gw_k[i * D_MODEL..(i + 1) * D_MODEL];
+                    for j in 0..D_MODEL {
+                        rq_row[j] = gqi * sq[j];
+                        rk_row[j] = gki * sk_pos[j];
+                    }
+                }
+                for (j_idx, rk_neg, dk_neg, g_uk_neg) in neg_updates {
+                    let g_rk_neg = Self::unit_bwd(&rk_neg, dk_neg, &g_uk_neg);
+                    let sk_neg = &pairs[j_idx].1;
+                    for i in 0..D_MODEL {
+                        let gni = g_rk_neg[i];
+                        let rk_row = &mut gw_k[i * D_MODEL..(i + 1) * D_MODEL];
+                        for c in 0..D_MODEL {
+                            rk_row[c] += gni * sk_neg[c];
+                        }
+                    }
+                }
+                self.step += 1;
+                let t = self.step as f64;
+                let bc1 = 1.0 - 0.9f64.powf(t);
+                let bc2 = 1.0 - 0.999f64.powf(t);
+                for k in 0..(D_MODEL * D_MODEL) {
+                    let gq = gw_q[k].clamp(-2.0, 2.0);
+                    self.m_q[k] = 0.9 * self.m_q[k] + 0.1 * gq;
+                    self.v_q[k] = 0.999 * self.v_q[k] + 0.001 * gq * gq;
+                    self.w_q[k] -= cur_lr * (self.m_q[k] / bc1) / ((self.v_q[k] / bc2).sqrt() + 1e-8);
+
+                    let gk = gw_k[k].clamp(-2.0, 2.0);
+                    self.m_k[k] = 0.9 * self.m_k[k] + 0.1 * gk;
+                    self.v_k[k] = 0.999 * self.v_k[k] + 0.001 * gk * gk;
+                    self.w_k[k] -= cur_lr * (self.m_k[k] / bc1) / ((self.v_k[k] / bc2).sqrt() + 1e-8);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HippocampusV2 {
     pub cfg: HippocampusV2Config,
@@ -94,6 +374,8 @@ pub struct HippocampusV2 {
     pub episodic: SparseEpisodicBank,
     /// Stage 0.5 虚词三态专项门控头（只读复用 64 维隐状态，训完即 0-bit 冻结）
     pub function_gate: FunctionWordGate,
+    /// 海马体内部私有表层语义检索头（绝不暴露 64 维向量给推理层）
+    surface_recall: SurfaceRecallHead,
 }
 
 impl HippocampusV2 {
@@ -106,6 +388,7 @@ impl HippocampusV2 {
             encoder,
             episodic: SparseEpisodicBank::new(),
             function_gate: FunctionWordGate::new(gate_seed),
+            surface_recall: SurfaceRecallHead::new(),
         }
     }
 
@@ -310,6 +593,7 @@ impl HippocampusV2 {
         };
         let sample_sents: Vec<String> = prepared.iter().take(24).map(|x| x.0.clone()).collect();
         let attention_sparsity = self.encoder.measure_attention_sparsity(&sample_sents);
+        self.refresh_surface_keys();
 
         TrainReport {
             epochs,
@@ -534,6 +818,10 @@ impl HippocampusV2 {
         }
         let (tokens, _) = self.segment_text(trimmed);
         let id = self.episodic.memorize(trimmed, tokens);
+        let key = self
+            .surface_recall
+            .encode_key(&self.pool_surface_signature_private(trimmed));
+        self.episodic.set_surface_key(id, key);
         self.episodic.rebuild_skeletons();
         id
     }
@@ -559,10 +847,267 @@ impl HippocampusV2 {
         let before = self.episodic.len();
         for s in &trimmed {
             let (tokens, _) = self.segment_text(s);
-            let _ = self.episodic.memorize(s, tokens);
+            let id = self.episodic.memorize(s, tokens);
+            let key = self
+                .surface_recall
+                .encode_key(&self.pool_surface_signature_private(s));
+            self.episodic.set_surface_key(id, key);
         }
         self.episodic.rebuild_skeletons();
         self.episodic.len().saturating_sub(before)
+    }
+
+    /// 海马体内部私有表层语义汇集（只读复用小 BERT 64 维隐状态 + 虚词门控滤除 `Glue` 噪声，
+    /// 绝不除以句长稀释，绝不暴露给推理层！）。
+    fn pool_surface_signature_private(&self, sentence: &str) -> [f64; D_MODEL] {
+        let trimmed = sentence.trim();
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.is_empty() {
+            return [0.0; D_MODEL];
+        }
+        let (tokens, _) = self.segment_text(trimmed);
+        let spans = tokens_to_char_spans(&tokens);
+        let fwd = self.encoder.forward_chars_readonly(&chars, None);
+        let roles: Vec<WordRoleClass> = if self.function_gate.is_trained() {
+            self.function_gate
+                .classify_spans_from_hidden(&fwd.hidden, &chars, &tokens, &spans)
+                .into_iter()
+                .map(|(r, _)| r)
+                .collect()
+        } else {
+            vec![WordRoleClass::Content; tokens.len()]
+        };
+
+        let mut acc = [0.0; D_MODEL];
+        let mut active_chars = 0usize;
+        for ((tok, &(s, e)), role) in tokens.iter().zip(spans.iter()).zip(roles.iter()) {
+            if tok.chars().all(is_boundary_punct) || *role == WordRoleClass::Glue {
+                continue;
+            }
+            for c_idx in s..e.min(fwd.hidden.len()) {
+                for d in 0..D_MODEL {
+                    acc[d] += fwd.hidden[c_idx][d];
+                }
+                active_chars += 1;
+            }
+        }
+        if active_chars == 0 {
+            for h in &fwd.hidden {
+                for d in 0..D_MODEL {
+                    acc[d] += h[d];
+                }
+            }
+        }
+        let n2: f64 = acc.iter().map(|v| v * v).sum();
+        let den = (n2 + 1e-8).sqrt();
+        for v in &mut acc {
+            *v /= den;
+        }
+        acc
+    }
+
+    /// 训练海马体内部小 BERT 表层语义检索头（仅在海马体内部学习基本问-答/同话题表层关联，
+    /// 零 Softmax、零硬编码词表、严格只读小 BERT 编码器，训完刷新索引并可选 0-bit 冻结）。
+    pub fn train_surface_recall(
+        &mut self,
+        pairs: &[(String, String)],
+        epochs: usize,
+        lr: f64,
+        seed: u64,
+    ) {
+        let pair_sigs: Vec<([f64; D_MODEL], [f64; D_MODEL])> = pairs
+            .iter()
+            .map(|(q, a)| {
+                (
+                    self.pool_surface_signature_private(q),
+                    self.pool_surface_signature_private(a),
+                )
+            })
+            .collect();
+        self.surface_recall.train_pairs(&pair_sigs, epochs, lr, seed);
+        self.refresh_surface_keys();
+    }
+
+    /// 使用无重叠训练无关句对校准海马体表层语义零噪声底（严格零测试集偷看！）。
+    pub fn calibrate_surface_null_floor(
+        &mut self,
+        unrelated_pairs: &[(String, String)],
+        quantile: f64,
+    ) -> f64 {
+        if unrelated_pairs.is_empty() {
+            return self.surface_recall.null_floor;
+        }
+        let mut sims = Vec::with_capacity(unrelated_pairs.len());
+        for (q, d) in unrelated_pairs {
+            let qv = self
+                .surface_recall
+                .encode_query(&self.pool_surface_signature_private(q));
+            let kv = self
+                .surface_recall
+                .encode_key(&self.pool_surface_signature_private(d));
+            let mut dot = 0.0;
+            for i in 0..D_MODEL {
+                dot += qv[i] * kv[i];
+            }
+            sims.push(dot.max(0.0));
+        }
+        sims.sort_by(|a, b| a.total_cmp(b));
+        let idx = (((sims.len() - 1) as f64) * quantile.clamp(0.5, 0.99)).round() as usize;
+        self.surface_recall.null_floor = sims[idx.min(sims.len() - 1)];
+        self.surface_recall.null_floor
+    }
+
+    /// 刷新稀疏死记库中每条原句对应的私有表层语义键（绝不改写原句文本）。
+    pub fn refresh_surface_keys(&mut self) {
+        let texts: Vec<String> = self
+            .episodic
+            .entries()
+            .iter()
+            .map(|e| e.raw_text.clone())
+            .collect();
+        for (id, text) in texts.iter().enumerate() {
+            let key = self
+                .surface_recall
+                .encode_key(&self.pool_surface_signature_private(text));
+            self.episodic.set_surface_key(id, key);
+        }
+    }
+
+    pub fn freeze_surface_recall(&mut self) {
+        self.surface_recall.freeze();
+    }
+
+    pub fn verify_surface_recall_frozen_0bit(&self) -> bool {
+        self.surface_recall.verify_frozen_0bit()
+    }
+
+    pub fn is_surface_recall_frozen(&self) -> bool {
+        self.surface_recall.is_frozen()
+    }
+
+    pub fn surface_null_floor(&self) -> f64 {
+        self.surface_recall.null_floor
+    }
+
+    /// 双路海马体资料检索（精确死记稀疏 IDF + 小 BERT 表层语义检索）：
+    /// - 绝不覆盖或篡改精确死记原话；
+    /// - 遇到零字面重叠/换词问句时，自动由小 BERT 表层语义翻出相关原资料；
+    /// - 若精确库与表层语义均低于零噪声底，诚实返回空列表（`∅`），绝不瞎编；
+    /// - 全程只输出纯符号原资料简报 [`MaterialBriefing`]，严守「表层 64 维向量绝不漏进推理层」！
+    pub fn recall_materials(&self, query: &str, top_k: usize) -> Vec<MaterialBriefing> {
+        if top_k == 0 || self.episodic.is_empty() {
+            return Vec::new();
+        }
+        let read = self.read_sentence(query);
+        let active_cues: Vec<String> = read
+            .tokens
+            .iter()
+            .zip(read.token_roles.iter())
+            .filter(|(t, r)| !t.chars().all(is_boundary_punct) && **r != WordRoleClass::Glue)
+            .map(|(t, _)| t.clone())
+            .collect();
+        let cues = if active_cues.is_empty() {
+            read.tokens.clone()
+        } else {
+            active_cues
+        };
+
+        // 路径 1：精确死记稀疏 IDF 倒排召回
+        let exact_hits = self
+            .episodic
+            .recall_sparse_idf(&cues, top_k.saturating_mul(3).max(6));
+        let mut by_id: FxHashMap<usize, MaterialBriefing> = FxHashMap::default();
+        for (hit, idf_score) in exact_hits {
+            let entry = &self.episodic.entries()[hit.entry_id];
+            by_id.insert(
+                hit.entry_id,
+                MaterialBriefing {
+                    entry_id: hit.entry_id,
+                    raw_text: hit.raw_text,
+                    tokens: entry.tokens.clone(),
+                    matched_cues: hit.matched_cues,
+                    total_cues: hit.total_cues,
+                    verbatim_idf: idf_score,
+                    exact_order_match: hit.exact_order_match,
+                    surface_sim: 0.0,
+                    recall_source: MaterialRecallSource::VerbatimExact,
+                    order_conflicts: Vec::new(),
+                },
+            );
+        }
+
+        // 路径 2：海马体内部小 BERT 表层语义检索（专治零字面重叠/换词问法）
+        let q_vec = self
+            .surface_recall
+            .encode_query(&self.pool_surface_signature_private(query));
+        let floor = self.surface_recall.null_floor;
+        let mut surf_cands: Vec<(usize, f64)> = Vec::new();
+        for entry in self.episodic.entries() {
+            if let Some(k_vec) = self.episodic.surface_key(entry.id) {
+                let mut sim = 0.0;
+                for d in 0..D_MODEL {
+                    sim += q_vec[d] * k_vec[d];
+                }
+                let sim = sim.max(0.0);
+                if let Some(existing) = by_id.get_mut(&entry.id) {
+                    existing.surface_sim = sim;
+                    if sim > floor {
+                        existing.recall_source = MaterialRecallSource::DualConfirmed;
+                    }
+                } else if sim > floor {
+                    surf_cands.push((entry.id, sim));
+                }
+            }
+        }
+        surf_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (id, sim) in surf_cands.into_iter().take(top_k.saturating_mul(2).max(4)) {
+            let entry = &self.episodic.entries()[id];
+            by_id.insert(
+                id,
+                MaterialBriefing {
+                    entry_id: id,
+                    raw_text: entry.raw_text.clone(),
+                    tokens: entry.tokens.clone(),
+                    matched_cues: 0,
+                    total_cues: cues.len(),
+                    verbatim_idf: 0.0,
+                    exact_order_match: false,
+                    surface_sim: sim,
+                    recall_source: MaterialRecallSource::MiniBertSurface,
+                    order_conflicts: Vec::new(),
+                },
+            );
+        }
+
+        // 附加实例级异序冲突报警（仅针对本次查询触发的冲突条目）
+        for conf in &read.order_conflicts {
+            if let Some(b) = by_id.get_mut(&conf.memory_id) {
+                b.order_conflicts.push(conf.clone());
+            }
+        }
+
+        let mut out: Vec<MaterialBriefing> = by_id.into_values().collect();
+        out.sort_by(|a, b| {
+            // 严格分层保真：精确死记命中（`verbatim_idf > 0`）永远排在纯表层猜测之前且按稀疏 IDF 排序，
+            // 绝不允许弱表层语义分覆盖精确原话；仅在精确 IDF 相等或零字面重叠兜底时由小 BERT 表层语义决胜！
+            let a_has_exact = a.verbatim_idf > 0.0;
+            let b_has_exact = b.verbatim_idf > 0.0;
+            b_has_exact
+                .cmp(&a_has_exact)
+                .then_with(|| {
+                    if a_has_exact {
+                        b.verbatim_idf
+                            .total_cmp(&a.verbatim_idf)
+                            .then_with(|| b.surface_sim.total_cmp(&a.surface_sim))
+                    } else {
+                        b.surface_sim.total_cmp(&a.surface_sim)
+                    }
+                })
+                .then_with(|| b.matched_cues.cmp(&a.matched_cues))
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+        });
+        out.truncate(top_k);
+        out
     }
 
     /// 海马体 → 关系网络单向读句接口（只读，不接受反哺，不暴露内部 64 维向量）。

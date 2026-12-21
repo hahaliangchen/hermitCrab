@@ -1,4 +1,4 @@
-//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-11`).
+//! HermitCrab V2 Structural Acceptance Test Suite (`V2-ACC-1` .. `V2-ACC-13`).
 //!
 //! Runs exclusively against the modular `hermitcrab_rs::v2` library crate (pure CPU,
 //! zero formal training, zero modification of legacy `src/` files or formal weights!).
@@ -32,15 +32,29 @@
 //!       with `0` scratchpad allocs, half-trap escalation, and contradiction `∅` abstention.
 //!   - `V2-ACC-11`: Bit-Exact `HCV2` Binary Persistence (`V2FormalCheckpoint::save_to_file` ->
 //!       `load_from_file`): bit-for-bit IEEE-754 `0-bit` checksum identity across every frozen organ!
+//!   - `V2-ACC-12`: Fused Ephemeral `64×64` (4,096D) Bilateral Clamped Relay + 2-Beam Gram-Schmidt
+//!       In-Table Orthogonal Spotlight + `8×8` `GL(8)` Tree Crystallizer (`ClampedRelay4096`):
+//!       exact `< 1e-8` gradients on both spotlight & fused-bridge paths, long-sentence spotlight
+//!       rescue, bidirectional meet-in-the-middle bridge pinpoint, end-to-end `HermitCrabV2` fusion
+//!       (`live_table_floats == 0`), reversible `GL(8)` shell peeling (`cos > 0.999999`), and `0-bit` freeze!
+//!   - `V2-ACC-13`: Backward Gap-Driven Clue Recovery (`q_gap -> Frozen Z_0 (⊥ Pass 1) + Hippocampus`):
+//!       exact `< 1e-8` gradients through `W_gap` + orthogonal-complement spotlight + non-amplifying
+//!       `soft_cap4096` + `GL(8)` composition, strict `u_l ⊥ Pass 1` orthogonality, Present vs Absent
+//!       energy separation (honest `∅` abstention), and end-to-end `HermitCrabV2::recover_logic_gap_from_hippocampus`
+//!       on real Chinese multi-paragraph foreshadowing (including final-position `海拔缺氧`) + mystery trap `∅`!
 
 use hermitcrab_rs::v2::converter::NUM_DIRS;
-use hermitcrab_rs::v2::math64::{cos64, mat8_cos, norm8, normalize64, Rng64, Vec64, D};
+use hermitcrab_rs::v2::math64::{
+    bridge64_to_gl8, cos64, dot64, mat8_cos, mat8_inv, mat8_mul, norm8, normalize64, Rng64, Vec64,
+    D,
+};
 use hermitcrab_rs::v2::{
-    intersect_proj, negate_proj, union_proj, ClausePolarityFeatures, DecoupledBridgeQK64,
-    DualTrackNarrativeTracker, HermitCrabV2, HierarchicalFoldingEngine, Hippocampus, InnerAlgebra8,
-    InverseFamily, MultiRoomProblem, OuterBlockPool, ProjectorLogicRoom, SaturationShellPool,
-    ScratchEdge, SparsePolarityGate, Spotlight64, TwoLayerCausalEngine, V2FormalCheckpoint,
-    WholeSentenceConverter, BRIDGE_REL_BUCKETS, HCV2_FORMAT_VERSION,
+    intersect_proj, negate_proj, union_proj, ClampedRelay4096, ClampedRelayConfig,
+    ClausePolarityFeatures, DecoupledBridgeQK64, DualTrackNarrativeTracker, HermitCrabV2,
+    HierarchicalFoldingEngine, Hippocampus, InnerAlgebra8, InverseFamily, MultiRoomProblem,
+    OuterBlockPool, ProjectorLogicRoom, SaturationShellPool, ScratchEdge, SparsePolarityGate,
+    Spotlight64, TwoLayerCausalEngine, V2FormalCheckpoint, WholeSentenceConverter,
+    BRIDGE_REL_BUCKETS, HCV2_FORMAT_VERSION,
 };
 use std::time::Instant;
 
@@ -1476,4 +1490,863 @@ fn v2_acc11_bit_exact_persistence_save_and_cold_reload() {
     assert_eq!(before.pol_bridge_ck, after.pol_bridge_ck);
     assert_eq!(before.pol_gate_ck, after.pol_gate_ck);
     assert_eq!(before.room_cks, after.room_cks);
+}
+
+#[test]
+fn v2_acc12_clamped_4096d_spotlight_fusion_and_8x8_tree_nesting() {
+    println!("\n=== V2-ACC-12: Fused 4096D Clamped Relay + Orthogonal Spotlight + 8×8 GL(8) Tree Nesting ===");
+    let t0 = Instant::now();
+
+    // ------------------------------------------------------------------------
+    // Part A: Exact central finite-difference gradient verification (< 1e-8)
+    //         on BOTH Path A (Spotlight + Crystallize) and Path B (Fused Bridge)
+    // ------------------------------------------------------------------------
+    let mut rng = Rng64::new(12001);
+    let ys_fd: Vec<Vec64> = (0..6).map(|_| rng.unit_vec64()).collect();
+    let q_read = rng.unit_vec64();
+    let target = rng.unit_vec64();
+    let negs: Vec<Vec64> = (0..3).map(|_| rng.unit_vec64()).collect();
+    let eps = 3e-7;
+
+    // A1: Path A spotlight readout (q_spot = None -> exercises self.q_event + Gram-Schmidt spotlight!)
+    let mut m_spot = ClampedRelay4096::new(
+        12002,
+        ClampedRelayConfig {
+            use_spotlight: true,
+            init_tau: 0.005,
+            ..ClampedRelayConfig::default()
+        },
+    );
+    let (_, g_spot) =
+        m_spot.spotlight_readout_loss_and_grad(&ys_fd, None, &q_read, true, &target, &negs);
+    let mut max_err_spot = 0.0f64;
+    let mut max_g_spot = 0.0f64;
+
+    macro_rules! check_fd_spot_read {
+        ($field:ident, $gfield:ident, $idxs:expr) => {
+            for &idx in &$idxs {
+                let orig = m_spot.$field[idx];
+                m_spot.$field[idx] = orig + eps;
+                let lp = m_spot
+                    .spotlight_readout_loss_and_grad(&ys_fd, None, &q_read, true, &target, &negs)
+                    .0;
+                m_spot.$field[idx] = orig - eps;
+                let lm = m_spot
+                    .spotlight_readout_loss_and_grad(&ys_fd, None, &q_read, true, &target, &negs)
+                    .0;
+                m_spot.$field[idx] = orig;
+                let num = (lp - lm) / (2.0 * eps);
+                let ana = g_spot.$gfield[idx];
+                max_err_spot = max_err_spot.max((num - ana).abs());
+                max_g_spot = max_g_spot.max(ana.abs());
+            }
+        };
+    }
+    check_fd_spot_read!(bos, bos, [0, 17, 63]);
+    check_fd_spot_read!(q_event, q_event, [3, 29, 58]);
+    check_fd_spot_read!(l1, l1, [5, 777, 3011]);
+    check_fd_spot_read!(r1, r1, [19, 1402, 3890]);
+    check_fd_spot_read!(l2, l2, [11, 1024, 2999]);
+    check_fd_spot_read!(r2, r2, [23, 2048, 4001]);
+    for which in 0..2 {
+        let orig = if which == 0 { m_spot.tau1 } else { m_spot.tau2 };
+        if which == 0 {
+            m_spot.tau1 = orig + eps;
+        } else {
+            m_spot.tau2 = orig + eps;
+        }
+        let lp = m_spot
+            .spotlight_readout_loss_and_grad(&ys_fd, None, &q_read, true, &target, &negs)
+            .0;
+        if which == 0 {
+            m_spot.tau1 = orig - eps;
+        } else {
+            m_spot.tau2 = orig - eps;
+        }
+        let lm = m_spot
+            .spotlight_readout_loss_and_grad(&ys_fd, None, &q_read, true, &target, &negs)
+            .0;
+        if which == 0 {
+            m_spot.tau1 = orig;
+        } else {
+            m_spot.tau2 = orig;
+        }
+        let num = (lp - lm) / (2.0 * eps);
+        let ana = if which == 0 { g_spot.tau1 } else { g_spot.tau2 };
+        max_err_spot = max_err_spot.max((num - ana).abs());
+        max_g_spot = max_g_spot.max(ana.abs());
+    }
+
+    // Also verify P8 & Q8 gradients on spotlight_crystallize_loss_and_grad
+    let (_, g_crys) = m_spot.spotlight_crystallize_loss_and_grad(&ys_fd, None, &target);
+    let mut max_err_crys = 0.0f64;
+    for &idx in &[0usize, 137, 509] {
+        let orig_p = m_spot.p8[idx];
+        m_spot.p8[idx] = orig_p + eps;
+        let lp = m_spot.spotlight_crystallize_loss_and_grad(&ys_fd, None, &target).0;
+        m_spot.p8[idx] = orig_p - eps;
+        let lm = m_spot.spotlight_crystallize_loss_and_grad(&ys_fd, None, &target).0;
+        m_spot.p8[idx] = orig_p;
+        max_err_crys = max_err_crys.max(((lp - lm) / (2.0 * eps) - g_crys.p8[idx]).abs());
+
+        let orig_q = m_spot.q8[idx];
+        m_spot.q8[idx] = orig_q + eps;
+        let lp = m_spot.spotlight_crystallize_loss_and_grad(&ys_fd, None, &target).0;
+        m_spot.q8[idx] = orig_q - eps;
+        let lm = m_spot.spotlight_crystallize_loss_and_grad(&ys_fd, None, &target).0;
+        m_spot.q8[idx] = orig_q;
+        max_err_crys = max_err_crys.max(((lp - lm) / (2.0 * eps) - g_crys.q8[idx]).abs());
+    }
+
+    // A2: Path B fused QK-gated bridge gradient check
+    let mut m_br = ClampedRelay4096::default_fused(12003);
+    let token_w = vec![0.45, 0.0, 0.90, 0.65, 0.0, 0.35];
+    let (_, g_br) = m_br.bridge_loss_and_grad(&ys_fd, &token_w, 1, 4, &negs);
+    let mut max_err_br = 0.0f64;
+    let mut max_g_br = 0.0f64;
+
+    macro_rules! check_fd_br {
+        ($field:ident, $gfield:ident, $idxs:expr) => {
+            for &idx in &$idxs {
+                let orig = m_br.$field[idx];
+                m_br.$field[idx] = orig + eps;
+                let lp = m_br.bridge_loss_and_grad(&ys_fd, &token_w, 1, 4, &negs).0;
+                m_br.$field[idx] = orig - eps;
+                let lm = m_br.bridge_loss_and_grad(&ys_fd, &token_w, 1, 4, &negs).0;
+                m_br.$field[idx] = orig;
+                let num = (lp - lm) / (2.0 * eps);
+                let ana = g_br.$gfield[idx];
+                max_err_br = max_err_br.max((num - ana).abs());
+                max_g_br = max_g_br.max(ana.abs());
+            }
+        };
+    }
+    check_fd_br!(bos, bos, [1, 31]);
+    check_fd_br!(l1, l1, [9, 1700]);
+    check_fd_br!(r1, r1, [14, 2500]);
+    check_fd_br!(l2, l2, [7, 1900]);
+    check_fd_br!(r2, r2, [21, 3300]);
+    check_fd_br!(p8, p8, [2, 260]);
+    check_fd_br!(q8, q8, [5, 410]);
+    check_fd_br!(w_src, w_src, [13, 1234]);
+    for r in [0usize, 1, 3] {
+        let orig = m_br.v_reg[r][7];
+        m_br.v_reg[r][7] = orig + eps;
+        let lp = m_br.bridge_loss_and_grad(&ys_fd, &token_w, 1, 4, &negs).0;
+        m_br.v_reg[r][7] = orig - eps;
+        let lm = m_br.bridge_loss_and_grad(&ys_fd, &token_w, 1, 4, &negs).0;
+        m_br.v_reg[r][7] = orig;
+        let num = (lp - lm) / (2.0 * eps);
+        let ana = g_br.v_reg[r][7];
+        max_err_br = max_err_br.max((num - ana).abs());
+        max_g_br = max_g_br.max(ana.abs());
+    }
+    {
+        let orig = m_br.v_dir[0][11];
+        m_br.v_dir[0][11] = orig + eps;
+        let lp = m_br.bridge_loss_and_grad(&ys_fd, &token_w, 1, 4, &negs).0;
+        m_br.v_dir[0][11] = orig - eps;
+        let lm = m_br.bridge_loss_and_grad(&ys_fd, &token_w, 1, 4, &negs).0;
+        m_br.v_dir[0][11] = orig;
+        let num = (lp - lm) / (2.0 * eps);
+        let ana = g_br.v_dir[0][11];
+        max_err_br = max_err_br.max((num - ana).abs());
+        max_g_br = max_g_br.max(ana.abs());
+    }
+
+    println!(
+        "  [Part A · 梯度体检] Spotlight max_err={:.3e} (|g|={:.3e}) | Crystallize max_err={:.3e} | FusedBridge max_err={:.3e} (|g|={:.3e})",
+        max_err_spot, max_g_spot, max_err_crys, max_err_br, max_g_br
+    );
+    assert!(max_err_spot < 1e-8, "Spotlight grad mismatch: {}", max_err_spot);
+    assert!(max_err_crys < 1e-8, "Crystallize grad mismatch: {}", max_err_crys);
+    assert!(max_err_br < 1e-8, "Fused bridge grad mismatch: {}", max_err_br);
+    assert!(max_g_spot > 1e-4 && max_g_br > 1e-4);
+
+    // ------------------------------------------------------------------------
+    // Part B: Long-Sentence Orthogonal Spotlight Rescue + Bidirectional Meet
+    // ------------------------------------------------------------------------
+    let protos = rng.orthogonal_prototypes(48);
+    let q_narrator = protos[0];
+    let v_bridge = protos[1];
+    let q_target = protos[2];
+    let v_filler_base = &protos[8..44];
+
+    // Bidirectional meet-in-the-middle on a noisy 2-hop sequence:
+    //   [fillers..., narrator(q1), bridge(story), target(q2), fillers...]
+    let mut seq_meet = Vec::new();
+    for f in &v_filler_base[0..6] {
+        seq_meet.push(*f);
+    }
+    seq_meet.push(q_narrator);
+    let bridge_pos = seq_meet.len();
+    seq_meet.push(v_bridge);
+    seq_meet.push(q_target);
+    for f in &v_filler_base[6..12] {
+        seq_meet.push(*f);
+    }
+    let meet_relay = ClampedRelay4096::default_fused(12004);
+    let (best_meet_idx, best_meet_score, all_meet_scores) =
+        meet_relay.score_bidirectional_meet(&seq_meet, &q_narrator, &q_target);
+    let max_filler_meet = all_meet_scores
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != bridge_pos && i != bridge_pos - 1 && i != bridge_pos + 1)
+        .map(|(_, &s)| s)
+        .fold(0.0f64, f64::max);
+    println!(
+        "  [Part B1 · 双向夹逼会师] bridge_pos={} -> top1={} | score={:.4} vs max_filler={:.4}",
+        bridge_pos, best_meet_idx, best_meet_score, max_filler_meet
+    );
+    assert_eq!(best_meet_idx, bridge_pos, "Bidirectional meet must pinpoint the 2-hop bridge token");
+    assert!(best_meet_score > max_filler_meet * 3.0);
+
+    // Long-sentence (34 tokens) orthogonal spotlight vs blind global S^{4095}
+    let mut relay_spot = ClampedRelay4096::new(
+        12005,
+        ClampedRelayConfig {
+            use_spotlight: true,
+            ..ClampedRelayConfig::default()
+        },
+    );
+    let mut relay_blind = ClampedRelay4096::new(
+        12005,
+        ClampedRelayConfig {
+            use_spotlight: false,
+            ..ClampedRelayConfig::default()
+        },
+    );
+    // 4 short training patterns (6 tokens each), then zero-shot test on 34-token noisy sentence!
+    let pairs = [
+        (protos[0], protos[4]),
+        (protos[1], protos[5]),
+        (protos[2], protos[6]),
+        (protos[3], protos[7]),
+    ];
+    for step in 0..80 {
+        let pi = step % pairs.len();
+        let (q_i, t_i) = pairs[pi];
+        let mut short_seq = vec![
+            v_filler_base[step % 10],
+            v_filler_base[(step + 3) % 10],
+            q_i,
+            t_i,
+            v_filler_base[(step + 7) % 10],
+            v_filler_base[(step + 9) % 10],
+        ];
+        let neg_pair: Vec<Vec64> = pairs
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| k != pi)
+            .map(|(_, &(_, tj))| tj)
+            .collect();
+        let (_, gs) = relay_spot.spotlight_readout_loss_and_grad(
+            &short_seq,
+            Some(&q_i),
+            &q_i,
+            true,
+            &t_i,
+            &neg_pair,
+        );
+        relay_spot.apply_grad(&gs, 0.015);
+        let (_, gb) = relay_blind.spotlight_readout_loss_and_grad(
+            &short_seq,
+            Some(&q_i),
+            &q_i,
+            true,
+            &t_i,
+            &neg_pair,
+        );
+        relay_blind.apply_grad(&gb, 0.015);
+        short_seq.clear();
+    }
+    let mut spot_hits = 0usize;
+    let mut blind_hits = 0usize;
+    let mut spot_cos_sum = 0.0;
+    let mut blind_cos_sum = 0.0;
+    for (pi, &(q_i, t_i)) in pairs.iter().enumerate() {
+        let mut long_seq = Vec::with_capacity(34);
+        for f in &v_filler_base[0..16] {
+            long_seq.push(*f);
+        }
+        long_seq.push(q_i);
+        long_seq.push(t_i);
+        for f in &v_filler_base[16..32] {
+            long_seq.push(*f);
+        }
+        let cs = relay_spot.forward_spotlight_table(&long_seq, Some(&q_i));
+        let vs = normalize64(&cs.readout(&q_i, true));
+        let best_s = pairs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| cos64(&vs, &a.1 .1).partial_cmp(&cos64(&vs, &b.1 .1)).unwrap())
+            .unwrap()
+            .0;
+        if best_s == pi {
+            spot_hits += 1;
+        }
+        spot_cos_sum += cos64(&vs, &t_i);
+
+        let cb = relay_blind.forward_spotlight_table(&long_seq, Some(&q_i));
+        let vb = normalize64(&cb.readout(&q_i, true));
+        let best_b = pairs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| cos64(&vb, &a.1 .1).partial_cmp(&cos64(&vb, &b.1 .1)).unwrap())
+            .unwrap()
+            .0;
+        if best_b == pi {
+            blind_hits += 1;
+        }
+        blind_cos_sum += cos64(&vb, &t_i);
+    }
+    let spot_cos = spot_cos_sum / pairs.len() as f64;
+    let blind_cos = blind_cos_sum / pairs.len() as f64;
+    println!(
+        "  [Part B2 · 34词长句抗衰减] OrthogonalSpotlight={}/{} (cos={:+.4}) vs BlindGlobal={}/{} (cos={:+.4})",
+        spot_hits,
+        pairs.len(),
+        spot_cos,
+        blind_hits,
+        pairs.len(),
+        blind_cos
+    );
+    assert_eq!(spot_hits, pairs.len(), "Spotlight must achieve 4/4 on 34-token zero-shot long sentences");
+    assert!(spot_cos > 0.65 && spot_cos > blind_cos);
+
+    // ------------------------------------------------------------------------
+    // Part C: End-to-End HermitCrabV2 Mainline Fusion + 8×8 GL(8) Reversible
+    //         Tree Shell-Peeling + 0-bit Freeze Audit
+    // ------------------------------------------------------------------------
+    let mut v2 = HermitCrabV2::new(&["己", "封赏", "平定", "否认"], "己", 12010);
+    let corpus = [
+        &["刘邦", "封赏", "韩信", "为", "齐王"][..],
+        &["张良", "辅助", "刘邦", "定", "关中"][..],
+        &["老王", "否认", "李四", "支持", "韩信"][..],
+        &["韩信", "平定", "齐地", "立下", "大功"][..],
+    ];
+    let encoded: Vec<Vec<usize>> = corpus
+        .iter()
+        .map(|s| v2.converter.encode_clause_mut(s))
+        .collect();
+    v2.converter.train_corpus(&encoded, 6, 0.02, 0.15, 2, 0.0, 0.8);
+    v2.converter.freeze();
+
+    let ys_list: Vec<Vec<Vec64>> = corpus
+        .iter()
+        .map(|s| {
+            let owned: Vec<String> = s.iter().map(|w| (*w).to_string()).collect();
+            v2.converter.convert_clause_strings(&owned)
+        })
+        .collect();
+
+    // Train Stage 1 (`DecoupledBridgeQK64`) briefly, then train Stage 2 (`ClampedRelay4096`)
+    // via its exact dual-anchor QK gate (`dual_anchor_qk_weights`).
+    let neg_pool: Vec<Vec64> = ys_list.iter().flatten().copied().collect();
+    let ones5 = vec![1.0; 5];
+    for step in 0..12 {
+        let si = step % ys_list.len();
+        let negs_step = vec![neg_pool[step % neg_pool.len()], neg_pool[(step + 5) % neg_pool.len()]];
+        let (_, g) = v2.bridge_pool.active.rotating_bridge_loss_and_grad(
+            &ys_list[si],
+            &ones5,
+            &[2],
+            &[vec![0, 4]],
+            &[negs_step],
+        );
+        v2.bridge_pool.active.apply_grad(&g, 0.03, 1e-4);
+    }
+    v2.bridge_pool.seal_active_shell();
+
+    for step in 0..20 {
+        let si = step % ys_list.len();
+        let ys = &ys_list[si];
+        let token_w = ClampedRelay4096::dual_anchor_qk_weights(
+            &v2.bridge_pool.frozen_shells[0],
+            ys,
+            0,
+            2,
+            true,
+        );
+        let negs_step = vec![neg_pool[(step + 3) % neg_pool.len()], neg_pool[(step + 7) % neg_pool.len()]];
+        let (_, g) = v2.clamped_relay.bridge_loss_and_grad(ys, &token_w, 0, 2, &negs_step);
+        v2.clamped_relay.apply_grad(&g, 0.008);
+    }
+    v2.clamped_relay.freeze();
+
+    let (all_ok, ok_cnt, frozen_cnt) = v2.audit_0bit_integrity();
+    assert!(all_ok && ok_cnt == frozen_cnt && frozen_cnt >= 2);
+
+    // Run unified fused readout (`HermitCrabV2::extract_fused_bridge`) on two clauses
+    let shell0 = &v2.bridge_pool.frozen_shells[0];
+    let (ro_main_0, ro_clamp_0) = v2.extract_fused_bridge(shell0, &ys_list[0], 0, 2, false, 0.45);
+    let (ro_main_2, ro_clamp_2) = v2.extract_fused_bridge(shell0, &ys_list[2], 0, 2, false, 0.45);
+
+    // Ephemeral 4,096D table MUST be dropped to 0 live floats!
+    assert_eq!(ro_clamp_0.live_table_floats, 0);
+    assert_eq!(ro_clamp_2.live_table_floats, 0);
+
+    // Strictly local-space centered cosine fusion (ZERO cross-space vector addition!)
+    let zero_mu = [0.0; D];
+    let fused_self = ClampedRelay4096::score_fused_local_cos(
+        &ro_main_0,
+        &ro_main_0,
+        &zero_mu,
+        &ro_clamp_0,
+        &ro_clamp_0,
+        &zero_mu,
+        0.5,
+        0.5,
+    );
+    let fused_diff = ClampedRelay4096::score_fused_local_cos(
+        &ro_main_0,
+        &ro_main_2,
+        &zero_mu,
+        &ro_clamp_0,
+        &ro_clamp_2,
+        &zero_mu,
+        0.5,
+        0.5,
+    );
+    assert!((fused_self - 1.0).abs() < 1e-6);
+    assert!(fused_self > fused_diff);
+
+    // Compose crystallized `8×8` `GL(8)` operators into a 2-layer nested tree:
+    //   M_tree = M_outer * M_inner (non-commutative!)
+    //   Peel outer shell: M_outer^{-1} * M_tree == M_inner (exact reversible cos > 0.999999!)
+    let m_outer = ro_clamp_2.gl8_op;
+    let m_inner = ro_clamp_0.gl8_op;
+    let m_oi = mat8_mul(&m_outer, &m_inner);
+    let m_io = mat8_mul(&m_inner, &m_outer);
+    let comm_cos = mat8_cos(&m_oi, &m_io);
+    let m_outer_inv = mat8_inv(&m_outer).expect("Crystallized GL(8) operator must be invertible");
+    let peeled_inner = mat8_mul(&m_outer_inv, &m_oi);
+    let peel_cos = mat8_cos(&peeled_inner, &m_inner);
+
+    println!(
+        "  [Part C · 主线融合 + 8×8可逆剥壳] 0-bit={}/{}(ok={}) | live_4096D={} | fused_self={:.4}>diff={:+.4} | noncomm_cos={:.4} | peel_cos={:.6} ({:.2}s)",
+        ok_cnt,
+        frozen_cnt,
+        all_ok,
+        ro_clamp_0.live_table_floats,
+        fused_self,
+        fused_diff,
+        comm_cos,
+        peel_cos,
+        t0.elapsed().as_secs_f64()
+    );
+    assert!(comm_cos < 0.9999, "Crystallized GL(8) operators must be non-commutative");
+    assert!(peel_cos > 0.999999, "Reversible GL(8) shell peeling failed: {}", peel_cos);
+}
+
+#[test]
+fn v2_acc13_backward_gap_recovery_z0_spotlight_and_hippocampus_loop() {
+    println!("\n=== V2-ACC-13: Backward Gap-Driven Clue Recovery (`q_gap -> Frozen Z0 (⊥P1) + Hippocampus`) ===");
+    let t0 = Instant::now();
+
+    // 1. Exact central finite-difference gradient check (< 1e-8) on production `gap_recovery_loss_and_grad`
+    let mut rng = Rng64::new(13001);
+    let mut relay = ClampedRelay4096::new(
+        13002,
+        ClampedRelayConfig {
+            init_tau: 0.005,
+            ..ClampedRelayConfig::default()
+        },
+    );
+    let ys_fd: Vec<Vec64> = (0..6).map(|_| rng.unit_vec64()).collect();
+    let p1_l = vec![rng.unit_vec64()];
+    let r_gap = rng.unit_vec64();
+    let m_p1 = bridge64_to_gl8(&rng.unit_vec64(), 0.45);
+    let target_m = bridge64_to_gl8(&rng.unit_vec64(), 0.45);
+    let eps = 3e-7;
+
+    let (_, g_pres) =
+        relay.gap_recovery_loss_and_grad(&ys_fd, 0.50, &p1_l, &r_gap, &m_p1, &target_m, 0.60, 1.0, false);
+    let mut max_err = 0.0f64;
+    let mut max_g = 0.0f64;
+    macro_rules! check_fd_rec {
+        ($field:ident, $gfield:ident, $idxs:expr) => {
+            for &idx in &$idxs {
+                let orig = relay.$field[idx];
+                relay.$field[idx] = orig + eps;
+                let lp = relay
+                    .gap_recovery_loss_and_grad(&ys_fd, 0.50, &p1_l, &r_gap, &m_p1, &target_m, 0.60, 1.0, false)
+                    .0;
+                relay.$field[idx] = orig - eps;
+                let lm = relay
+                    .gap_recovery_loss_and_grad(&ys_fd, 0.50, &p1_l, &r_gap, &m_p1, &target_m, 0.60, 1.0, false)
+                    .0;
+                relay.$field[idx] = orig;
+                let num = (lp - lm) / (2.0 * eps);
+                let ana = g_pres.$gfield[idx];
+                max_err = max_err.max((num - ana).abs());
+                max_g = max_g.max(ana.abs());
+            }
+        };
+    }
+    check_fd_rec!(bos, bos, [0, 29]);
+    check_fd_rec!(w_gap, w_gap, [0, 513, 2049, 4095]);
+    check_fd_rec!(l1, l1, [7, 1300]);
+    check_fd_rec!(r1, r1, [11, 2200]);
+    check_fd_rec!(l2, l2, [13, 1800]);
+    check_fd_rec!(r2, r2, [19, 3100]);
+
+    let (_, g_abs) =
+        relay.gap_recovery_loss_and_grad(&ys_fd, 0.50, &p1_l, &r_gap, &m_p1, &target_m, 0.60, 1.0, true);
+    let orig = relay.w_gap[777];
+    relay.w_gap[777] = orig + eps;
+    let lp = relay
+        .gap_recovery_loss_and_grad(&ys_fd, 0.50, &p1_l, &r_gap, &m_p1, &target_m, 0.60, 1.0, true)
+        .0;
+    relay.w_gap[777] = orig - eps;
+    let lm = relay
+        .gap_recovery_loss_and_grad(&ys_fd, 0.50, &p1_l, &r_gap, &m_p1, &target_m, 0.60, 1.0, true)
+        .0;
+    relay.w_gap[777] = orig;
+    let abs_err = ((lp - lm) / (2.0 * eps) - g_abs.w_gap[777]).abs();
+    assert!(max_err < 1e-8 && abs_err < 1e-8 && max_g > 1e-4);
+
+    // 2. Orthogonal-complement (`u_l ⊥ Pass 1`) frozen-Z0 recovery + Present vs Absent separation
+    let protos = rng.orthogonal_prototypes(32);
+    let main_a = protos[0];
+    let main_b = protos[1];
+    let clue_k = protos[2];
+    let clue_pos = protos[3];
+    let clue_neg = protos[4];
+    let fillers: Vec<Vec64> = (0..24).map(|_| rng.unit_vec64()).collect();
+    let m_main = bridge64_to_gl8(&main_b, 0.45);
+    let m_tgt_pos = mat8_mul(&bridge64_to_gl8(&clue_pos, 0.60), &m_main);
+    let m_tgt_neg = mat8_mul(&bridge64_to_gl8(&clue_neg, 0.60), &m_main);
+
+    let mut rec_model = ClampedRelay4096::new(
+        13003,
+        ClampedRelayConfig {
+            init_tau: 0.012,
+            ..ClampedRelayConfig::default()
+        },
+    );
+    for step in 0..220 {
+        let mode = step % 3;
+        let mut seq = vec![
+            fillers[(step * 5) % 24],
+            fillers[(step * 5 + 1) % 24],
+            fillers[(step * 5 + 2) % 24],
+        ];
+        if mode == 0 {
+            seq.push(clue_k);
+            seq.push(clue_pos);
+        } else if mode == 1 {
+            seq.push(clue_k);
+            seq.push(clue_neg);
+        } else {
+            seq.push(fillers[(step * 7 + 7) % 24]);
+            seq.push(fillers[(step * 7 + 11) % 24]);
+        }
+        seq.push(fillers[(step * 3 + 13) % 24]);
+        seq.push(main_a);
+        seq.push(main_b);
+        seq.push(fillers[(step * 11 + 15) % 24]);
+        seq.push(fillers[(step * 11 + 17) % 24]);
+        let fz = rec_model.build_frozen_z0(&seq, 0.50);
+        let p1 = rec_model.recover_from_frozen_z0(&fz, &main_a, &[], 1.0);
+        let tgt = if mode == 0 { &m_tgt_pos } else { &m_tgt_neg };
+        let (_, g) = rec_model.gap_recovery_loss_and_grad(
+            &seq,
+            0.50,
+            &[p1.u_l],
+            &clue_k,
+            &m_main,
+            tgt,
+            0.60,
+            1.0,
+            mode == 2,
+        );
+        rec_model.apply_grad(&g, 0.012);
+    }
+    let q_gap = rec_model.encode_gap_query(&clue_k);
+    // Test on 30-token sequence with buried clue vs absent-clue trap!
+    let mut seq_pres = vec![fillers[0], fillers[1], fillers[2], clue_k, clue_pos];
+    for i in 3..20 {
+        seq_pres.push(fillers[i]);
+    }
+    seq_pres.push(main_a);
+    seq_pres.push(main_b);
+    for i in 20..24 {
+        seq_pres.push(fillers[i]);
+    }
+    let mut seq_abs = seq_pres.clone();
+    seq_abs[3] = fillers[18];
+    seq_abs[4] = fillers[19];
+
+    let fz_p = rec_model.build_frozen_z0(&seq_pres, 0.50);
+    let p1_p = rec_model.recover_from_frozen_z0(&fz_p, &main_a, &[], 1.0);
+    let p2_p = rec_model.recover_from_frozen_z0(&fz_p, &q_gap, &[p1_p.u_l], 1.0);
+    let orth_err = dot64(&p2_p.u_l, &p1_p.u_l).abs();
+    assert!(orth_err < 1e-7);
+    assert_eq!(p2_p.live_table_floats, 0);
+
+    let fz_a = rec_model.build_frozen_z0(&seq_abs, 0.50);
+    let p1_a = rec_model.recover_from_frozen_z0(&fz_a, &main_a, &[], 1.0);
+    let p2_a = rec_model.recover_from_frozen_z0(&fz_a, &q_gap, &[p1_a.u_l], 1.0);
+    assert!(
+        p2_p.energy > p2_a.energy * 4.0 && cos64(&p2_p.v_cap, &clue_pos) > cos64(&p2_p.v_cap, &clue_neg),
+        "Present energy {:.4} must strongly exceed Absent {:.4} and match clue_pos",
+        p2_p.energy,
+        p2_a.energy
+    );
+
+    // 3. End-to-End `HermitCrabV2::recover_logic_gap_from_hippocampus` (final-position `海拔缺氧` + Mystery Trap `∅`!)
+    let mut v2 = HermitCrabV2::new(&["己", "引发", "排除"], "己", 13010);
+    let room_idx = v2.add_projector_logic_room(
+        "医疗逻辑房",
+        &[
+            ("细菌感染".to_string(), "肺部炎症".to_string()),
+            ("肺部炎症".to_string(), "血氧下降".to_string()),
+            ("海拔缺氧".to_string(), "血氧下降".to_string()),
+        ],
+        13011,
+    );
+    let paras = [
+        "门诊 大厅 今天 上午 调试 新 挂号 打印 终端",
+        "前天 患者 刚 从 高原 景区 返程 经历 严重 海拔缺氧",
+        "药房 核对 常规 生理盐水 与 纱布 绷带 库存",
+        "急诊 检测 患者 血氧下降 影像 排除 肺部炎症 且无 细菌感染",
+    ];
+    let mut enc = Vec::new();
+    for (pid, text) in paras.iter().enumerate() {
+        let ws: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
+        for w in &ws {
+            v2.hippo.intern_word(w);
+        }
+        v2.hippo.ingest_words(pid, &ws);
+        enc.push(v2.converter.encode_strings_mut(&ws));
+    }
+    for c in &["细菌感染", "肺部炎症", "血氧下降", "海拔缺氧"] {
+        v2.converter.encode_strings_mut(&[(*c).to_string()]);
+    }
+    v2.converter.train_corpus(&enc, 8, 0.02, 0.15, 2, 0.0, 0.8);
+    v2.converter.freeze();
+    v2.clamped_relay.freeze();
+    assert!(v2.audit_0bit_integrity().0);
+
+    let hit = v2
+        .recover_logic_gap_from_hippocampus(room_idx, "血氧下降", &["肺部炎症", "细菌感染"], 3)
+        .expect("Must recall final-position 海拔缺氧 from Paragraph 1 via bilateral Z0 spotlight");
+    assert_eq!(hit.0, 1);
+    assert_eq!(hit.1, "海拔缺氧");
+    assert!(hit.3 < 0.05);
+
+    // Negative control: same room without Paragraph 1 -> MUST return honest `None` (∅)!
+    let mut v2_mystery = HermitCrabV2::new(&["己", "引发", "排除"], "己", 13010);
+    v2_mystery.converter = v2.converter.clone();
+    v2_mystery.clamped_relay = v2.clamped_relay.clone();
+    v2_mystery.logic_rooms = v2.logic_rooms.clone();
+    for &pid in &[0usize, 2, 3] {
+        let ws: Vec<String> = paras[pid].split_whitespace().map(|s| s.to_string()).collect();
+        v2_mystery.hippo.ingest_words(pid, &ws);
+    }
+    let miss = v2_mystery.recover_logic_gap_from_hippocampus(
+        room_idx,
+        "血氧下降",
+        &["肺部炎症", "细菌感染"],
+        3,
+    );
+    assert!(miss.is_none(), "Mystery trap must return honest None (∅), got {:?}", miss);
+
+    println!(
+        "  梯度={:.3e}/{:.3e} | ⊥Pass1={:.3e} | 30词能量: Present={:.4} vs Absent={:.4} | 跨段海马体回捞=P{}({}) viol={:.4} | 悬案拒答=∅ ({:.2}s)",
+        max_err,
+        abs_err,
+        orth_err,
+        p2_p.energy,
+        p2_a.energy,
+        hit.0,
+        hit.1,
+        hit.3,
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+// ============================================================================
+// V2-ACC-14: Mini-BERT Hippocampus Integration + Distance-Agnostic Gated `Z_0`
+// ============================================================================
+#[test]
+fn v2_acc14_mini_bert_hippocampus_and_distance_agnostic_gated_z0() {
+    use hermitcrab_rs::v2::{MaterialRecallSource, RealizeSource};
+
+    println!("\n===========================================================================");
+    println!("  [V2-ACC-14] 小BERT海马体接入 + 距离无关门控Z0 + 异序报警 + 无模板原句直出");
+    println!("===========================================================================");
+    let t0 = Instant::now();
+
+    // 1. Exact finite-difference check for `ClampedRelay4096::forget_logit` in `bridge_loss_and_grad`
+    let mut rng = Rng64::new(14001);
+    let mut relay = ClampedRelay4096::default_fused(14002);
+    let ys: Vec<Vec64> = (0..7).map(|_| rng.unit_vec64()).collect();
+    let token_w = vec![0.4, 0.9, 0.25, 0.85, 0.6, 0.15, 0.7];
+    let negs: Vec<Vec64> = (0..3).map(|_| rng.unit_vec64()).collect();
+    let (_, grad) = relay.bridge_loss_and_grad(&ys, &token_w, 1, 5, &negs);
+    let eps = 1e-6;
+    let old_fl = relay.forget_logit;
+    relay.forget_logit = old_fl + eps;
+    let lp = relay.bridge_loss_and_grad(&ys, &token_w, 1, 5, &negs).0;
+    relay.forget_logit = old_fl - eps;
+    let lm = relay.bridge_loss_and_grad(&ys, &token_w, 1, 5, &negs).0;
+    relay.forget_logit = old_fl;
+    let num_fl = (lp - lm) / (2.0 * eps);
+    let fl_err = (num_fl - grad.forget_logit).abs();
+    assert!(
+        fl_err < 1e-7,
+        "forget_logit analytical grad error too large: {:.3e} (num={:.6}, ana={:.6})",
+        fl_err,
+        num_fl,
+        grad.forget_logit
+    );
+
+    // 2. Physical-Distance Invariance: 0 fillers vs 25 intervening glue/filler tokens (`w_t = 0.0`)
+    //    Old hardcoded `decay=0.50` decays by `0.50^25 ≈ 3e-8`; gated `Z_0` must preserve `1.000000`!
+    let orth = rng.orthogonal_prototypes(32);
+    let clue_k = orth[0];
+    let clue_v = orth[1];
+    let seq_adj = vec![orth[2], clue_k, clue_v, orth[3]];
+    let w_adj = vec![1.0, 1.0, 1.0, 1.0];
+
+    let mut seq_far = vec![orth[2], clue_k];
+    let mut w_far = vec![1.0, 1.0];
+    for f in 0..25 {
+        seq_far.push(orth[4 + (f % 24)]);
+        w_far.push(0.0); // Glue / irrelevant modifiers skipped losslessly!
+    }
+    seq_far.push(clue_v);
+    w_far.push(1.0);
+    seq_far.push(orth[3]);
+    w_far.push(1.0);
+
+    let fz_adj = relay.build_frozen_z0_gated(&seq_adj, &w_adj);
+    let fz_far = relay.build_frozen_z0_gated(&seq_far, &w_far);
+    let mut max_z0_diff = 0.0f64;
+    for i in 0..fz_adj.z0.len() {
+        max_z0_diff = max_z0_diff.max((fz_adj.z0[i] - fz_far.z0[i]).abs());
+    }
+    assert!(
+        max_z0_diff < 1e-12,
+        "25 skipped glue tokens must produce EXACT 0.0 physical-distance decay (diff={:.3e})",
+        max_z0_diff
+    );
+
+    // Compare against legacy fixed exponential decay (proving why fixed decay failed!)
+    let fz_fixed_adj = relay.build_frozen_z0(&seq_adj, 0.50);
+    let fz_fixed_far = relay.build_frozen_z0(&seq_far, 0.50);
+    let r_gated_adj = relay.recover_from_frozen_z0(&fz_adj, &clue_k, &[], 1.0);
+    let r_gated_far = relay.recover_from_frozen_z0(&fz_far, &clue_k, &[], 1.0);
+    let r_fixed_adj = relay.recover_from_frozen_z0(&fz_fixed_adj, &clue_k, &[], 1.0);
+    let r_fixed_far = relay.recover_from_frozen_z0(&fz_fixed_far, &clue_k, &[], 1.0);
+    let gated_cos = cos64(&r_gated_adj.v_cap, &r_gated_far.v_cap);
+    assert!(gated_cos > 0.999_999);
+    assert!(
+        (r_gated_adj.energy - r_gated_far.energy).abs() < 1e-12,
+        "Gated energy must be bit-identical across 25 glue tokens"
+    );
+
+    // 3. Full `HermitCrabV2` + Mini-BERT `hippo_bert` closed loop:
+    //    - Verbatim memorization + 0-bit prefix integrity;
+    //    - Order-reversal detection (`韩信封刘邦为齐王` vs `刘邦封韩信为齐王`);
+    //    - Distance-agnostic `recover_logic_gap_via_hippo_bert` + `EpisodicVerbatim` realization!
+    let mut v2 = HermitCrabV2::new(&["己", "引发", "排除"], "己", 14010);
+    let foundation_sents: Vec<String> = vec![
+        "刘邦封韩信为齐王。",
+        "刘邦封彭越为梁王。",
+        "刘邦封英布为淮南王。",
+        "周宁封林青为队长。",
+        "周宁封阿明为船长。",
+        "前天患者从高原返程经历严重海拔缺氧。",
+        "急诊检测血氧下降并排除肺部炎症。",
+    ]
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect();
+    let _rep = v2.hippo_bert.train_foundation(&foundation_sents, 10);
+    let prefix_n = v2.hippo_bert.episodic.len();
+    let prefix_ck0 = v2.hippo_bert.episodic.prefix_checksum(prefix_n);
+
+    // Append new verbatim encyclopedia facts and verify 0-bit prefix integrity
+    let _ = v2.memorize_verbatim_episode(0, "巧克力含有大量可可碱。");
+    let _ = v2.memorize_verbatim_episode(1, "犬类摄入可可碱会导致急性中毒。");
+    assert_eq!(
+        v2.hippo_bert.episodic.prefix_checksum(prefix_n),
+        prefix_ck0,
+        "Appending new episodes must preserve 0-bit prefix checksum!"
+    );
+
+    // Verbatim QA hit preserves original text intact
+    let hits_ok = v2.recall_and_verify_qa("巧克力含有什么成分", 3);
+    assert!(
+        !hits_ok.is_empty() && hits_ok[0].verbatim_text == "巧克力含有大量可可碱。",
+        "Verbatim encyclopedia entry must be recalled intact: {:?}",
+        hits_ok
+    );
+    assert!(!hits_ok[0].order_conflict_detected);
+    assert!(matches!(
+        hits_ok[0].recall_source,
+        MaterialRecallSource::VerbatimExact | MaterialRecallSource::DualConfirmed
+    ));
+
+    // Role-swapped trap (`韩信封刘邦为齐王。`) MUST trigger `order_conflict_detected`!
+    let hits_swap = v2.recall_and_verify_qa("韩信封刘邦为齐王。", 3);
+    assert!(
+        hits_swap.iter().any(|h| h.order_conflict_detected),
+        "Swapped-role query must trigger Mini-BERT Hippocampus order conflict: {:?}",
+        hits_swap
+    );
+
+    // Distance-agnostic `recover_logic_gap_via_hippo_bert` with `EpisodicVerbatim` realization!
+    let room_idx = v2.add_projector_logic_room(
+        "医疗逻辑房",
+        &[
+            ("细菌感染".to_string(), "肺部炎症".to_string()),
+            ("肺部炎症".to_string(), "血氧下降".to_string()),
+            ("海拔缺氧".to_string(), "血氧下降".to_string()),
+        ],
+        14020,
+    );
+    let med_paras = [
+        "前天 患者 从 高原 返程 经历 严重 海拔缺氧",
+        "急诊 检测 患者 血氧下降 排除 肺部炎症 且无 细菌感染",
+    ];
+    let mut enc = Vec::new();
+    for (pid, p) in med_paras.iter().enumerate() {
+        let ws: Vec<String> = p.split_whitespace().map(|s| s.to_string()).collect();
+        v2.hippo.ingest_words(pid + 10, &ws);
+        enc.push(v2.converter.encode_strings_mut(&ws));
+    }
+    for c in &["细菌感染", "肺部炎症", "血氧下降", "海拔缺氧"] {
+        v2.converter.encode_strings_mut(&[(*c).to_string()]);
+    }
+    v2.converter.train_corpus(&enc, 8, 0.02, 0.15, 2, 0.0, 0.8);
+    v2.converter.freeze();
+    v2.clamped_relay.freeze();
+    v2.hippo_bert.freeze_surface_recall();
+    assert!(v2.audit_0bit_integrity().0);
+
+    let gap_rec = v2
+        .recover_logic_gap_via_hippo_bert(room_idx, "血氧下降", &["肺部炎症", "细菌感染"], 11)
+        .expect("Must recover 海拔缺氧 via Mini-BERT gated Z0 and realize via HippocampusV2");
+    assert_eq!(gap_rec.concept_name, "海拔缺氧");
+    assert!(gap_rec.logic_violation < 0.05);
+    assert_eq!(gap_rec.realized.source, RealizeSource::EpisodicVerbatim);
+    assert!(gap_rec.realized.sentence.contains("海拔缺氧"));
+
+    println!(
+        "  forget_logit梯度={:.3e} | 25词跳过门控Z0误差={:.2e} (cos={:.6}, E={:.4} vs 固定decay E:{:.4}→{:.4})",
+        fl_err, max_z0_diff, gated_cos, r_gated_far.energy, r_fixed_adj.energy, r_fixed_far.energy
+    );
+    println!(
+        "  海马体原句直出=`{}` | 换位冲突拦截={} | 缺口回捞=`{}` (source={:?}, viol={:.4}) ({:.2}s)",
+        hits_ok[0].verbatim_text,
+        hits_swap.iter().any(|h| h.order_conflict_detected),
+        gap_rec.realized.sentence,
+        gap_rec.realized.source,
+        gap_rec.logic_violation,
+        t0.elapsed().as_secs_f64()
+    );
 }
