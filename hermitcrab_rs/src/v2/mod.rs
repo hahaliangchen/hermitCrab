@@ -330,7 +330,19 @@ impl HermitCrabV2 {
         let Some(ref mut h5) = self.hippo_512 else {
             return Err("未挂载 512D 海马体（请传入 --hippo-512 <hippo_512d.hcb> 后再加载向量化 RAG 资料库）".to_string());
         };
-        h5.ingest_rag_file(path, max_entries)
+        if path.extension().and_then(|s| s.to_str()) == Some("hrag") {
+            h5.load_rag_index(path)
+        } else {
+            h5.ingest_rag_file(path, max_entries)
+        }
+    }
+
+    /// Persist the mounted 512D Hippocampus's pre-encoded Vector-RAG bank to a binary `.hrag` index.
+    pub fn save_rag_index_file(&self, path: &std::path::Path) -> Result<usize, String> {
+        let Some(ref h5) = self.hippo_512 else {
+            return Err("未挂载 512D 海马体".to_string());
+        };
+        h5.save_rag_index(path)
     }
 
     /// Look up the optional Vector-RAG source label for a recalled Hippocampus entry id.

@@ -25,6 +25,83 @@ use function_gate::{
 };
 use rustc_hash::FxHashMap;
 
+/// Standard Multi-Hippocampus Socket (`一脑多官` 统一接口契约):
+/// Any specialized Hippocampus (Chinese Expression & Commonsense, Math, Code, Vision...) implements
+/// this trait so it plugs directly into the unified Reasoning Layer without leaking private hidden
+/// vectors or mutating any other module's weights (`0-bit` module isolation!).
+pub trait HippocampusPort {
+    /// Human-readable modality/specialty tag (e.g. `"chinese_512d"`, `"math"`, `"code"`, `"vision"`).
+    fn modality_name(&self) -> &'static str;
+    /// Verify `0-bit` weight integrity of this Hippocampus's frozen backbone.
+    fn verify_frozen_0bit(&self) -> bool;
+    /// One-way symbolic read (tokens, spans, roles, order conflicts; NEVER leaks private hidden vectors!).
+    fn read_input(&self, raw_text: &str) -> ReadOutput;
+    /// Append a verbatim entry + optional source label into this Hippocampus's zero-forgetting memory/RAG bank.
+    fn memorize_entry(&mut self, source_label: &str, raw_text: &str) -> usize;
+    /// Dual-path guarded Vector-RAG / episodic recall (abstains honestly with empty Vec below null floor).
+    fn recall_materials_port(&self, query: &str, top_k: usize) -> Vec<MaterialBriefing>;
+    /// Express a verified reasoning skeleton/conclusion back into this modality's natural output.
+    fn realize_from_request(&self, req: &RealizeRequest) -> RealizeResult;
+    /// Total verbatim / Vector-RAG entries currently stored in this Hippocampus.
+    fn entry_count(&self) -> usize;
+    /// Optional source citation label for an entry id.
+    fn source_of_entry(&self, entry_id: usize) -> Option<&str>;
+}
+
+impl HippocampusPort for bert512::Hippocampus512 {
+    fn modality_name(&self) -> &'static str {
+        "chinese_512d"
+    }
+    fn verify_frozen_0bit(&self) -> bool {
+        bert512::Hippocampus512::verify_frozen_0bit(self)
+    }
+    fn read_input(&self, raw_text: &str) -> ReadOutput {
+        self.read_sentence(raw_text)
+    }
+    fn memorize_entry(&mut self, source_label: &str, raw_text: &str) -> usize {
+        self.memorize_rag_entry(source_label, raw_text)
+    }
+    fn recall_materials_port(&self, query: &str, top_k: usize) -> Vec<MaterialBriefing> {
+        self.recall_materials(query, top_k)
+    }
+    fn realize_from_request(&self, req: &RealizeRequest) -> RealizeResult {
+        self.realize_sentence(req)
+    }
+    fn entry_count(&self) -> usize {
+        self.episodic.len()
+    }
+    fn source_of_entry(&self, entry_id: usize) -> Option<&str> {
+        bert512::Hippocampus512::source_of_entry(self, entry_id)
+    }
+}
+
+impl HippocampusPort for HippocampusV2 {
+    fn modality_name(&self) -> &'static str {
+        "chinese_mini_64d"
+    }
+    fn verify_frozen_0bit(&self) -> bool {
+        self.verify_surface_recall_frozen_0bit()
+    }
+    fn read_input(&self, raw_text: &str) -> ReadOutput {
+        self.read_sentence(raw_text)
+    }
+    fn memorize_entry(&mut self, _source_label: &str, raw_text: &str) -> usize {
+        self.memorize_new_sentence(raw_text)
+    }
+    fn recall_materials_port(&self, query: &str, top_k: usize) -> Vec<MaterialBriefing> {
+        self.recall_materials(query, top_k)
+    }
+    fn realize_from_request(&self, req: &RealizeRequest) -> RealizeResult {
+        self.realize_sentence(req)
+    }
+    fn entry_count(&self) -> usize {
+        self.episodic.len()
+    }
+    fn source_of_entry(&self, _entry_id: usize) -> Option<&str> {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HippocampusV2Config {
     pub bootstrap_cfg: BootstrapSegConfig,

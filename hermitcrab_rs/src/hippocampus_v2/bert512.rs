@@ -957,6 +957,153 @@ impl Hippocampus512 {
         Ok((added, self.episodic.len()))
     }
 
+    /// Save the current Hippocampus 512D Vector-RAG bank (verbatim entries, pre-encoded 128D surface
+    /// keys, content cues, and source citations) to a compact binary `.hrag` file for instant cold-load!
+    pub fn save_rag_index(&self, path: &Path) -> Result<usize, String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(self.episodic.len() * 1024);
+        buf.extend_from_slice(b"HRAG");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&(self.surf_dim as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.episodic.len() as u64).to_le_bytes());
+
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            let bytes = s.as_bytes();
+            b.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            b.extend_from_slice(bytes);
+        };
+
+        for entry in self.episodic.entries() {
+            write_str(&mut buf, &entry.raw_text);
+            let src = self.rag_sources.get(&entry.id).map(|s| s.as_str()).unwrap_or("");
+            write_str(&mut buf, src);
+            buf.extend_from_slice(&(entry.tokens.len() as u32).to_le_bytes());
+            for tok in &entry.tokens {
+                write_str(&mut buf, tok);
+            }
+            let cues_slice: Vec<&String> = self
+                .entry_cues
+                .get(entry.id)
+                .map(|c| c.iter().collect())
+                .unwrap_or_default();
+            buf.extend_from_slice(&(cues_slice.len() as u32).to_le_bytes());
+            for c in cues_slice {
+                write_str(&mut buf, c);
+            }
+            if let Some(Some(kv)) = self.surface_keys.get(entry.id) {
+                buf.push(1u8);
+                for &v in kv {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            } else {
+                buf.push(0u8);
+            }
+        }
+        let mut f = File::create(path).map_err(|e| format!("create {} failed: {}", path.display(), e))?;
+        f.write_all(&buf)
+            .map_err(|e| format!("write {} failed: {}", path.display(), e))?;
+        Ok(buf.len())
+    }
+
+    /// Cold-load a pre-encoded `.hrag` binary Vector-RAG bank directly into Hippocampus 512D in
+    /// milliseconds (zero re-encoding, 0-bit backbone untouched!). Returns `(loaded, total)`.
+    pub fn load_rag_index(&mut self, path: &Path) -> Result<(usize, usize), String> {
+        let data = std::fs::read(path).map_err(|e| format!("read {} failed: {}", path.display(), e))?;
+        if data.len() < 20 || &data[0..4] != b"HRAG" {
+            return Err(format!("invalid HRAG magic in {}", path.display()));
+        }
+        let mut pos = 4usize;
+        let read_u32 = |p: &mut usize| -> Result<u32, String> {
+            if *p + 4 > data.len() {
+                return Err("unexpected EOF reading u32".into());
+            }
+            let v = u32::from_le_bytes(data[*p..*p + 4].try_into().unwrap());
+            *p += 4;
+            Ok(v)
+        };
+        let read_u64 = |p: &mut usize| -> Result<u64, String> {
+            if *p + 8 > data.len() {
+                return Err("unexpected EOF reading u64".into());
+            }
+            let v = u64::from_le_bytes(data[*p..*p + 8].try_into().unwrap());
+            *p += 8;
+            Ok(v)
+        };
+        let read_str = |p: &mut usize| -> Result<String, String> {
+            let n = read_u32(p)? as usize;
+            if *p + n > data.len() {
+                return Err("unexpected EOF reading string".into());
+            }
+            let s = String::from_utf8(data[*p..*p + n].to_vec())
+                .map_err(|e| format!("utf8 error: {}", e))?;
+            *p += n;
+            Ok(s)
+        };
+
+        let ver = read_u32(&mut pos)?;
+        if ver != 1 {
+            return Err(format!("unsupported HRAG version {}", ver));
+        }
+        let sdim = read_u32(&mut pos)? as usize;
+        if sdim != self.surf_dim {
+            return Err(format!("HRAG surf_dim {} != model {}", sdim, self.surf_dim));
+        }
+        let count = read_u64(&mut pos)? as usize;
+        let mut loaded = 0usize;
+        for _ in 0..count {
+            let raw_text = read_str(&mut pos)?;
+            let src = read_str(&mut pos)?;
+            let n_toks = read_u32(&mut pos)? as usize;
+            let mut tokens = Vec::with_capacity(n_toks);
+            for _ in 0..n_toks {
+                tokens.push(read_str(&mut pos)?);
+            }
+            let n_cues = read_u32(&mut pos)? as usize;
+            let mut cues = FxHashSet::default();
+            for _ in 0..n_cues {
+                cues.insert(read_str(&mut pos)?);
+            }
+            if pos >= data.len() {
+                return Err("unexpected EOF reading key flag".into());
+            }
+            let has_key = data[pos] != 0;
+            pos += 1;
+            let key_opt = if has_key {
+                if pos + sdim * 4 > data.len() {
+                    return Err("unexpected EOF reading key vec".into());
+                }
+                let mut kv = Vec::with_capacity(sdim);
+                for _ in 0..sdim {
+                    kv.push(f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()));
+                    pos += 4;
+                }
+                Some(kv)
+            } else {
+                None
+            };
+            let id = self.episodic.memorize(&raw_text, tokens);
+            if id >= self.surface_keys.len() {
+                self.surface_keys.resize(id + 1, None);
+            }
+            if id >= self.entry_cues.len() {
+                self.entry_cues.resize_with(id + 1, FxHashSet::default);
+            }
+            self.surface_keys[id] = key_opt;
+            self.entry_cues[id] = cues;
+            if !src.is_empty() {
+                self.rag_sources.insert(id, src);
+            }
+            loaded += 1;
+        }
+        if loaded > 0 {
+            self.episodic.rebuild_skeletons();
+        }
+        Ok((loaded, self.episodic.len()))
+    }
+
     /// One-way read of a sentence (NEVER leaks 512D surface vectors to reasoning!).
     pub fn read_sentence(&self, sentence: &str) -> ReadOutput {
         let trimmed = sentence.trim();

@@ -36,7 +36,8 @@ fn print_help() {
     println!("  <直接输入问题>            提问并展示自然语言对话/逻辑答辩 + 诊断摘要");
     println!("  /learn <段落>             在线学习自然语言段落（海马体零遗忘录入 + 自动抽因果建逻辑房）");
     println!("  /learn @<房名> <段落>     指定逻辑房名称进行在线学习");
-    println!("  /rag <文件路径> [上限N]   将外部资料库(.txt/.md/.tsv/.tsv.gz/.jsonl)接入 512D 海马体向量化 RAG");
+    println!("  /rag <文件路径> [上限N]   接入外部资料库(.txt/.md/.tsv/.jsonl)或秒载预编码索引(.hrag)");
+    println!("  /save-rag <路径.hrag>     将当前 512D 海马体向量化 RAG 索引落盘，下次毫秒级冷启");
     println!("  /recall <查询>            直接查看 512D 海马体向量化 RAG 召回的 Top-5 原文与来源");
     println!("  /debate on|off            开启/关闭自然语言逻辑答辩润色输出（默认 on）");
     println!("  /rooms                    查看当前全部已冻结 8×8 逻辑房及概念");
@@ -145,6 +146,7 @@ fn run_cli() {
     let mut hippo_512_path: Option<PathBuf> = None;
     let mut save_path: Option<PathBuf> = None;
     let mut rag_paths: Vec<PathBuf> = Vec::new();
+    let mut save_rag_path: Option<PathBuf> = None;
     let mut rag_limit: usize = 1000;
     let mut batch_learns: Vec<String> = Vec::new();
     let mut batch_queries: Vec<String> = Vec::new();
@@ -168,6 +170,10 @@ fn run_cli() {
             }
             "--rag-limit" if i + 1 < args.len() => {
                 rag_limit = args[i + 1].parse().unwrap_or(rag_limit);
+                i += 2;
+            }
+            "--save-rag" if i + 1 < args.len() => {
+                save_rag_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--save" if i + 1 < args.len() => {
@@ -262,6 +268,17 @@ fn run_cli() {
         }
     }
 
+    if let Some(ref srp) = save_rag_path {
+        match engine.save_rag_index_file(srp) {
+            Ok(bytes) => println!(
+                "  ★ 向量化 RAG 索引已落盘: {} ({:.2} KB)",
+                srp.display(),
+                (bytes as f64) / 1024.0
+            ),
+            Err(e) => println!("  ✕ 保存 RAG 索引失败: {}", e),
+        }
+    }
+
     let mut next_pid = engine.hippo.episodes().len() + 1;
 
     // Non-interactive scriptable mode if `--learn` or `--query` were supplied
@@ -296,6 +313,20 @@ fn run_cli() {
             print_help();
         } else if let Some(rest) = trimmed.strip_prefix("/learn") {
             handle_learn(&mut engine, &mut next_pid, rest);
+        } else if let Some(rest) = trimmed.strip_prefix("/save-rag") {
+            let target = rest.trim();
+            if target.is_empty() {
+                println!("用法: /save-rag <输出路径.hrag>");
+            } else {
+                match engine.save_rag_index_file(Path::new(target)) {
+                    Ok(bytes) => println!(
+                        "[RAG 索引落盘成功] {} ({:.2} KB)",
+                        target,
+                        (bytes as f64) / 1024.0
+                    ),
+                    Err(e) => println!("[RAG 索引落盘失败] {}", e),
+                }
+            }
         } else if let Some(rest) = trimmed.strip_prefix("/rag") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.is_empty() {
