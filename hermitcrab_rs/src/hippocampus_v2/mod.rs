@@ -1416,6 +1416,7 @@ fn build_swapped_example(tokens: &[String], ti: usize, tj: usize) -> (String, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hippocampus_v2::encoder::AttentionMode;
     use episodic::RealizeSource;
     use std::time::Instant;
 

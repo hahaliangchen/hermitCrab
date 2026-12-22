@@ -24,6 +24,9 @@ use std::path::Path;
 pub const HCB5_MAGIC: &[u8; 4] = b"HCB5";
 pub const HCB5_VERSION: u32 = 1;
 const RMS_EPS: f32 = 1e-6;
+/// Cooperative Dual-Path Fusion weight (`score = surface_sim + IDF_FUSION_ALPHA * idf_cov`).
+/// Matches `scripts/train_hippo_512d_verify_v3.py` bit-for-bit (zero hardcoded words!).
+pub const IDF_FUSION_ALPHA: f64 = 0.50;
 
 #[derive(Debug, Clone)]
 struct LinearF32 {
@@ -201,6 +204,8 @@ pub struct Hippocampus512 {
     pub episodic: SparseEpisodicBank,
     /// Private 128D surface keys aligned by `entry.id` (NEVER exposed to reasoning!).
     surface_keys: Vec<Option<Vec<f32>>>,
+    /// Non-punct, non-Glue content cue sets aligned by `entry.id` (from Stage-0.5 FunctionWordGate).
+    entry_cues: Vec<FxHashSet<String>>,
     frozen_checksum: u64,
 }
 
@@ -379,6 +384,7 @@ impl Hippocampus512 {
             },
             episodic: SparseEpisodicBank::new(),
             surface_keys: Vec::new(),
+            entry_cues: Vec::new(),
             frozen_checksum: 0,
         };
         h.frozen_checksum = h.compute_weights_checksum();
@@ -767,11 +773,21 @@ impl Hippocampus512 {
         let sig = self.pool_surface_private(&hidden, &tokens, &spans, &roles);
         let kvec = self.project_surface(&self.surf_wk, &sig);
 
+        let cues: FxHashSet<String> = tokens
+            .iter()
+            .zip(roles.iter())
+            .filter(|(t, r)| !t.chars().all(is_boundary_punct) && **r != WordRoleClass::Glue)
+            .map(|(t, _)| t.clone())
+            .collect();
         let id = self.episodic.memorize(trimmed, tokens);
         if id >= self.surface_keys.len() {
             self.surface_keys.resize(id + 1, None);
         }
+        if id >= self.entry_cues.len() {
+            self.entry_cues.resize_with(id + 1, FxHashSet::default);
+        }
         self.surface_keys[id] = Some(kvec);
+        self.entry_cues[id] = cues;
         self.episodic.rebuild_skeletons();
         id
     }
@@ -857,15 +873,16 @@ impl Hippocampus512 {
             .collect();
         let q_set: FxHashSet<String> = q_cues.iter().cloned().collect();
 
-        // Compute document frequencies over episodic bank for IDF-weighted coverage guard
+        // Compute document frequencies over Stage-0.5 non-Glue content cues for cooperative IDF fusion
         let n_ep = self.episodic.len();
         let max_idf = ((n_ep as f64) + 1.0).ln() + 1.0;
         let mut q_df: FxHashMap<&str, usize> = FxHashMap::default();
         for entry in self.episodic.entries() {
-            let mut seen_in_e: FxHashSet<&str> = FxHashSet::default();
-            for t in &entry.content_tokens {
-                if q_set.contains(t.as_str()) && seen_in_e.insert(t.as_str()) {
-                    *q_df.entry(t.as_str()).or_insert(0) += 1;
+            if let Some(ec) = self.entry_cues.get(entry.id) {
+                for t in &q_set {
+                    if ec.contains(t.as_str()) {
+                        *q_df.entry(t.as_str()).or_insert(0) += 1;
+                    }
                 }
             }
         }
@@ -881,140 +898,115 @@ impl Hippocampus512 {
             })
             .sum();
 
-        let exact_hits = self
-            .episodic
-            .recall_sparse_idf(&q_cues, top_k.saturating_mul(3).max(6));
-        let conflict_ids: FxHashSet<usize> = order_conflicts.iter().map(|c| c.memory_id).collect();
-        let mut by_id: FxHashMap<usize, MaterialBriefing> = FxHashMap::default();
-        for (hit, idf_score) in exact_hits {
-            let entry = &self.episodic.entries()[hit.entry_id];
-            let has_conflict = conflict_ids.contains(&hit.entry_id);
-            let mut matched_idf = 0.0f64;
-            let mut has_multi = false;
-            let mut matched_cnt = 0usize;
-            for t in &q_set {
-                if entry.content_tokens.iter().any(|et| et == t) {
-                    matched_cnt += 1;
-                    if t.chars().count() >= 2 {
-                        has_multi = true;
-                    }
-                    let df = *q_df.get(t.as_str()).unwrap_or(&0);
-                    matched_idf += if df > 0 {
-                        (((n_ep as f64) + 1.0) / ((df as f64) + 1.0)).ln() + 1.0
-                    } else {
-                        max_idf
-                    };
-                }
-            }
-            let idf_cov = matched_idf / q_total_idf.max(1e-6);
-            let passes_guard = has_conflict
-                || hit.exact_order_match && idf_cov >= 0.38
-                || (matched_cnt >= 2 && idf_cov >= 0.42)
-                || (matched_cnt == 1 && has_multi && idf_cov >= 0.50 && matched_idf >= 4.0);
-            if !passes_guard {
-                continue;
-            }
-            by_id.insert(
-                hit.entry_id,
-                MaterialBriefing {
-                    entry_id: hit.entry_id,
-                    raw_text: hit.raw_text,
-                    tokens: entry.tokens.clone(),
-                    matched_cues: hit.matched_cues,
-                    total_cues: hit.total_cues,
-                    verbatim_idf: idf_score,
-                    exact_order_match: hit.exact_order_match,
-                    surface_sim: 0.0,
-                    recall_source: MaterialRecallSource::VerbatimExact,
-                    order_conflicts: Vec::new(),
-                },
-            );
-        }
-
-        // Path 2: Private 512D -> 128D SurfaceRecallHead (strictly above calibrated null_floor)
+        // Cooperative Dual-Path Fusion: `fusion_score = surface_sim + 0.50 * idf_cov > surface_null_floor`
+        // (Zero hardcoded words; always preserves same-bag reversed-order conflicts for swap-trap defense!)
         let q_sig = self.pool_surface_private(&hidden, &tokens, &spans, &roles);
         let q_vec = self.project_surface(&self.surf_wq, &q_sig);
         let floor = self.surface_null_floor;
-        let mut surf_cands: Vec<(usize, f64)> = Vec::new();
+        let conflict_ids: FxHashSet<usize> = order_conflicts.iter().map(|c| c.memory_id).collect();
+        let mut by_id: FxHashMap<usize, (f64, MaterialBriefing)> = FxHashMap::default();
+
         for entry in self.episodic.entries() {
-            if let Some(Some(k_vec)) = self.surface_keys.get(entry.id) {
+            let surf_sim = if let Some(Some(k_vec)) = self.surface_keys.get(entry.id) {
                 let mut sim = 0.0f64;
                 for i in 0..self.surf_dim {
                     sim += (q_vec[i] * k_vec[i]) as f64;
                 }
-                let sim = sim.max(0.0);
-                if let Some(existing) = by_id.get_mut(&entry.id) {
-                    existing.surface_sim = sim;
-                    if sim > floor {
-                        existing.recall_source = MaterialRecallSource::DualConfirmed;
+                sim.max(0.0)
+            } else {
+                0.0
+            };
+
+            let mut matched_idf = 0.0f64;
+            let mut matched_cnt = 0usize;
+            if let Some(ec) = self.entry_cues.get(entry.id) {
+                for t in &q_set {
+                    if ec.contains(t.as_str()) {
+                        matched_cnt += 1;
+                        let df = *q_df.get(t.as_str()).unwrap_or(&0);
+                        matched_idf += if df > 0 {
+                            (((n_ep as f64) + 1.0) / ((df as f64) + 1.0)).ln() + 1.0
+                        } else {
+                            max_idf
+                        };
                     }
-                } else if sim > floor {
-                    surf_cands.push((entry.id, sim));
                 }
             }
-        }
-        surf_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (id, sim) in surf_cands.into_iter().take(top_k.saturating_mul(2).max(4)) {
-            let entry = &self.episodic.entries()[id];
+            let idf_cov = if q_total_idf > 1e-6 {
+                matched_idf / q_total_idf
+            } else {
+                0.0
+            };
+            let fusion_score = surf_sim + IDF_FUSION_ALPHA * idf_cov;
+            let has_conflict = conflict_ids.contains(&entry.id);
+
+            if fusion_score <= floor && !has_conflict {
+                continue;
+            }
+            let recall_source = if matched_cnt > 0 && surf_sim > 0.0 {
+                MaterialRecallSource::DualConfirmed
+            } else if matched_cnt > 0 {
+                MaterialRecallSource::VerbatimExact
+            } else {
+                MaterialRecallSource::MiniBertSurface
+            };
             by_id.insert(
-                id,
-                MaterialBriefing {
-                    entry_id: id,
-                    raw_text: entry.raw_text.clone(),
-                    tokens: entry.tokens.clone(),
-                    matched_cues: 0,
-                    total_cues: q_cues.len(),
-                    verbatim_idf: 0.0,
-                    exact_order_match: false,
-                    surface_sim: sim,
-                    recall_source: MaterialRecallSource::MiniBertSurface,
-                    order_conflicts: Vec::new(),
-                },
+                entry.id,
+                (
+                    fusion_score,
+                    MaterialBriefing {
+                        entry_id: entry.id,
+                        raw_text: entry.raw_text.clone(),
+                        tokens: entry.tokens.clone(),
+                        matched_cues: matched_cnt,
+                        total_cues: q_cues.len(),
+                        verbatim_idf: idf_cov,
+                        exact_order_match: false,
+                        surface_sim: surf_sim,
+                        recall_source,
+                        order_conflicts: Vec::new(),
+                    },
+                ),
             );
         }
 
         for conf in order_conflicts {
-            if let Some(b) = by_id.get_mut(&conf.memory_id) {
+            if let Some((_, b)) = by_id.get_mut(&conf.memory_id) {
                 b.order_conflicts.push(conf);
             } else if let Some(entry) = self.episodic.entry(conf.memory_id) {
                 by_id.insert(
                     conf.memory_id,
-                    MaterialBriefing {
-                        entry_id: conf.memory_id,
-                        raw_text: entry.raw_text.clone(),
-                        tokens: entry.tokens.clone(),
-                        matched_cues: conf.shared_tokens,
-                        total_cues: q_cues.len().max(1),
-                        verbatim_idf: 1.0,
-                        exact_order_match: false,
-                        surface_sim: 0.0,
-                        recall_source: MaterialRecallSource::VerbatimExact,
-                        order_conflicts: vec![conf],
-                    },
+                    (
+                        0.0,
+                        MaterialBriefing {
+                            entry_id: conf.memory_id,
+                            raw_text: entry.raw_text.clone(),
+                            tokens: entry.tokens.clone(),
+                            matched_cues: conf.shared_tokens,
+                            total_cues: q_cues.len().max(1),
+                            verbatim_idf: 1.0,
+                            exact_order_match: false,
+                            surface_sim: 0.0,
+                            recall_source: MaterialRecallSource::VerbatimExact,
+                            order_conflicts: vec![conf],
+                        },
+                    ),
                 );
             }
         }
 
-        let mut out: Vec<MaterialBriefing> = by_id.into_values().collect();
-        out.sort_by(|a, b| {
-            let a_ex = a.verbatim_idf > 0.0;
-            let b_ex = b.verbatim_idf > 0.0;
-            b_ex.cmp(&a_ex)
-                .then_with(|| {
-                    if a_ex {
-                        b.verbatim_idf
-                            .total_cmp(&a.verbatim_idf)
-                            .then_with(|| b.matched_cues.cmp(&a.matched_cues))
-                            .then_with(|| b.exact_order_match.cmp(&a.exact_order_match))
-                            .then_with(|| b.surface_sim.total_cmp(&a.surface_sim))
-                    } else {
-                        b.surface_sim.total_cmp(&a.surface_sim)
-                    }
-                })
+        let mut scored: Vec<(f64, MaterialBriefing)> = by_id.into_values().collect();
+        scored.sort_by(|(sa, a), (sb, b)| {
+            let a_conf = !a.order_conflicts.is_empty();
+            let b_conf = !b.order_conflicts.is_empty();
+            b_conf
+                .cmp(&a_conf)
+                .then_with(|| sb.total_cmp(sa))
+                .then_with(|| b.surface_sim.total_cmp(&a.surface_sim))
                 .then_with(|| a.entry_id.cmp(&b.entry_id))
         });
-        out.truncate(top_k);
-        out
+        scored.truncate(top_k);
+        scored.into_iter().map(|(_, b)| b).collect()
     }
 
     /// Template-free realization: prioritizes memorized verbatim sentences matching key_words &
@@ -1142,4 +1134,94 @@ fn read_linear_f32<R: Read>(r: &mut R) -> Result<LinearF32, String> {
         weight,
         bias,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pure-Rust CPU graduation parity check against `checkpoints/v2_hippo_512_grad_v3/hippo_512d.hcb`.
+    /// Run with: `cargo test --release --lib hippo_v3_cpu_graduation_parity -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hippo_v3_cpu_graduation_parity() {
+        let hcb = Path::new("../checkpoints/v2_hippo_512_grad_v3/hippo_512d.hcb");
+        let tsv_gz = Path::new("../checkpoints/v2_hippo_512_grad_v3/clean_commonsense_valid_300.tsv.gz");
+        assert!(hcb.exists(), "missing {}", hcb.display());
+        assert!(tsv_gz.exists(), "missing {}", tsv_gz.display());
+
+        let mut hippo = Hippocampus512::load_hcb5(hcb).expect("load HCB5 v3");
+        assert!(hippo.verify_frozen_0bit(), "0-bit checksum mismatch after load");
+        println!(
+            "[Rust CPU] Loaded {} | chars={} | boot={} | null_floor={:.4}",
+            hcb.display(),
+            hippo.char_vocab_size(),
+            hippo.bootstrap_vocab_size(),
+            hippo.surface_null_floor
+        );
+
+        // Item 3 SwapHead fluency check in pure Rust CPU
+        let swap_pairs = [
+            ("医生仔细检查了病人的体温。", "病人仔细检查了医生的体温。"),
+            ("老师认真批改了学生的作业。", "学生认真批改了老师的作业。"),
+            ("太阳每天从东方升起。", "东方每天从太阳升起。"),
+            ("消防员迅速扑灭了大火。", "大火迅速扑灭了消防员。"),
+            ("将军命令士兵巡夜。", "士兵命令将军巡夜。"),
+        ];
+        let mut sw_ok = 0usize;
+        for (o, s) in swap_pairs {
+            let e0 = hippo.read_sentence(o).fluency_energy;
+            let e1 = hippo.read_sentence(s).fluency_energy;
+            if e1 > e0 {
+                sw_ok += 1;
+            }
+        }
+        assert!(sw_ok >= 4, "Rust SwapHead failed: {}/5", sw_ok);
+
+        // Item 4 Clean Commonsense-300 (200 mem + 100 trap) in pure Rust CPU
+        let raw_bytes = std::process::Command::new("gzip")
+            .args(["-dc", tsv_gz.to_str().unwrap()])
+            .output()
+            .expect("gzip -dc")
+            .stdout;
+        let text = String::from_utf8(raw_bytes).expect("utf8");
+        let pairs: Vec<(&str, &str)> = text
+            .lines()
+            .filter_map(|ln| {
+                let mut it = ln.split('\t');
+                Some((it.next()?, it.next()?))
+            })
+            .collect();
+        assert_eq!(pairs.len(), 300);
+
+        for (_, a) in &pairs[..200] {
+            hippo.memorize_new_sentence(a);
+        }
+        assert!(hippo.verify_frozen_0bit(), "0-bit checksum mutated after memorize!");
+
+        let mut rec_ok = 0usize;
+        for (i, (q, _)) in pairs[..200].iter().enumerate() {
+            let hits = hippo.recall_materials(q, 1);
+            if hits.first().map(|h| h.entry_id == i).unwrap_or(false) {
+                rec_ok += 1;
+            }
+        }
+        let mut ab_ok = 0usize;
+        for (q, _) in &pairs[200..300] {
+            if hippo.recall_materials(q, 1).is_empty() {
+                ab_ok += 1;
+            }
+        }
+        println!(
+            "[Rust CPU Parity] Swap={}/5 | Clean Commonsense-300 Guarded Recall={}/200 ({:.1}%) | Abstain={}/100 ({:.1}%) | 0-bit={}",
+            sw_ok,
+            rec_ok,
+            rec_ok as f64 / 2.0,
+            ab_ok,
+            ab_ok as f64,
+            hippo.verify_frozen_0bit()
+        );
+        assert!(rec_ok >= 140, "Rust recall < 70%: {}/200", rec_ok);
+        assert!(ab_ok >= 95, "Rust abstain < 95%: {}/100", ab_ok);
+    }
 }
