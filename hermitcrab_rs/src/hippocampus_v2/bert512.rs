@@ -206,6 +206,8 @@ pub struct Hippocampus512 {
     surface_keys: Vec<Option<Vec<f32>>>,
     /// Non-punct, non-Glue content cue sets aligned by `entry.id` (from Stage-0.5 FunctionWordGate).
     entry_cues: Vec<FxHashSet<String>>,
+    /// Optional Vector-RAG source labels (`entry_id -> source title / file#chunk`) for grounded citations.
+    rag_sources: FxHashMap<usize, String>,
     frozen_checksum: u64,
 }
 
@@ -385,6 +387,7 @@ impl Hippocampus512 {
             episodic: SparseEpisodicBank::new(),
             surface_keys: Vec::new(),
             entry_cues: Vec::new(),
+            rag_sources: FxHashMap::default(),
             frozen_checksum: 0,
         };
         h.frozen_checksum = h.compute_weights_checksum();
@@ -767,8 +770,7 @@ impl Hippocampus512 {
         out
     }
 
-    /// Zero-forgetting append of a verbatim sentence into episodic memory (NEVER mutates encoder!).
-    pub fn memorize_new_sentence(&mut self, sentence: &str) -> usize {
+    fn memorize_new_sentence_inner(&mut self, sentence: &str, rebuild_skel: bool) -> usize {
         let trimmed = sentence.trim();
         let chars: Vec<char> = trimmed.chars().collect();
         let hidden = self.encode_chars_private(&chars);
@@ -793,8 +795,166 @@ impl Hippocampus512 {
         }
         self.surface_keys[id] = Some(kvec);
         self.entry_cues[id] = cues;
-        self.episodic.rebuild_skeletons();
+        if rebuild_skel {
+            self.episodic.rebuild_skeletons();
+        }
         id
+    }
+
+    /// Zero-forgetting append of a verbatim sentence into episodic memory (NEVER mutates encoder!).
+    pub fn memorize_new_sentence(&mut self, sentence: &str) -> usize {
+        self.memorize_new_sentence_inner(sentence, true)
+    }
+
+    /// Memorize a verbatim Vector-RAG knowledge entry with its source label (`0-bit` backbone untouched).
+    pub fn memorize_rag_entry(&mut self, source_label: &str, raw_text: &str) -> usize {
+        let id = self.memorize_new_sentence_inner(raw_text, true);
+        if !source_label.is_empty() {
+            self.rag_sources.insert(id, source_label.to_string());
+        }
+        id
+    }
+
+    /// Look up the optional Vector-RAG source label associated with an episodic entry id.
+    pub fn source_of_entry(&self, entry_id: usize) -> Option<&str> {
+        self.rag_sources.get(&entry_id).map(|s| s.as_str())
+    }
+
+    /// Ingest an external knowledge file (`.tsv`, `.tsv.gz`, `.jsonl`, `.jsonl.gz`, `.txt`, `.md`)
+    /// directly into Hippocampus 512D's zero-forgetting Vector-RAG bank (`0-bit` frozen weights untouched!).
+    /// Rebuilds skeletons ONCE at the end (`O(N)` instead of `O(N^2)`).
+    /// Returns `(newly_ingested_entries, total_episodic_entries)`.
+    pub fn ingest_rag_file(&mut self, path: &Path, max_entries: usize) -> Result<(usize, usize), String> {
+        let raw_content = if path.extension().and_then(|s| s.to_str()) == Some("gz") {
+            let out = std::process::Command::new("gzip")
+                .args(["-dc", path.to_str().unwrap_or("")])
+                .output()
+                .map_err(|e| format!("gzip -dc {} failed: {}", path.display(), e))?;
+            if !out.status.success() {
+                return Err(format!("gzip -dc {} failed", path.display()));
+            }
+            String::from_utf8(out.stdout).map_err(|e| format!("utf8 decode failed: {}", e))?
+        } else {
+            std::fs::read_to_string(path).map_err(|e| format!("read {} failed: {}", path.display(), e))?
+        };
+
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rag_doc")
+            .to_string();
+        let lower = fname.to_ascii_lowercase();
+        let is_tsv = lower.ends_with(".tsv") || lower.ends_with(".tsv.gz");
+        let is_jsonl = lower.ends_with(".jsonl") || lower.ends_with(".jsonl.gz");
+
+        let mut added = 0usize;
+        let cap = if max_entries == 0 { usize::MAX } else { max_entries };
+
+        if is_tsv {
+            for (li, ln) in raw_content.lines().enumerate() {
+                if added >= cap {
+                    break;
+                }
+                let mut cols = ln.split('\t');
+                let Some(c0) = cols.next() else { continue };
+                let Some(c1) = cols.next() else { continue };
+                let src = c0.trim();
+                let ans = c1.trim();
+                if ans.chars().count() < 4 {
+                    continue;
+                }
+                let label = if src.is_empty() {
+                    format!("{}#{}", fname, li + 1)
+                } else {
+                    format!("{} | {}", fname, src)
+                };
+                let id = self.memorize_new_sentence_inner(ans, false);
+                self.rag_sources.insert(id, label);
+                added += 1;
+            }
+        } else if is_jsonl {
+            for (li, ln) in raw_content.lines().enumerate() {
+                if added >= cap {
+                    break;
+                }
+                let t = ln.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else {
+                    continue;
+                };
+                let title = v["title"]
+                    .as_str()
+                    .or_else(|| v["q"].as_str())
+                    .or_else(|| v["prompt"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                let body = v["answer"]
+                    .as_str()
+                    .or_else(|| v["a"].as_str())
+                    .or_else(|| v["response"].as_str())
+                    .or_else(|| v["text"].as_str())
+                    .or_else(|| v["content"].as_str())
+                    .or_else(|| v["context"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                for sent in body.split(|c| matches!(c, '。' | '！' | '？' | '\n')) {
+                    if added >= cap {
+                        break;
+                    }
+                    let s = sent.trim();
+                    if s.chars().count() < 6 {
+                        continue;
+                    }
+                    let label = if title.is_empty() {
+                        format!("{}#{}", fname, li + 1)
+                    } else {
+                        format!("{} | {}", fname, title)
+                    };
+                    let id = self.memorize_new_sentence_inner(&format!("{}。", s), false);
+                    self.rag_sources.insert(id, label);
+                    added += 1;
+                }
+            }
+        } else {
+            let mut cur_heading = String::new();
+            for (li, ln) in raw_content.lines().enumerate() {
+                if added >= cap {
+                    break;
+                }
+                let trimmed = ln.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with('#') {
+                    cur_heading = trimmed.trim_start_matches('#').trim().to_string();
+                    continue;
+                }
+                for sent in trimmed.split(|c| matches!(c, '。' | '！' | '？')) {
+                    if added >= cap {
+                        break;
+                    }
+                    let s = sent.trim();
+                    if s.chars().count() < 6 {
+                        continue;
+                    }
+                    let label = if cur_heading.is_empty() {
+                        format!("{}#L{}", fname, li + 1)
+                    } else {
+                        format!("{} §{}", fname, cur_heading)
+                    };
+                    let id = self.memorize_new_sentence_inner(&format!("{}。", s), false);
+                    self.rag_sources.insert(id, label);
+                    added += 1;
+                }
+            }
+        }
+
+        if added > 0 {
+            self.episodic.rebuild_skeletons();
+        }
+        Ok((added, self.episodic.len()))
     }
 
     /// One-way read of a sentence (NEVER leaks 512D surface vectors to reasoning!).

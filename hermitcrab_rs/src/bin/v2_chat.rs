@@ -33,9 +33,12 @@ impl Default for LoadedMeta {
 
 fn print_help() {
     println!("\n可用命令：");
-    println!("  <直接输入问题>            提问并展示统一闭环回答 + 诊断摘要");
+    println!("  <直接输入问题>            提问并展示自然语言对话/逻辑答辩 + 诊断摘要");
     println!("  /learn <段落>             在线学习自然语言段落（海马体零遗忘录入 + 自动抽因果建逻辑房）");
     println!("  /learn @<房名> <段落>     指定逻辑房名称进行在线学习");
+    println!("  /rag <文件路径> [上限N]   将外部资料库(.txt/.md/.tsv/.tsv.gz/.jsonl)接入 512D 海马体向量化 RAG");
+    println!("  /recall <查询>            直接查看 512D 海马体向量化 RAG 召回的 Top-5 原文与来源");
+    println!("  /debate on|off            开启/关闭自然语言逻辑答辩润色输出（默认 on）");
     println!("  /rooms                    查看当前全部已冻结 8×8 逻辑房及概念");
     println!("  /audit                    执行全器官 0-bit 物理零遗忘校验");
     println!("  /trace on|off             开启/关闭详细分器官诊断信息");
@@ -44,16 +47,21 @@ fn print_help() {
     println!("  /quit                     退出\n");
 }
 
-fn print_outcome(query: &str, engine: &HermitCrabV2, verbose_trace: bool) {
+fn print_outcome(query: &str, engine: &HermitCrabV2, verbose_trace: bool, debate_mode: bool) {
     let out = engine.answer_question(query, 3);
     let tag = match out.kind {
         QaResolutionKind::OrderConflictRejected => "换位冲突拦截",
         QaResolutionKind::LogicMultiHopVerified => "8×8逻辑房验真",
         QaResolutionKind::GapRecoveredFromHippocampus => "q_gap反向伏笔回捞",
-        QaResolutionKind::HippocampusVerbatim => "海马体原话召回",
+        QaResolutionKind::HippocampusVerbatim => "海马体向量RAG召回",
         QaResolutionKind::AbstainedEmpty => "诚实拒答∅",
     };
-    println!("\n[{}] {}", tag, out.answer);
+    let reply = if debate_mode {
+        engine.format_debate_response(&out)
+    } else {
+        out.answer.clone()
+    };
+    println!("\n[{}] {}", tag, reply);
     let tr = &out.trace;
     println!(
         "  诊断摘要: 耗时={}µs | 海马体命中={} (来源={:?}, idf={:.2}, surf={:.3}/底={:.3}) | 逻辑房={:?} | viol={:?}",
@@ -136,9 +144,12 @@ fn run_cli() {
     let mut load_path: Option<PathBuf> = None;
     let mut hippo_512_path: Option<PathBuf> = None;
     let mut save_path: Option<PathBuf> = None;
+    let mut rag_paths: Vec<PathBuf> = Vec::new();
+    let mut rag_limit: usize = 1000;
     let mut batch_learns: Vec<String> = Vec::new();
     let mut batch_queries: Vec<String> = Vec::new();
     let mut verbose_trace = true;
+    let mut debate_mode = true;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -149,6 +160,14 @@ fn run_cli() {
             }
             "--hippo-512" if i + 1 < args.len() => {
                 hippo_512_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--rag" if i + 1 < args.len() => {
+                rag_paths.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--rag-limit" if i + 1 < args.len() => {
+                rag_limit = args[i + 1].parse().unwrap_or(rag_limit);
                 i += 2;
             }
             "--save" if i + 1 < args.len() => {
@@ -167,8 +186,12 @@ fn run_cli() {
                 verbose_trace = false;
                 i += 1;
             }
+            "--raw" => {
+                debate_mode = false;
+                i += 1;
+            }
             "--help" | "-h" => {
-                println!("用法: v2_chat [--load <ckpt.hcv2>] [--hippo-512 <hippo_512d.hcb>] [--learn <段落>]... [--query <问题>]... [--save <out.hcv2>] [--brief]");
+                println!("用法: v2_chat [--load <ckpt.hcv2>] [--hippo-512 <hippo_512d.hcb>] [--rag <知识库文件>]... [--rag-limit <N>] [--learn <段落>]... [--query <问题>]... [--save <out.hcv2>] [--brief] [--raw]");
                 return;
             }
             _ => i += 1,
@@ -225,6 +248,20 @@ fn run_cli() {
         );
     }
 
+    for rp in &rag_paths {
+        let tr = Instant::now();
+        match engine.load_rag_knowledge_file(rp, rag_limit) {
+            Ok((added, tot)) => println!(
+                "  ★ 已接入海马体向量化 RAG 资料库 ({:.2}s) | 文件={} | 新增={}条 | 海马体总条目={}条",
+                tr.elapsed().as_secs_f64(),
+                rp.display(),
+                added,
+                tot
+            ),
+            Err(e) => println!("  ✕ 加载 RAG 资料库 {} 失败: {}", rp.display(), e),
+        }
+    }
+
     let mut next_pid = engine.hippo.episodes().len() + 1;
 
     // Non-interactive scriptable mode if `--learn` or `--query` were supplied
@@ -234,7 +271,7 @@ fn run_cli() {
         }
         for q in &batch_queries {
             println!("\n> 问题: {}", q);
-            print_outcome(q, &engine, verbose_trace);
+            print_outcome(q, &engine, verbose_trace, debate_mode);
         }
         if let Some(ref sp) = save_path {
             save_engine(&engine, &meta, sp);
@@ -259,6 +296,58 @@ fn run_cli() {
             print_help();
         } else if let Some(rest) = trimmed.strip_prefix("/learn") {
             handle_learn(&mut engine, &mut next_pid, rest);
+        } else if let Some(rest) = trimmed.strip_prefix("/rag") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.is_empty() {
+                println!("用法: /rag <知识库文件路径> [最多导入条数]");
+            } else {
+                let lim = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(rag_limit);
+                let tr = Instant::now();
+                match engine.load_rag_knowledge_file(Path::new(parts[0]), lim) {
+                    Ok((added, tot)) => println!(
+                        "[海马体向量化 RAG 导入完成] 耗时={:.2}s | 新增={}条 | 海马体总记忆={}条",
+                        tr.elapsed().as_secs_f64(),
+                        added,
+                        tot
+                    ),
+                    Err(e) => println!("[RAG 导入失败] {}", e),
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("/recall") {
+            let q = rest.trim();
+            if q.is_empty() {
+                println!("用法: /recall <查询内容>");
+            } else {
+                let hits = engine.recall_and_verify_qa(q, 5);
+                if hits.is_empty() {
+                    println!("[向量 RAG 召回] ∅（未命中超过底噪门槛的资料）");
+                } else {
+                    for (idx, h) in hits.iter().enumerate() {
+                        let src = engine.rag_source_of(h.entry_id).unwrap_or("在线记忆");
+                        println!(
+                            "  #{} [{:?}] surf={:.3} | idf={:.2} | 来源={} | 「{}」",
+                            idx + 1,
+                            h.recall_source,
+                            h.surface_sim,
+                            h.verbatim_idf,
+                            src,
+                            h.verbatim_text
+                        );
+                    }
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("/debate") {
+            match rest.trim() {
+                "on" => {
+                    debate_mode = true;
+                    println!("自然语言逻辑答辩输出已开启。");
+                }
+                "off" => {
+                    debate_mode = false;
+                    println!("已切回紧凑原始结论模式。");
+                }
+                _ => println!("用法: /debate on|off"),
+            }
         } else if trimmed == "/rooms" {
             if engine.logic_rooms.is_empty() {
                 println!("当前尚无逻辑房（可用 /learn 输入多句因果段落自动生长）。");
@@ -277,12 +366,17 @@ fn run_cli() {
             }
         } else if trimmed == "/audit" {
             let (ok, ok_n, tot_n) = engine.audit_0bit_integrity();
+            let h_mem = engine
+                .hippo_512
+                .as_ref()
+                .map(|h| h.episodic.len())
+                .unwrap_or_else(|| engine.hippo_bert.episodic.len());
             println!(
-                "[0-bit 完整性审计] all_ok={} ({}/{}) | 海马体记忆={}条 | 逻辑房={}座",
+                "[0-bit 完整性审计] all_ok={} ({}/{}) | 海马体记忆/RAG={}条 | 逻辑房={}座",
                 ok,
                 ok_n,
                 tot_n,
-                engine.hippo_bert.episodic.len(),
+                h_mem,
                 engine.logic_rooms.len()
             );
         } else if let Some(rest) = trimmed.strip_prefix("/trace") {
@@ -305,7 +399,7 @@ fn run_cli() {
                 save_engine(&engine, &meta, Path::new(target));
             }
         } else {
-            print_outcome(trimmed, &engine, verbose_trace);
+            print_outcome(trimmed, &engine, verbose_trace, debate_mode);
         }
         print!("\nhermitcrab> ");
         let _ = stdout.flush();

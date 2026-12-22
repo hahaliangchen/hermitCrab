@@ -319,6 +319,137 @@ impl HermitCrabV2 {
             .collect()
     }
 
+    /// Load an external knowledge file (`.tsv/.tsv.gz/.jsonl/.jsonl.gz/.txt/.md`) into the mounted
+    /// 512D Hippocampus Vector-RAG bank (strictly preserves module separation: Hippocampus owns
+    /// episodic/RAG memory, Reasoning Layer weights stay 0-bit untouched!).
+    pub fn load_rag_knowledge_file(
+        &mut self,
+        path: &std::path::Path,
+        max_entries: usize,
+    ) -> Result<(usize, usize), String> {
+        let Some(ref mut h5) = self.hippo_512 else {
+            return Err("未挂载 512D 海马体（请传入 --hippo-512 <hippo_512d.hcb> 后再加载向量化 RAG 资料库）".to_string());
+        };
+        h5.ingest_rag_file(path, max_entries)
+    }
+
+    /// Look up the optional Vector-RAG source label for a recalled Hippocampus entry id.
+    pub fn rag_source_of(&self, entry_id: usize) -> Option<&str> {
+        self.hippo_512
+            .as_ref()
+            .and_then(|h5| h5.source_of_entry(entry_id))
+    }
+
+    /// Format a verified [`UnifiedQaOutcome`] into a natural, grounded Chinese conversational &
+    /// logic-debate response: combines Reasoning Layer's verified inner-meaning proof (deduction,
+    /// contrapositive, fallacy rebuttal + counterexamples, contradiction, or `q_gap` recovery)
+    /// with Hippocampus's verbatim / Vector-RAG source evidence — NEVER fabricating beyond proof!
+    pub fn format_debate_response(&self, out: &UnifiedQaOutcome) -> String {
+        let tr = &out.trace;
+        let top_rag_cite = out.material_hits.first().map(|h| {
+            if let Some(src) = self.rag_source_of(h.entry_id) {
+                format!("「{}」（来源：{}）", h.verbatim_text, src)
+            } else {
+                format!("「{}」", h.verbatim_text)
+            }
+        });
+
+        match out.kind {
+            QaResolutionKind::OrderConflictRejected => {
+                format!(
+                    "这里存在明显的主宾/角色颠倒，我不能认同。{}\n  · 核验依据：海马体原话记忆与当前陈述的语序直接冲突，已拦截以防张冠李戴。",
+                    out.answer
+                )
+            }
+            QaResolutionKind::LogicMultiHopVerified => {
+                let rname = tr.matched_logic_room.as_deref().unwrap_or("逻辑房");
+                let viol = tr.logic_violation.unwrap_or(1.0);
+                let compat = tr.logic_compat_vol.unwrap_or(1.0);
+                let pair_info = if tr.matched_concepts.len() >= 2 {
+                    let (ref ca, pa) = tr.matched_concepts[0];
+                    let (ref cb, pb) = tr.matched_concepts[tr.matched_concepts.len() - 1];
+                    Some((ca.as_str(), pa, cb.as_str(), pb))
+                } else {
+                    None
+                };
+
+                let mut body = if let Some((ca, pa, cb, pb)) = pair_info {
+                    if viol < 0.08 {
+                        if !pa && !pb {
+                            format!(
+                                "成立（逆否律推演通过）。既然已经排除了「{}」，由逻辑房「{}」中的因果链逆否反推，必然可以断定没有发生「{}」（逻辑违背度 viol={:.4}）。",
+                                ca, rname, cb, viol
+                            )
+                        } else {
+                            format!(
+                                "成立（多跳因果推演通过）。在逻辑房「{}」的因果结构中，一旦「{}」成立，就会沿因果链必然推导出「{}」（逻辑违背度 viol={:.4}）。",
+                                rname, ca, cb, viol
+                            )
+                        }
+                    } else if compat < 0.08 {
+                        let sa = if pa { format!("存在「{}」", ca) } else { format!("不存在「{}」", ca) };
+                        let sb = if pb { format!("存在「{}」", cb) } else { format!("不存在「{}」", cb) };
+                        format!(
+                            "这两个陈述自相矛盾，无法同时成立。根据逻辑房「{}」，{} 与 {} 的相容空间几乎为零（compat={:.4}），二者必有一假。",
+                            rname, sa, sb, compat
+                        )
+                    } else if !tr.logic_counterexamples.is_empty() {
+                        format!(
+                            "这个推论不必然成立（存在反例）。即使出现了「{}」，也不能倒推出一定是「{}」（违背度 viol={:.4}）——在逻辑房「{}」中，还存在其他同样能引发该结果的独立成因：{}。",
+                            ca,
+                            cb,
+                            viol,
+                            rname,
+                            tr.logic_counterexamples.join("、")
+                        )
+                    } else {
+                        format!(
+                            "两者可以相容共存，但没有必然推导关系。{}",
+                            out.answer
+                        )
+                    }
+                } else {
+                    out.answer.clone()
+                };
+
+                if let Some(cite) = top_rag_cite {
+                    body.push_str(&format!("\n  · 相关记忆/资料佐证：{}", cite));
+                }
+                body
+            }
+            QaResolutionKind::GapRecoveredFromHippocampus => {
+                if let Some(ref rec) = out.gap_recovery {
+                    format!(
+                        "结合你已排除的条件，我从早前记忆中反向回捞到了关键伏笔「{}」：\n  · 原文线索：「{}」\n  · 关联推理：{}（闭环违背度 viol={:.4}，恰好补齐当前未解释的因果缺口）。",
+                        rec.concept_name, rec.verbatim_evidence, rec.realized.sentence, rec.logic_violation
+                    )
+                } else {
+                    out.answer.clone()
+                }
+            }
+            QaResolutionKind::HippocampusVerbatim => {
+                if let Some(hit) = out.material_hits.first() {
+                    if let Some(src) = self.rag_source_of(hit.entry_id) {
+                        format!(
+                            "根据知识库记忆（来源：{}）：\n  「{}」（向量语义={:.3}, 关键词覆盖={:.2}）",
+                            src, hit.verbatim_text, hit.surface_sim, hit.verbatim_idf
+                        )
+                    } else {
+                        format!(
+                            "根据已记住的原话事实：\n  「{}」（向量语义={:.3}, 关键词覆盖={:.2}）",
+                            hit.verbatim_text, hit.surface_sim, hit.verbatim_idf
+                        )
+                    }
+                } else {
+                    out.answer.clone()
+                }
+            }
+            QaResolutionKind::AbstainedEmpty => {
+                "我目前没有查到足够可靠的事实资料或逻辑闭环证据，拒绝编造答案（∅）。你可以用 `/learn` 告诉我背景规则，或用 `/rag` 挂载相关资料库后再继续讨论。".to_string()
+            }
+        }
+    }
+
     /// Unified online streaming learning entrypoint for a raw natural-language paragraph:
     /// 1. Splits natural clauses and memorizes each verbatim into `hippo_bert` (`0%` forgetting)
     ///    and the deduplicated timeline ledger `hippo` (`1× == 10,000×`).

@@ -1164,16 +1164,32 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         }
 
         // Pass 2b: Pure Neural Boundary-Token Bridge Sharpening (ZERO hardcoded verbs!):
-        // If a recurring multi-token effect span `S = [t_0, rest...]` (`len >= 2` tokens, `>= 5` chars) has a
-        // leading token `t_0` that belongs to the CAUSAL BRIDGE (releasing `t_0` into the bridge strictly raises
-        // `DecoupledBridgeQK64`'s directional causal asymmetry across occurrences!), strip `t_0` cleanly!
+        // Symmetric pure-geometric test using `DecoupledBridgeQK64`'s exact causal contrast score
+        // `causal(A->B) = (s_imp(A->B) - s_bg(A->B)) + 0.5 * (s_imp(A->B) - s_imp(B->A))`:
+        // 1. Leading boundary token `t_0` on an effect span (`left_anchor ... [t_0, rest]`):
+        //    if releasing `t_0` into the bridge strictly raises causal bridge contrast, strip `t_0`!
+        //    (e.g. `导致呼吸困难 -> 呼吸困难`, `招致客户投诉 -> 客户投诉`, `引发服务 -> 服务`)
+        // 2. Trailing boundary token `t_last` on a cause span (`[rest, t_last] ... right_anchor`):
+        //    if releasing `t_last` into the bridge strictly raises causal bridge contrast, strip `t_last`!
+        //    (e.g. `缺陷必然 -> 缺陷`, `侵入必然 -> 侵入`)
+        let causal_pair_score = |ext: &Self, raw: &str, a: &str, b: &str, seg: &mut F| -> f64 {
+            let r_ab = ext.centered_bridge_vec(raw, a, b, &mut *seg);
+            let r_ba = ext.centered_bridge_vec(raw, b, a, &mut *seg);
+            let s_imp = cos64(&r_ab, &ext.r_imp_proto);
+            let s_rev = cos64(&r_ba, &ext.r_imp_proto);
+            let s_bg = cos64(&r_ab, &ext.r_bg_proto);
+            (s_imp - s_bg) + 0.5 * (s_imp - s_rev)
+        };
         let mut refined_recurring = Vec::with_capacity(recurring.len());
         for sp in &recurring {
             let mut cur_sp = sp.clone();
             if let Some(tvec) = span_tokens_repr.get(sp) {
+                // Only strip leading causal-verb prefixes from `>= 5`-char multi-token spans
+                // (`trimmed >= 3` chars), so genuine 4-char domain compounds (`海拔缺氧 / 银行抽贷 / 肺部炎症`)
+                // are never over-trimmed into generic 2-char stubs!
                 if tvec.len() >= 2 && cur_sp.chars().count() >= 5 {
-                    let trimmed: String = tvec[1..].concat();
-                    if trimmed.chars().count() >= 3 {
+                    let trimmed_lead: String = tvec[1..].concat();
+                    if trimmed_lead.chars().count() >= 3 {
                         let mut gain_sum = 0.0;
                         let mut gain_cnt = 0usize;
                         for &raw in raw_sents {
@@ -1192,22 +1208,14 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                                 })
                                 .max_by_key(|o| o.chars().count());
                             if let Some(la) = left_anchor {
-                                let r_full = self.centered_bridge_vec(raw, la, &cur_sp, &mut base_seg);
-                                let r_full_rev = self.centered_bridge_vec(raw, &cur_sp, la, &mut base_seg);
-                                let asym_full = cos64(&r_full, &self.r_imp_proto)
-                                    - cos64(&r_full_rev, &self.r_imp_proto);
-
-                                let r_trim = self.centered_bridge_vec(raw, la, &trimmed, &mut base_seg);
-                                let r_trim_rev = self.centered_bridge_vec(raw, &trimmed, la, &mut base_seg);
-                                let asym_trim = cos64(&r_trim, &self.r_imp_proto)
-                                    - cos64(&r_trim_rev, &self.r_imp_proto);
-
-                                gain_sum += asym_trim - asym_full;
+                                let sc_full = causal_pair_score(self, raw, la, &cur_sp, &mut base_seg);
+                                let sc_trim = causal_pair_score(self, raw, la, &trimmed_lead, &mut base_seg);
+                                gain_sum += sc_trim - sc_full;
                                 gain_cnt += 1;
                             }
                         }
                         if gain_cnt > 0 && gain_sum / (gain_cnt as f64) > 0.03 {
-                            cur_sp = trimmed;
+                            cur_sp = trimmed_lead;
                         }
                     }
                 }
