@@ -1045,6 +1045,7 @@ pub struct SaturationShellPool {
     pub frozen_shells: Vec<Box<DecoupledBridgeQK64>>,
     pub active: Box<DecoupledBridgeQK64>,
     best_snap: Box<DecoupledBridgeQK64>,
+    best_has_trained: bool,
     active_anchors: Vec<(Vec<Vec64>, usize)>,
     min_anchor_err: f64,
     chunks_in_active: usize,
@@ -1061,6 +1062,7 @@ impl SaturationShellPool {
             frozen_shells: Vec::new(),
             active,
             best_snap,
+            best_has_trained: false,
             active_anchors: Vec::new(),
             min_anchor_err: f64::INFINITY,
             chunks_in_active: 0,
@@ -1092,21 +1094,40 @@ impl SaturationShellPool {
         next_chunk_anchors: Vec<(Vec<Vec64>, usize)>,
     ) -> ShellAuditReport {
         self.chunks_in_active += 1;
+        let shell_index = self.frozen_shells.len();
+        // After a split, bind the child shell's anchors & peak snapshot on its FIRST trained chunk
+        // so it can never roll back and freeze an untrained duplicate of its parent!
+        if self.active_anchors.is_empty() {
+            self.active_anchors = next_chunk_anchors;
+            let a_err = Self::eval_anchors(&self.active, &self.active_anchors);
+            self.min_anchor_err = a_err;
+            self.best_snap = self.active.clone();
+            self.best_has_trained = true;
+            return ShellAuditReport {
+                shell_index,
+                anchor_err: a_err,
+                min_anchor_err: self.min_anchor_err,
+                crowding_drift: 0.0,
+                triggered_split: false,
+                frozen_count: self.frozen_shells.len(),
+            };
+        }
         let a_err = Self::eval_anchors(&self.active, &self.active_anchors);
         let drift = if self.min_anchor_err.is_finite() {
             a_err - self.min_anchor_err
         } else {
             0.0
         };
-        if a_err < self.min_anchor_err {
+        if !self.best_has_trained || a_err < self.min_anchor_err {
             self.min_anchor_err = a_err;
             self.best_snap = self.active.clone();
+            self.best_has_trained = true;
         }
-        let shell_index = self.frozen_shells.len();
         let mut triggered_split = false;
 
         if self.chunks_in_active >= self.min_chunks_before_split
             && drift > self.delta_sat
+            && self.best_has_trained
             && self.frozen_shells.len() < self.max_frozen_shells
         {
             triggered_split = true;
@@ -1115,9 +1136,10 @@ impl SaturationShellPool {
             let child = parent.spawn_child_inheriting_frame();
             self.frozen_shells.push(parent);
             self.active = child;
-            self.active_anchors = next_chunk_anchors;
-            self.min_anchor_err = Self::eval_anchors(&self.active, &self.active_anchors);
+            self.active_anchors.clear();
+            self.min_anchor_err = f64::INFINITY;
             self.best_snap = self.active.clone();
+            self.best_has_trained = false;
             self.chunks_in_active = 0;
         }
 

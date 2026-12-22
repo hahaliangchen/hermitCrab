@@ -778,9 +778,19 @@ impl HermitCrabV2 {
         current_paragraph_id: usize,
     ) -> Option<VerifiedGapRecovery> {
         let (_, room) = self.logic_rooms.get(room_idx)?;
-        let (pi_gap, q_gap, _) =
-            room.build_unexplained_gap_query(&self.converter, obs_concept, ruled_out)?;
+        let use_hybrid = self.char_converter.vocab_size() > 0;
+        let (pi_gap, q_gap, _) = if use_hybrid {
+            room.build_unexplained_gap_query_hybrid(
+                &self.converter,
+                &self.char_converter,
+                obs_concept,
+                ruled_out,
+            )?
+        } else {
+            room.build_unexplained_gap_query(&self.converter, obs_concept, ruled_out)?
+        };
 
+        let room_concept_refs: Vec<&str> = room.concepts.iter().map(|s| s.as_str()).collect();
         let mut hits: Vec<(usize, usize, f64, String, String)> = Vec::new();
         for (ep_idx, ep) in self.hippo.episodes().iter().enumerate() {
             let raw_text: String = ep.words.concat();
@@ -789,23 +799,43 @@ impl HermitCrabV2 {
             } else {
                 self.hippo_bert.read_sentence(&raw_text)
             };
-            let token_w: Vec<f64> = ep
-                .words
+            // Preserve multi-token room concepts inside `raw_text` (e.g. `海拔缺氧` split by
+            // `hippo_512` into `海拔` + `缺氧`) without breaking single-token episodes.
+            let has_exact_concept = ep.words.iter().any(|w| room.proj(w).is_some());
+            let ep_toks: Vec<String> = if has_exact_concept
+                || !room_concept_refs.iter().any(|c| raw_text.contains(c))
+            {
+                ep.words.clone()
+            } else {
+                segment_preserving_spans(&raw_text, &room_concept_refs, |t| {
+                    self.segment_open_words(t)
+                })
+                .0
+            };
+            let token_w: Vec<f64> = ep_toks
                 .iter()
                 .enumerate()
-                .map(|(i, _)| {
-                    match read.token_roles.get(i).copied().unwrap_or(WordRoleClass::Content) {
-                        WordRoleClass::Glue => 0.0,
-                        WordRoleClass::Content | WordRoleClass::Switch => 1.0,
+                .map(|(i, w)| {
+                    if room.proj(w).is_some() {
+                        1.0
+                    } else {
+                        match read.token_roles.get(i).copied().unwrap_or(WordRoleClass::Content) {
+                            WordRoleClass::Glue => 0.0,
+                            WordRoleClass::Content | WordRoleClass::Switch => 1.0,
+                        }
                     }
                 })
                 .collect();
-            let ys = self.converter.convert_clause_strings(&ep.words);
+            let ys = if use_hybrid {
+                convert_clause_hybrid_v2(&self.converter, &self.char_converter, &ep_toks)
+            } else {
+                self.converter.convert_clause_strings(&ep_toks)
+            };
             let (sc, tok_idx) = self
                 .clamped_relay
                 .score_bilateral_episode_presence_gated(&ys, &token_w, &q_gap);
-            if sc > 1e-4 {
-                let tok = ep.words[tok_idx].clone();
+            if sc > 1e-4 && tok_idx < ep_toks.len() {
+                let tok = ep_toks[tok_idx].clone();
                 if ep.paragraph_id == current_paragraph_id {
                     if let Some(pf) = room.proj(&tok) {
                         let viol = implies_violation(&pf, &pi_gap);

@@ -1273,7 +1273,11 @@ impl ClampedRelay4096 {
                 best_t = ti;
             }
         }
-        let z_gate = (ratio - 0.22).max(0.0);
+        // Length-aware bilateral Z0 presence floor (`~0.35 / sqrt(L)` clamped to `[0.08, 0.22]`):
+        // prevents trained/sharper L1/R1 projections on longer episodes from starving true clues
+        // while keeping `y_gate` (`best_c > 0.35`) strictly zero on absent mystery episodes!
+        let tau_bi = (0.35 / (ys.len().max(2) as f64).sqrt()).clamp(0.08, 0.22);
+        let z_gate = (ratio - tau_bi).max(0.0);
         let y_gate = (best_c - 0.35).max(0.0).powi(2);
         (z_gate * y_gate, best_t)
     }

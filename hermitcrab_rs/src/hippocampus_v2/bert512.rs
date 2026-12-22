@@ -395,6 +395,11 @@ impl Hippocampus512 {
         self.char_emb.len()
     }
 
+    /// Returns `true` iff `ch` is strictly inside this frozen Hippocampus's open character vocabulary.
+    pub fn has_char(&self, ch: char) -> bool {
+        self.char_emb.contains_key(&ch)
+    }
+
     pub fn bootstrap_vocab_size(&self) -> usize {
         self.boot.word_scores.len()
     }

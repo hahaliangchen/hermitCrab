@@ -58,57 +58,158 @@ enum Segmenter<'a> {
     LegacyJieba(Jieba),
 }
 
+fn is_blank_or_punct_tok(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.chars().all(|c| c.is_whitespace() || is_boundary_punct(c))
+}
+
 impl<'a> Segmenter<'a> {
     fn cut_words(&self, text: &str) -> Vec<String> {
         match self {
             Segmenter::Hippo512(h5) => {
                 let (toks, _) = h5.segment_text(text.trim());
                 toks.into_iter()
-                    .filter(|s| !s.is_empty() && !s.chars().all(is_boundary_punct))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !is_blank_or_punct_tok(s))
                     .collect()
             }
             Segmenter::Hippo(hb) => {
                 let (toks, _) = hb.segment_text(text.trim());
                 toks.into_iter()
-                    .filter(|s| !s.is_empty() && !s.chars().all(is_boundary_punct))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !is_blank_or_punct_tok(s))
                     .collect()
             }
             Segmenter::LegacyJieba(jb) => jb
                 .cut(text, false)
                 .into_iter()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && !s.chars().all(is_boundary_punct))
+                .filter(|s| !is_blank_or_punct_tok(s))
                 .collect(),
         }
     }
 }
 
-/// Load locked pre-tokenized scope manifest exported by `scripts/train_hippo_512d.py`
-/// so V2 reasoning NEVER exceeds Hippocampus knowledge scope!
-fn load_locked_scope_manifest(path: &Path) -> Vec<(String, Vec<Vec<String>>)> {
+/// Strictly bounded locked scope loader (`<= Hippocampus` Iron Law):
+/// - Supports both `.jsonl` and `.jsonl.gz`;
+/// - Strips ALL blank/whitespace tokens & boundary punctuation;
+/// - Rejects any sentence with ANY OOV char outside `h5.has_char(ch)` or forbidden eval/forum noise;
+/// - Preserves Stage-0.5 `FunctionWordGate` role tags (`0=Content, 1=Glue, 2=Switch`);
+/// - Hard-asserts `0` blank tokens and `0` OOV chars before returning!
+fn load_locked_scope_manifest(
+    path: &Path,
+    h5: &Hippocampus512,
+    per_wave_cap: usize,
+) -> Vec<(String, Vec<(Vec<String>, Vec<u8>)>)> {
     let mut wave_order: Vec<String> = Vec::new();
-    let mut by_wave: std::collections::HashMap<String, Vec<Vec<String>>> =
+    let mut by_wave: std::collections::HashMap<String, Vec<(Vec<String>, Vec<u8>)>> =
         std::collections::HashMap::new();
-    let file = File::open(path)
-        .unwrap_or_else(|e| panic!("open scope manifest {} failed: {}", path.display(), e));
-    for ln in BufReader::new(file).lines().flatten() {
+    let lines_buf: Vec<String> = if path.extension().and_then(|s| s.to_str()) == Some("gz") {
+        let out = std::process::Command::new("gzip")
+            .args(["-dc", path.to_str().unwrap()])
+            .output()
+            .unwrap_or_else(|e| panic!("gzip -dc {} failed: {}", path.display(), e));
+        assert!(
+            out.status.success(),
+            "gzip -dc {} failed with status {:?}",
+            path.display(),
+            out.status
+        );
+        String::from_utf8(out.stdout)
+            .expect("scope manifest utf8")
+            .lines()
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        let file = File::open(path)
+            .unwrap_or_else(|e| panic!("open scope manifest {} failed: {}", path.display(), e));
+        BufReader::new(file).lines().flatten().collect()
+    };
+
+    let mut dropped_oov = 0usize;
+    let mut dropped_noise = 0usize;
+    let mut stripped_blanks = 0usize;
+    for ln in lines_buf {
         let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
         let wname = v["wave"].as_str().unwrap_or("Wave1").to_string();
+        if per_wave_cap > 0
+            && by_wave.get(&wname).map(|v| v.len()).unwrap_or(0) >= per_wave_cap
+        {
+            continue;
+        }
+        let raw_text = v["text"].as_str().unwrap_or("");
+        if mentions_forbidden_eval(raw_text) || is_forum_noise(raw_text) {
+            dropped_noise += 1;
+            continue;
+        }
         let Some(arr) = v["tokens"].as_array() else { continue };
-        let toks: Vec<String> = arr
-            .iter()
-            .filter_map(|x| x.as_str())
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty() && !s.chars().all(is_boundary_punct))
-            .collect();
+        let roles_arr = v["roles"].as_array();
+        let mut toks: Vec<String> = Vec::with_capacity(arr.len());
+        let mut roles: Vec<u8> = Vec::with_capacity(arr.len());
+        let mut has_oov = false;
+        for (ti, x) in arr.iter().enumerate() {
+            let Some(raw_t) = x.as_str() else { continue };
+            let t = raw_t.trim();
+            if is_blank_or_punct_tok(t) {
+                if !raw_t.is_empty() && raw_t.chars().all(|c| c.is_whitespace()) {
+                    stripped_blanks += 1;
+                }
+                continue;
+            }
+            if t.chars().any(|ch| !h5.has_char(ch)) {
+                has_oov = true;
+                break;
+            }
+            let r = roles_arr
+                .and_then(|ra| ra.get(ti))
+                .and_then(|rv| rv.as_u64())
+                .unwrap_or(0) as u8;
+            toks.push(t.to_string());
+            roles.push(r);
+        }
+        if has_oov {
+            dropped_oov += 1;
+            continue;
+        }
         if !(5..=28).contains(&toks.len()) {
             continue;
         }
         if !by_wave.contains_key(&wname) {
             wave_order.push(wname.clone());
         }
-        by_wave.entry(wname).or_default().push(toks);
+        by_wave.entry(wname).or_default().push((toks, roles));
     }
+
+    // Hard pre-flight invariant: ZERO blank/whitespace tokens and ZERO OOV chars!
+    let mut total_toks = 0usize;
+    let mut glue_toks = 0usize;
+    let mut switch_toks = 0usize;
+    for sents in by_wave.values() {
+        for (toks, roles) in sents {
+            assert_eq!(toks.len(), roles.len());
+            for (t, &r) in toks.iter().zip(roles.iter()) {
+                assert!(!is_blank_or_punct_tok(t), "Blank/punct token leaked: {:?}", t);
+                for ch in t.chars() {
+                    assert!(h5.has_char(ch), "OOV char {:?} in token {:?}", ch, t);
+                }
+                total_toks += 1;
+                if r == 1 {
+                    glue_toks += 1;
+                } else if r == 2 {
+                    switch_toks += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "  [Zero-OOV & Zero-Blank Pre-Flight Audit] PASS | total_toks={} (Glue={:.1}%, Switch={:.1}%) | stripped_blanks={} | dropped_oov_sents={} | dropped_noise_sents={}",
+        total_toks,
+        100.0 * (glue_toks as f64) / (total_toks.max(1) as f64),
+        100.0 * (switch_toks as f64) / (total_toks.max(1) as f64),
+        stripped_blanks,
+        dropped_oov,
+        dropped_noise
+    );
     wave_order
         .into_iter()
         .map(|w| {
@@ -486,13 +587,45 @@ fn load_4wave_raw_modern_corpus(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V2TrainMode {
+    /// Legacy training method (uniform `ones` weights, static Wave-1 neg pool, random Glue+Content targets).
+    Baseline,
+    /// Role-weighted deck (`Glue=0.50, Switch=1.15`) + in-sentence hard negs in both bridge & clamped relay.
+    V2Clean,
+    /// Train/infer aligned: uniform `token_w=1.0` in bridge, Content/Switch target & anchor sampling,
+    /// full-vocab reservoir + 1 in-sent HN in bridge, + in-sent HN & 4-wave sampling in ClampedRelay4096.
+    V2Aligned,
+    /// Pareto-clean recipe: keep full-token (Content+Switch+Glue) targets/anchors & uniform `token_w=1.0`
+    /// in `bridge` (preserves QK connective links & Dim 3 `TP=28/30, q_gap=true`), upgrade negative pool
+    /// to 4-wave full-vocab reservoir, and apply full 4-wave + Content/Switch + 2 in-sentence hard negatives
+    /// strictly to `ClampedRelay4096`.
+    V2Hybrid,
+    /// 100% decoupled pure reasoning-layer training (strictly respects Hippocampus vs Reasoner boundary:
+    /// ZERO Hippocampus `roles` intervention in bridge or clamped-relay training!):
+    /// - Uniform `token_w=1.0`, full-token targets/anchors (reasoner's own LOO decides word importance)
+    /// - Stationary Wave-1 neg pool + cross-wave reservoir refresh across Waves 2..4 (prevents premature B_0 jitter)
+    /// - 4-wave 10k-sent `ClampedRelay4096` + 2 in-sentence hard negatives + 4 cross-wave reservoir negatives
+    PureReasoner,
+}
+
+fn role_to_weight(role: u8) -> f64 {
+    match role {
+        1 => 0.50, // Glue: gentle downweight so structural glue (`是/的/为/之`) stays aligned with LOO eval
+        2 => 1.15, // Switch: modest boost for negation/role/causal switch markers
+        _ => 1.0,  // Content
+    }
+}
+
 fn train_bridge_chunk(
     blk: &mut DecoupledBridgeQK64,
     ys_chunk: &[Vec<Vec64>],
+    roles_chunk: &[Vec<u8>],
     pool: &[Vec64],
     rng: &mut Rng64,
     epochs: usize,
     lr0: f64,
+    mode: V2TrainMode,
 ) {
     let n_chunk = ys_chunk.len();
     for ep in 0..epochs {
@@ -503,12 +636,25 @@ fn train_bridge_chunk(
         }
         let lr = if ep == 0 { lr0 } else { lr0 * 0.72 };
         for &si in &order {
-            let n = ys_chunk[si].len();
+            let ys = &ys_chunk[si];
+            let n = ys.len();
             if n < 4 {
                 continue;
             }
-            let ones = vec![1.0; n];
-            let mut idxs: Vec<usize> = (0..n).collect();
+            let r_slice = roles_chunk.get(si).map(|v| v.as_slice());
+            let token_w: Vec<f64> = match (mode, r_slice) {
+                (V2TrainMode::V2Clean, Some(rs)) if rs.len() == n => {
+                    rs.iter().map(|&r| role_to_weight(r)).collect()
+                }
+                _ => vec![1.0; n],
+            };
+            let mut idxs: Vec<usize> = match (mode, r_slice) {
+                (V2TrainMode::V2Clean | V2TrainMode::V2Aligned, Some(rs)) if rs.len() == n => {
+                    let non_glue: Vec<usize> = (0..n).filter(|&i| rs[i] != 1).collect();
+                    if non_glue.len() >= 3 { non_glue } else { (0..n).collect() }
+                }
+                _ => (0..n).collect(),
+            };
             for i in (1..idxs.len()).rev() {
                 let j = rng.usize_below(i + 1);
                 idxs.swap(i, j);
@@ -518,18 +664,67 @@ fn train_bridge_chunk(
             for m_pos in idxs {
                 targets.push(m_pos);
                 let mut cands: Vec<usize> = (0..n)
-                    .filter(|&k| k != m_pos && k.abs_diff(m_pos) <= 6)
+                    .filter(|&k| {
+                        k != m_pos
+                            && k.abs_diff(m_pos) <= 6
+                            && (matches!(
+                                mode,
+                                V2TrainMode::Baseline | V2TrainMode::V2Hybrid | V2TrainMode::PureReasoner
+                            )
+                                || r_slice.and_then(|rs| rs.get(k)).copied().unwrap_or(0) != 1)
+                    })
                     .collect();
+                if cands.is_empty() {
+                    cands = (0..n).filter(|&k| k != m_pos && k.abs_diff(m_pos) <= 6).collect();
+                }
                 for i in (1..cands.len()).rev() {
                     let j = rng.usize_below(i + 1);
                     cands.swap(i, j);
                 }
                 cands.truncate(2);
+                let mut row_negs: Vec<Vec64> = Vec::with_capacity(6);
+                if mode == V2TrainMode::V2Clean {
+                    // 2 in-sentence non-target Content/Switch hard negatives!
+                    let mut in_sent: Vec<usize> = (0..n)
+                        .filter(|&k| {
+                            k != m_pos
+                                && !cands.contains(&k)
+                                && r_slice.and_then(|rs| rs.get(k)).copied().unwrap_or(0) != 1
+                        })
+                        .collect();
+                    for i in (1..in_sent.len()).rev() {
+                        let j = rng.usize_below(i + 1);
+                        in_sent.swap(i, j);
+                    }
+                    for &k in in_sent.iter().take(2) {
+                        row_negs.push(ys[k]);
+                    }
+                    while row_negs.len() < 6 {
+                        row_negs.push(pool[rng.usize_below(pool.len())]);
+                    }
+                } else if mode == V2TrainMode::V2Aligned {
+                    // Balanced: 1 in-sentence hard negative (prevents QK dead-ReLU collapse)
+                    // + 4 cross-wave full-vocab reservoir negatives (preserves clean Dim 3 op/noun separation!)
+                    let in_sent: Vec<usize> = (0..n)
+                        .filter(|&k| k != m_pos && !cands.contains(&k))
+                        .collect();
+                    if !in_sent.is_empty() {
+                        let pick = in_sent[rng.usize_below(in_sent.len())];
+                        row_negs.push(ys[pick]);
+                    }
+                    while row_negs.len() < 5 {
+                        row_negs.push(pool[rng.usize_below(pool.len())]);
+                    }
+                } else {
+                    for _ in 0..5 {
+                        row_negs.push(pool[rng.usize_below(pool.len())]);
+                    }
+                }
                 anchors.push(cands);
-                negs.push((0..5).map(|_| pool[rng.usize_below(pool.len())]).collect());
+                negs.push(row_negs);
             }
             let grad = blk
-                .rotating_bridge_loss_and_grad(&ys_chunk[si], &ones, &targets, &anchors, &negs)
+                .rotating_bridge_loss_and_grad(ys, &token_w, &targets, &anchors, &negs)
                 .1;
             blk.apply_grad(&grad, lr, 5e-4);
         }
@@ -560,10 +755,12 @@ fn train_clamped_relay_fused(
     relay: &mut ClampedRelay4096,
     shell0: &DecoupledBridgeQK64,
     ys_sents: &[Vec<Vec64>],
+    roles_sents: &[Vec<u8>],
     pool: &[Vec64],
     rng: &mut Rng64,
     epochs: usize,
     lr0: f64,
+    mode: V2TrainMode,
 ) {
     let n_sents = ys_sents.len();
     if n_sents == 0 || pool.is_empty() {
@@ -582,16 +779,63 @@ fn train_clamped_relay_fused(
             if n < 5 {
                 continue;
             }
-            for _ in 0..2 {
-                let tgt_m = rng.usize_below(n);
-                let mut src_i = rng.usize_below(n);
-                if src_i == tgt_m {
-                    src_i = (tgt_m + 1) % n;
+            let r_slice = roles_sents.get(si).map(|v| v.as_slice());
+            let valid_pos: Vec<usize> = match (mode, r_slice) {
+                (V2TrainMode::V2Clean | V2TrainMode::V2Aligned | V2TrainMode::V2Hybrid, Some(rs))
+                    if rs.len() == n =>
+                {
+                    let ng: Vec<usize> = (0..n).filter(|&i| rs[i] != 1).collect();
+                    if ng.len() >= 3 { ng } else { (0..n).collect() }
                 }
-                let ws = ClampedRelay4096::dual_anchor_qk_weights(shell0, ys, src_i, tgt_m, true);
-                let negs: Vec<Vec64> = (0..4)
-                    .map(|_| pool[rng.usize_below(pool.len())])
-                    .collect();
+                _ => (0..n).collect(),
+            };
+            for _ in 0..2 {
+                let p1 = rng.usize_below(valid_pos.len());
+                let mut p2 = rng.usize_below(valid_pos.len());
+                if p2 == p1 {
+                    p2 = (p1 + 1) % valid_pos.len();
+                }
+                let tgt_m = valid_pos[p1];
+                let src_i = valid_pos[p2];
+                let mut ws = ClampedRelay4096::dual_anchor_qk_weights(shell0, ys, src_i, tgt_m, true);
+                if mode == V2TrainMode::V2Clean {
+                    if let Some(rs) = r_slice {
+                        if rs.len() == n {
+                            for i in 0..n {
+                                ws[i] *= role_to_weight(rs[i]);
+                            }
+                        }
+                    }
+                }
+                let mut negs: Vec<Vec64> = Vec::with_capacity(6);
+                if matches!(
+                    mode,
+                    V2TrainMode::V2Clean
+                        | V2TrainMode::V2Aligned
+                        | V2TrainMode::V2Hybrid
+                        | V2TrainMode::PureReasoner
+                ) {
+                    // Mix 2 in-sentence non-target hard negatives + 4 cross-wave reservoir negatives
+                    let mut in_s: Vec<usize> = valid_pos
+                        .iter()
+                        .copied()
+                        .filter(|&k| k != tgt_m && k != src_i)
+                        .collect();
+                    for i in (1..in_s.len()).rev() {
+                        let j = rng.usize_below(i + 1);
+                        in_s.swap(i, j);
+                    }
+                    for &k in in_s.iter().take(2) {
+                        negs.push(ys[k]);
+                    }
+                    while negs.len() < 6 {
+                        negs.push(pool[rng.usize_below(pool.len())]);
+                    }
+                } else {
+                    for _ in 0..4 {
+                        negs.push(pool[rng.usize_below(pool.len())]);
+                    }
+                }
                 let (_loss, grad) = relay.bridge_loss_and_grad(ys, &ws, src_i, tgt_m, &negs);
                 relay.apply_grad(&grad, lr);
             }
@@ -608,6 +852,8 @@ fn run_formal_training_a100k(
     target_per_wave: usize,
     hippo_512_path: Option<&Path>,
     scope_manifest_path: Option<&Path>,
+    train_mode: V2TrainMode,
+    min_chunks_before_split: usize,
 ) -> PathBuf {
     let t_total = Instant::now();
     fs::create_dir_all(out_dir).expect("create formal out_dir");
@@ -617,24 +863,27 @@ fn run_formal_training_a100k(
         .unwrap_or("run_v2")
         .to_string();
     println!("\n===============================================================================");
-    println!("  [HermitCrab V2 · 纯 CPU 整机在线流式训练 (HCV2 v2: 锁定海马体范围 + 4096D夹逼 + 零jieba)]");
-    println!("  独立输出目录: {} (per_wave={})", out_dir.display(), target_per_wave);
-    println!("  架构铁律: 零旧权重覆写 | 推理范围不超海马体 | 饱和回滚+0-bit冻结 | 纯CPU可复现");
+    println!(
+        "  [HermitCrab V2 · 纯 CPU 整机在线流式训练 (mode={:?}, per_wave={})]",
+        train_mode, target_per_wave
+    );
+    println!("  独立输出目录: {}", out_dir.display());
+    println!("  架构铁律: 零旧权重覆写 | 推理范围严格<=海马体(零OOV/零空白词) | 饱和回滚+0-bit冻结");
     println!("===============================================================================");
     let _ = io::stdout().flush();
 
-    let (hippo_512_opt, hippo_bert_opt, waves): (
+    let (hippo_512_opt, hippo_bert_opt, waves_with_roles): (
         Option<Hippocampus512>,
         Option<HippocampusV2>,
-        Vec<(String, Vec<Vec<String>>)>,
+        Vec<(String, Vec<(Vec<String>, Vec<u8>)>)>,
     ) = if let (Some(hp), Some(sp)) = (hippo_512_path, scope_manifest_path) {
         let t_hb = Instant::now();
         let h5 = Hippocampus512::load_hcb5(hp).expect("load HCB5 512D Hippocampus");
         assert!(h5.verify_frozen_0bit(), "Loaded HCB5 failed 0-bit check");
-        let w = load_locked_scope_manifest(sp);
+        let w = load_locked_scope_manifest(sp, &h5, target_per_wave);
         let n_tot: usize = w.iter().map(|(_, s)| s.len()).sum();
         println!(
-            "\n  [阶段 0/5 · 冷加载 GPU 练稳 512D 海马体 & 锁定范围语料] 耗时={:.2}s | 字表={} | 自举词表={} | 范围句数={} (严格不超纲!)",
+            "\n  [阶段 0/5 · 冷加载 GPU 毕业 512D 海马体 & 锁定范围语料] 耗时={:.2}s | 字表={} | 自举词表={} | 范围句数={} (严格<=海马体, 0 OOV, 0 空白词!)",
             t_hb.elapsed().as_secs_f64(),
             h5.char_vocab_size(),
             h5.bootstrap_vocab_size(),
@@ -707,13 +956,17 @@ fn run_formal_training_a100k(
 
         let t_seg = Instant::now();
         let seg_tmp = Segmenter::Hippo(&hippo_bert);
-        let cut_waves: Vec<(String, Vec<Vec<String>>)> = raw_waves
+        let cut_waves: Vec<(String, Vec<(Vec<String>, Vec<u8>)>)> = raw_waves
             .into_iter()
             .map(|(wname, raw_s)| {
-                let cut: Vec<Vec<String>> = raw_s
+                let cut: Vec<(Vec<String>, Vec<u8>)> = raw_s
                     .par_iter()
-                    .map(|s| seg_tmp.cut_words(s))
-                    .filter(|ws| (5..=24).contains(&ws.len()))
+                    .map(|s| {
+                        let ws = seg_tmp.cut_words(s);
+                        let rs = vec![0u8; ws.len()];
+                        (ws, rs)
+                    })
+                    .filter(|(ws, _)| (5..=24).contains(&ws.len()))
                     .collect();
                 (wname, cut)
             })
@@ -734,8 +987,8 @@ fn run_formal_training_a100k(
     } else {
         unreachable!()
     };
-    let wave_boundaries: Vec<(String, usize)> = waves.iter().map(|(n, s)| (n.clone(), s.len())).collect();
-    let total_sents: usize = waves.iter().map(|(_, s)| s.len()).sum();
+    let wave_boundaries: Vec<(String, usize)> = waves_with_roles.iter().map(|(n, s)| (n.clone(), s.len())).collect();
+    let total_sents: usize = waves_with_roles.iter().map(|(_, s)| s.len()).sum();
 
     // 1. Open-Vocab Dual Whole-Sentence Base (`word_conv_role` + `char_conv_role`)
     let t_conv = Instant::now();
@@ -743,8 +996,8 @@ fn run_formal_training_a100k(
     let mut char_conv_role = WholeSentenceConverter::new(seed + 2);
     let mut w_enc = Vec::with_capacity(total_sents);
     let mut c_enc = Vec::with_capacity(total_sents);
-    for (_, sents) in &waves {
-        for s in sents {
+    for (_, sents) in &waves_with_roles {
+        for (s, _) in sents {
             w_enc.push(word_conv_role.encode_strings_mut(s));
             let chs = to_zh_chars(&s.join(""));
             if chs.len() >= 4 {
@@ -753,14 +1006,15 @@ fn run_formal_training_a100k(
         }
     }
     println!(
-        "\n  [阶段 1/5 · 开放词表底座训练] 句数={} | 词表={} 词 + {} 字 (零<UNK>)",
+        "\n  [阶段 1/5 · 开放词表底座训练] 句数={} | 词表={} 词 + {} 字 (零<UNK>, 零空白词)",
         total_sents,
         word_conv_role.vocab_size(),
         char_conv_role.vocab_size()
     );
     let _ = io::stdout().flush();
-    word_conv_role.train_corpus(&w_enc, 2, 0.015, 0.15, 4, 0.0, 0.85);
-    char_conv_role.train_corpus(&c_enc, 2, 0.015, 0.15, 4, 0.0, 0.85);
+    let conv_epochs = 2;
+    word_conv_role.train_corpus(&w_enc, conv_epochs, 0.015, 0.15, 4, 0.0, 0.85);
+    char_conv_role.train_corpus(&c_enc, conv_epochs, 0.015, 0.15, 4, 0.0, 0.85);
     word_conv_role.freeze();
     char_conv_role.freeze();
     println!(
@@ -779,27 +1033,80 @@ fn run_formal_training_a100k(
     let t_pool = Instant::now();
     let chunk_size = (target_per_wave / 5).clamp(500, 5_000);
     println!(
-        "\n  [阶段 2/5 · 4波流式 SaturationShellPool 自动饱和切壳生长 (chunk={}句, delta_sat=0.016, max=6壳)]",
-        chunk_size
+        "\n  [阶段 2/5 · 4波流式 SaturationShellPool 自动饱和切壳生长 (chunk={}句, mode={:?}, max=6壳)]",
+        chunk_size, train_mode
     );
     let _ = io::stdout().flush();
-    let mut shell_pool = SaturationShellPool::new(seed + 100, 0.016, 2, 6);
+    let mut shell_pool = SaturationShellPool::new(seed + 100, 0.016, min_chunks_before_split, 6);
     let mut rng = Rng64::new(seed + 101);
+    let clamp_cap = if matches!(
+        train_mode,
+        V2TrainMode::V2Clean
+            | V2TrainMode::V2Aligned
+            | V2TrainMode::V2Hybrid
+            | V2TrainMode::PureReasoner
+    ) {
+        10_000
+    } else {
+        4_000
+    };
     let mut ys_sample_for_mu: Vec<Vec<Vec64>> = Vec::with_capacity(400);
-    let mut ys_sample_for_clamp: Vec<Vec<Vec64>> = Vec::with_capacity(4_000);
+    let mut ys_sample_for_clamp: Vec<Vec<Vec64>> = Vec::with_capacity(clamp_cap);
+    let mut roles_sample_for_clamp: Vec<Vec<u8>> = Vec::with_capacity(clamp_cap);
     let mut global_neg_pool: Vec<Vec64> = Vec::with_capacity(4096);
+    let mut reservoir_seen: usize = 0;
     let mut chunk_idx = 0usize;
 
-    for (wi, (wname, sents)) in waves.iter().enumerate() {
+    for (wi, (wname, sents)) in waves_with_roles.iter().enumerate() {
         let mut cursor = 0usize;
         while cursor < sents.len() {
             let end = (cursor + chunk_size).min(sents.len());
             let slice = &sents[cursor..end];
             let ys_chunk: Vec<Vec<Vec64>> = slice
                 .iter()
-                .map(|s| convert_clause_hybrid_v2(&word_conv_role, &char_conv_role, s))
+                .map(|(s, _)| convert_clause_hybrid_v2(&word_conv_role, &char_conv_role, s))
                 .collect();
-            if global_neg_pool.len() < 4096 {
+            let roles_chunk: Vec<Vec<u8>> = slice.iter().map(|(_, r)| r.clone()).collect();
+
+            if train_mode == V2TrainMode::PureReasoner {
+                // Keep Wave 1 neg pool stationary once filled (prevents premature B_0 rollback jitter),
+                // then smoothly refresh via cross-wave reservoir from Wave 2 onward!
+                for ys in &ys_chunk {
+                    for v in ys {
+                        reservoir_seen += 1;
+                        if global_neg_pool.len() < 4096 {
+                            global_neg_pool.push(*v);
+                        } else if wi > 0 {
+                            let j = rng.usize_below(reservoir_seen);
+                            if j < 4096 {
+                                global_neg_pool[j] = *v;
+                            }
+                        }
+                    }
+                }
+            } else if matches!(
+                train_mode,
+                V2TrainMode::V2Clean | V2TrainMode::V2Aligned | V2TrainMode::V2Hybrid
+            ) {
+                // Reservoir refresh across ALL waves!
+                // V2Clean filters out Glue; V2Aligned keeps full vocab distribution so bridge QK stays balanced.
+                for (ys, rs) in ys_chunk.iter().zip(roles_chunk.iter()) {
+                    for (v, &r) in ys.iter().zip(rs.iter()) {
+                        if train_mode == V2TrainMode::V2Clean && r == 1 {
+                            continue;
+                        }
+                        reservoir_seen += 1;
+                        if global_neg_pool.len() < 4096 {
+                            global_neg_pool.push(*v);
+                        } else {
+                            let j = rng.usize_below(reservoir_seen);
+                            if j < 4096 {
+                                global_neg_pool[j] = *v;
+                            }
+                        }
+                    }
+                }
+            } else if global_neg_pool.len() < 4096 {
                 for ys in &ys_chunk {
                     for v in ys {
                         if global_neg_pool.len() < 4096 {
@@ -815,11 +1122,13 @@ fn run_formal_training_a100k(
                     }
                 }
             }
-            if ys_sample_for_clamp.len() < 4_000 {
-                let per_chunk = (1_000 / (sents.len() / chunk_size.max(1)).max(1)).max(100);
-                for ys in ys_chunk.iter().take(per_chunk) {
-                    if ys_sample_for_clamp.len() < 4_000 {
+            if ys_sample_for_clamp.len() < clamp_cap {
+                let per_wave_clamp = (clamp_cap / 4).max(500);
+                let per_chunk = (per_wave_clamp / (sents.len() / chunk_size.max(1)).max(1)).max(100);
+                for (ys, rs) in ys_chunk.iter().zip(roles_chunk.iter()).take(per_chunk) {
+                    if ys_sample_for_clamp.len() < clamp_cap {
                         ys_sample_for_clamp.push(ys.clone());
+                        roles_sample_for_clamp.push(rs.clone());
                     }
                 }
             }
@@ -829,7 +1138,16 @@ fn run_formal_training_a100k(
             }
 
             let t_ch = Instant::now();
-            train_bridge_chunk(&mut shell_pool.active, &ys_chunk, &global_neg_pool, &mut rng, 2, 0.014);
+            train_bridge_chunk(
+                &mut shell_pool.active,
+                &ys_chunk,
+                &roles_chunk,
+                &global_neg_pool,
+                &mut rng,
+                2,
+                0.014,
+                train_mode,
+            );
             let rep = shell_pool.audit_chunk_and_maybe_split(chunk_anchors);
             chunk_idx += 1;
             println!(
@@ -879,9 +1197,11 @@ fn run_formal_training_a100k(
     println!("\n  [阶段 3/5 · 身份锚定极性桥 + 单位球 S^63 稀疏ReLU²极性门校准]");
     let _ = io::stdout().flush();
     let mut pol_sents: Vec<Vec<Vec64>> = Vec::with_capacity(20_000);
-    for (_, sents) in &waves {
-        for s in sents.iter().take(5_000) {
+    let mut pol_roles: Vec<Vec<u8>> = Vec::with_capacity(20_000);
+    for (_, sents) in &waves_with_roles {
+        for (s, r) in sents.iter().take(5_000) {
             pol_sents.push(convert_clause_hybrid_v2(&word_conv_pol, &char_conv_pol, s));
+            pol_roles.push(r.clone());
         }
     }
     let mut pol_neg_pool = Vec::with_capacity(2048);
@@ -894,7 +1214,7 @@ fn run_formal_training_a100k(
     }
     let mut pol_bridge = DecoupledBridgeQK64::new(seed + 500);
     let mut prng = Rng64::new(seed + 501);
-    train_bridge_chunk(&mut pol_bridge, &pol_sents, &pol_neg_pool, &mut prng, 2, 0.015);
+    train_bridge_chunk(&mut pol_bridge, &pol_sents, &pol_roles, &pol_neg_pool, &mut prng, 2, 0.015, train_mode);
     pol_bridge.freeze();
 
     // Calibrate everyday causal vs co-occurrence prototypes on shell 0 (encyclopedic specialist!)
@@ -995,10 +1315,12 @@ fn run_formal_training_a100k(
         &mut clamped_relay,
         &shell_pool.frozen_shells[0],
         &ys_sample_for_clamp,
+        &roles_sample_for_clamp,
         &global_neg_pool,
         &mut cr_rng,
         2,
         6e-3,
+        train_mode,
     );
     clamped_relay.freeze();
     println!(
@@ -1801,34 +2123,62 @@ fn run_formal_eval(ckpt_path: &Path, report_path: &Path, hippo_512_path: Option<
     if let Some(h5) = hippo_512_loaded {
         live.attach_hippo_512(h5);
     }
-    // Feed 40 unseen real `baike_qa_valid` entries + hold out 20 unmemorized mystery traps
+    // Feed 40 unseen clean Commonsense entries + hold out 20 unmemorized mystery traps
     let mut valid_baike: Vec<(String, String)> = Vec::new();
-    let mut seen_va = FxHashSet::default();
-    if let Ok(f) = File::open(data_path("chinese_open/baike_qa2019/baike_qa_valid.json")) {
-        for ln in BufReader::new(f).lines().flatten() {
-            if valid_baike.len() >= 60 {
-                break;
+    let clean_cs_gz = workspace_root()
+        .join("checkpoints/v2_hippo_512_grad_v3/clean_commonsense_valid_300.tsv.gz");
+    if clean_cs_gz.exists() {
+        if let Ok(out) = std::process::Command::new("gzip")
+            .args(["-dc", clean_cs_gz.to_str().unwrap()])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(txt) = String::from_utf8(out.stdout) {
+                    let all_p: Vec<(String, String)> = txt
+                        .lines()
+                        .filter_map(|ln| {
+                            let mut it = ln.split('\t');
+                            Some((it.next()?.to_string(), it.next()?.to_string()))
+                        })
+                        .collect();
+                    for p in all_p.iter().take(40) {
+                        valid_baike.push(p.clone());
+                    }
+                    for p in all_p.iter().skip(200).take(20) {
+                        valid_baike.push(p.clone());
+                    }
+                }
             }
-            let Ok(v) = serde_json::from_str::<Value>(&ln) else { continue };
-            let q = v["title"].as_str().unwrap_or("").trim();
-            let a_full = v["answer"].as_str().unwrap_or("").trim();
-            let qn = strip_zh(q).chars().count();
-            if !(6..=26).contains(&qn) || is_forum_noise(q) || is_forum_noise(a_full) {
-                continue;
-            }
-            if let Some(a) = Hippocampus::split_natural_clauses(a_full).into_iter().find(|c| {
-                let n = strip_zh(c).chars().count();
-                (10..=36).contains(&n)
-            }) {
-                if seen_va.insert(a.clone()) {
-                    valid_baike.push((q.to_string(), a));
+        }
+    }
+    if valid_baike.is_empty() {
+        let mut seen_va = FxHashSet::default();
+        if let Ok(f) = File::open(data_path("chinese_open/baike_qa2019/baike_qa_valid.json")) {
+            for ln in BufReader::new(f).lines().flatten() {
+                if valid_baike.len() >= 60 {
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&ln) else { continue };
+                let q = v["title"].as_str().unwrap_or("").trim();
+                let a_full = v["answer"].as_str().unwrap_or("").trim();
+                let qn = strip_zh(q).chars().count();
+                if !(6..=26).contains(&qn) || is_forum_noise(q) || is_forum_noise(a_full) {
+                    continue;
+                }
+                if let Some(a) = Hippocampus::split_natural_clauses(a_full).into_iter().find(|c| {
+                    let n = strip_zh(c).chars().count();
+                    (10..=36).contains(&n)
+                }) {
+                    if seen_va.insert(a.clone()) {
+                        valid_baike.push((q.to_string(), a));
+                    }
                 }
             }
         }
     }
     let mem_n = valid_baike.len().min(40);
     for (idx, (_, a)) in valid_baike.iter().take(mem_n).enumerate() {
-        live.learn_paragraph(100 + idx, a, None);
+        live.memorize_verbatim_episode(100 + idx, a);
     }
     let mut baike_hit = 0usize;
     for (q, a) in valid_baike.iter().take(mem_n) {
@@ -1952,6 +2302,8 @@ fn main() {
             let mut scope_corpus: Option<PathBuf> = None;
             let mut seed = 20261221u64;
             let mut per_wave = 2_500usize;
+            let mut train_mode = V2TrainMode::PureReasoner;
+            let mut min_chunks = 2usize;
 
             let mut i = 1usize;
             while i < args.len() {
@@ -1972,12 +2324,26 @@ fn main() {
                         scope_corpus = Some(PathBuf::from(&args[i + 1]));
                         i += 2;
                     }
+                    "--train-mode" if i + 1 < args.len() => {
+                        train_mode = match args[i + 1].as_str() {
+                            "baseline" => V2TrainMode::Baseline,
+                            "v2_clean" => V2TrainMode::V2Clean,
+                            "v2_aligned" => V2TrainMode::V2Aligned,
+                            "v2_hybrid" => V2TrainMode::V2Hybrid,
+                            _ => V2TrainMode::PureReasoner,
+                        };
+                        i += 2;
+                    }
                     "--seed" if i + 1 < args.len() => {
                         seed = args[i + 1].parse().unwrap_or(seed);
                         i += 2;
                     }
                     "--per-wave" if i + 1 < args.len() => {
                         per_wave = args[i + 1].parse().unwrap_or(per_wave);
+                        i += 2;
+                    }
+                    "--min-chunks" if i + 1 < args.len() => {
+                        min_chunks = args[i + 1].parse().unwrap_or(min_chunks);
                         i += 2;
                     }
                     _ => {
@@ -1995,6 +2361,8 @@ fn main() {
                     per_wave,
                     hippo_512.as_deref(),
                     scope_corpus.as_deref(),
+                    train_mode,
+                    min_chunks,
                 )
             };
             let report_path = out_dir.join("eval_report.json");

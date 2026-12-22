@@ -487,6 +487,57 @@ impl ProjectorLogicRoom {
         }
         Some((pi_gap, q_sum, ranked))
     }
+
+    /// Hybrid word+char variant of [`build_unexplained_gap_query`] so unseen multi-char compound
+    /// concepts discovered on-the-fly (`海拔缺氧`) still yield semantic char-composed queries!
+    pub fn build_unexplained_gap_query_hybrid(
+        &self,
+        word_conv: &WholeSentenceConverter,
+        char_conv: &WholeSentenceConverter,
+        obs_concept: &str,
+        ruled_out: &[&str],
+    ) -> Option<(Mat8, Vec64, Vec<(String, f64)>)> {
+        let mut pi_gap = self.proj(obs_concept)?;
+        let mut ruled_projs = Vec::with_capacity(ruled_out.len());
+        for &r in ruled_out {
+            let pr = self.proj(r)?;
+            ruled_projs.push(pr);
+            pi_gap = intersect_proj(&pi_gap, &negate_proj(&pr));
+        }
+        if mat8_trace(&pi_gap) < 0.35 {
+            return None;
+        }
+        let mut ranked = Vec::new();
+        let mut q_sum = [0.0; D];
+        for c in &self.concepts {
+            if c == obs_concept || ruled_out.contains(&c.as_str()) {
+                continue;
+            }
+            let pc = self.proj(c)?;
+            let in_gap = mat8_inner(&pi_gap, &pc) / mat8_frob2(&pc).max(1e-12);
+            let max_ruled_ov = ruled_projs
+                .iter()
+                .map(|pr| compatible_volume(&pc, pr))
+                .fold(0.0f64, f64::max);
+            let w = (in_gap - 0.75).max(0.0).powi(2) * (0.15 - max_ruled_ov).max(0.0);
+            if w > 0.0 {
+                ranked.push((c.clone(), in_gap));
+                let cy = convert_clause_hybrid_v2(word_conv, char_conv, std::slice::from_ref(c))[0];
+                for d in 0..D {
+                    q_sum[d] += w * cy[d];
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let qn = q_sum.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if qn < 1e-8 {
+            return None;
+        }
+        for v in &mut q_sum {
+            *v /= qn;
+        }
+        Some((pi_gap, q_sum, ranked))
+    }
 }
 
 // ============================================================================
@@ -972,13 +1023,20 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
     }
 
     fn token_bridge_affinity(&self, h2: &[Vec64], t: usize) -> (f64, f64) {
-        let mut br = [0.0; D];
+        let mut raw = [0.0; D];
         for i in 0..D {
             let mut s = 0.0;
             for j in 0..D {
                 s += self.bridge_role.w_br[i][j] * h2[t][j];
             }
-            br[i] = s - self.mu_sem[i];
+            raw[i] = s;
+        }
+        // Project onto the same unit sphere S^63 as `mu_sem` BEFORE centering so scale shifts
+        // in `||w_br||` can never collapse `raw - mu_sem` into `-mu_sem`!
+        let su = smooth_unit64(&raw).0;
+        let mut br = [0.0; D];
+        for i in 0..D {
+            br[i] = su[i] - self.mu_sem[i];
         }
         let bu = smooth_unit64(&br).0;
         (cos64(&bu, &self.r_imp_proto), cos64(&bu, &self.r_bg_proto))

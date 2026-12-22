@@ -1433,6 +1433,28 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
    - **三层真·泛化诊断（`21 / 22`，诚实披露变化）**：`Tier 1 = 8/8`、`Tier 3 = 8/8`（盲考 `0/30, 0/50, 0/20`）、`Tier 2 = 5/6 (exact_both=4/6)`——从第一句剥离 `了` 将伪汇聚抽象房砍半（`abs: 8 → 4`），5 道含「任命」的组合题（`正在将 / 没有把 / 已经 / 正在被 / 由`）全部通过，唯一未答的是裸测中全库零出现且无背景因果桥的生词题 `"韩信被刘邦提拔为大将军"`（此前靠 `了/被` 偶然点亮 `名册换了人`；在提供背景底子的 `M-T14` 中经 B1 潜伏桥 `提拔 -> 任命` 仍 100% 通过）。
 3. **诚实观察**：在 8K 体检中个别未入课的多义单字（如动词 `任命` 被纯上下文判成 `Switch`、单字 `忠` 判成 `Glue`）因为不在课程实证且未过频度/窗持续门槛，并未误入 `R_0`（`r0=false`）；若后续需要更细粒度区分，可直接向 [function_word_curriculum.tsv](../data/function_word_curriculum.tsv) 追加几条自然语言对照句或在线调 `learn_function_word_lesson` 即可，零改动模型代码。
 
+### 第三十八轮：V2 海马体 512D 毕业（`v3`）× 模块责任分离 × 纯推理层训练方法论受控消融（2026-12-22）
+
+在 512D 海马体完成洁净多域毕业（`e2c920e`，`clean_commonsense` `149/200 = 74.5% @ 95.0% 拒答`、`Swap = 4/5`、`0-bit = true`，纯 Rust 与 Python GPU 逐题一致）后，严格遵照负责人确立的两条硬约束——**① 推理层语料严格 `<=` 海马体词汇范围（零 OOV、零空白词）；② 海马体与推理层责任分离、互相助力但谁也无权干预对方权重**——完成训练管线排雷与 7 组同种子（`20261222`）隔离对照实验（全部隔离于 `checkpoints/v2_ab_exp/` 与 A100 `checkpoints/exp_learned_word_gate/`，未覆盖正式权重）：
+
+1. **已修复的 5 处训练管线与跨模块接口硬 Bug**：
+   - **严格 `<=` 海马体门禁 + 空白词清洗**（[v2_formal_train_eval.rs](../hermitcrab_rs/src/bin/v2_formal_train_eval.rs)、[bert512.rs](../hermitcrab_rs/src/hippocampus_v2/bert512.rs) `has_char`）：在原 `scope_tokenized.jsonl.gz` 查出 `21,869` 个空白词（10k 清洗 `843`、40k 清洗 `2,625`），起飞前硬断言 `0 OOV / 0 空白词`。
+   - **`SaturationShellPool` 克隆重复壳 Bug**（[bridge_qk.rs](../hermitcrab_rs/src/v2/bridge_qk.rs)）：切壳后新增 `best_has_trained` 并清空子壳旧锚点，根治“回滚冻结未训子壳导致相邻两壳比特完全重复（`B_0==B_1`）”的旧缺陷；`v2_acc6` 通过。
+   - **`token_bridge_affinity` 单位球归一化缺失**（[projector_logic.rs](../hermitcrab_rs/src/v2/projector_logic.rs)）：单 token 投影 `w_br · h2[t]` 先经 `smooth_unit64` 投回 $S^{63}$ 再减 `mu_sem`，消除权重范数变化导致全句词被误判为关系算子的尺标退化。
+   - **维度 6 原句保真与复合概念跨段回捞接口**（[mod.rs](../hermitcrab_rs/src/v2/mod.rs)、[projector_logic.rs](../hermitcrab_rs/src/v2/projector_logic.rs) `build_unexplained_gap_query_hybrid`、[v2_formal_train_eval.rs](../hermitcrab_rs/src/bin/v2_formal_train_eval.rs)）：百科原句改走 `memorize_verbatim_episode`（免遭标点剥离，`BaikeQA` 未见召回 `0/40 → 30/40 = 75.0%`）；跨段 `q_gap` 回捞在 `hippo_512` 正常中文分词拆分复合概念时启用 `segment_preserving_spans` + 字词混合 `q_gap`。
+   - **双边 `Z_0` 存在度长度自适应门控**（[clamped_relay.rs](../hermitcrab_rs/src/v2/clamped_relay.rs) `score_bilateral_presence_on_fz`）：将写死的 `0.22` 门槛改为长度感知 `tau_bi = (0.35 / sqrt(L)).clamp(0.08, 0.22)`，避免 `ClampedRelay4096` 充分训练变尖锐后饿死长句真伏笔，同时保持 `y_gate` 零虚空误触发；`v2_acc13`、`v2_acc14` 与 `exp_backward_gap_recovery_loop`（`4/4`）全绿。
+2. **A100 海马体私有自学习虚词门隔离验证**（[exp_learned_word_gate_a100.py](../scripts/exp_learned_word_gate_a100.py)，冻结 512D 骨干 0-bit 不动，零 TSV / 零手工词表）：
+   - 仅凭冻结 512D 骨干原生留一上下文扰动 $\Delta_{\text{ctx}}$（零训练）：语气/体态虚词 `呢(0.166) / 吧(0.212) / 啊(0.230) / 啦(0.193) / 哦(0.255) / 了(0.531)` 组均 `0.348`，自动大幅低于关系骨架 `是/在/有/和/为/于 (0.891)` 与极性开关 `不/没/没有/把/被 (0.970)`；
+   - 联合端到端 QA 稀疏 `ReLU²` 门训出 `SparseWordGate512`（held-out 未见句）：最低分 Top 词为 `吧(0.012) / 啦(0.013) / 哦(0.035) / 呢(0.045) / 啊(0.060) / 了(0.130)`（组均 `0.101`），关系骨架 `0.305`、极性开关 `0.343`（`把:0.461` 进全表 Top 30）；且零手工 `Glue` 掩码下 `clean_commonsense_valid_300` 升至 **`R@1 = 90.5% (+2.0%) / Guarded@95% = 75.5% (+1.0%)`**。该门控严格归属海马体内部模块，绝不向推理层泄露或干预推理层权重。
+3. **纯推理层训练方式受控对照（同种子 `20261222`，零 OOV / 零空白词 / 全 0-bit 通过）**：
+   - **越界干预证伪（Arm B/C/D）**：拿海马体 `Glue` 标签过滤推理层桥目标/锚点导致 `RK-2` 暴跌（Arm C 无句内负时 `tau_qk` 触发死 `ReLU²` 塌缩至 `6.9%`），实证模块责任分离铁律；
+   - **10k 纯推理层独立方案 `Arm G (PureReasoner)` vs 旧基线 `Arm A`**：零海马体 `roles` 干预，仅做首波稳态负池 + 2~4 波动态水库 + 4 波难负样本 `ClampedRelay4096` → 六维全绿，零回退：
+     - 《史记》零样本 `Top-1 RK-3`: `38.2% → 45.3% (+7.1%)`、`Adaptive RK-3`: `34.8% → 44.3% (+9.5%)`、`RK-4`: `7/8 → 8/8 (100%)`、`4096D 夹逼融合 RK-3`: `34.5% → 42.6% (+8.1%)`；
+     - 维度 3 逻辑问答 `TP=28/30, TN=10/10, Pol=36/36, QA=15/22, CE=4/4`、维度 4 `cos=+0.7264, MACs=5312`、维度 6 整机闭环 `召回 30/40 | 拒答 20/20 | 换位 2/2 | q_gap=true (海拔缺氧, viol=0.0016)`；
+   - **40k 纯 CPU 扩量验证 `run_v2_40k_pure`（`4m31s`，`29,263` 词 + `4,608` 字，零 OOV / 零空白词，5 枚独立冻结壳）**：
+     - 《史记》OOV 腰斩 `12.48% → 5.94%`，`RK-2` 飙至 **`90.6%`（单壳 `B_0 94.3%`）**，`Top-1 RK-3 = 55.4%`、**`Adaptive RK-3 = 56.8%`（刷新项目纪录）**、**`4096D 夹逼融合 RK-3 = 53.0%`**，维度 4 `MACs` 降至 **`3,712`（较稠密省 `1,695×`）**；
+     - **诚实记录待改进边界**：40k 词频基数变大后，维度 3 无监督概念发现里 `glue_freq_cap` 比例放过个别高频因果动词前缀（如 `导致呼吸困难 / 招致客户投诉` 未剥离前导动词，致 `TP=24/30, QA=10/22`），后续可在 `UnsupervisedCausalExtractor` 中用纯神经桥非对称增益或自适应频次分位解决，绝不写死动词表。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：
