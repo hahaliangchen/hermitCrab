@@ -33,9 +33,10 @@ impl Default for LoadedMeta {
 
 fn print_help() {
     println!("\n可用命令：");
-    println!("  <直接输入问题>            提问并展示自然语言对话/逻辑答辩 + 诊断摘要");
-    println!("  /learn <段落>             在线学习自然语言段落（海马体零遗忘录入 + 自动抽因果建逻辑房）");
+    println!("  <直接自然说话>            日常聊天、直接告诉事实/故事/因果规则（免/learn自动记住并建逻辑房）、多轮追问/改参算题/总结");
+    println!("  /learn <段落>             显式在线学习自然语言段落（海马体零遗忘录入 + 自动抽因果建逻辑房）");
     println!("  /learn @<房名> <段落>     指定逻辑房名称进行在线学习");
+    println!("  /reset-ctx                清空当前多轮对话短期上下文（不删除任何已记住的事实、RAG 资料或逻辑房）");
     println!("  /rag <文件路径> [上限N]   接入外部资料库(.txt/.md/.tsv/.jsonl)或秒载预编码索引(.hrag)");
     println!("  /save-rag <路径.hrag>     将当前 512D 海马体向量化 RAG 索引落盘，下次毫秒级冷启");
     println!("  /recall <查询>            直接查看 512D 海马体向量化 RAG 召回的 Top-5 原文与来源");
@@ -54,11 +55,11 @@ fn print_help() {
     println!("  /quit                     退出\n");
 }
 
-fn print_outcome(query: &str, engine: &HermitCrabV2, verbose_trace: bool, debate_mode: bool) {
-    let out = engine.answer_question(query, 5);
-    let (tag, reply, verify_note) = if debate_mode {
-        engine.plan_and_speak_unified(query, &out)
+fn print_outcome(query: &str, engine: &mut HermitCrabV2, verbose_trace: bool, debate_mode: bool) {
+    let (tag, reply, verify_note, out) = if debate_mode {
+        engine.converse_turn(query)
     } else {
+        let out = engine.answer_question(query, 5);
         let raw_tag = match out.kind {
             QaResolutionKind::OrderConflictRejected => "换位冲突拦截",
             QaResolutionKind::LogicMultiHopVerified => "8×8逻辑房验真",
@@ -66,7 +67,8 @@ fn print_outcome(query: &str, engine: &HermitCrabV2, verbose_trace: bool, debate
             QaResolutionKind::HippocampusVerbatim => "海马体向量RAG召回",
             QaResolutionKind::AbstainedEmpty => "诚实拒答∅",
         };
-        (raw_tag, out.answer.clone(), "原始模式".to_string())
+        let ans = out.answer.clone();
+        (raw_tag, ans, "原始模式".to_string(), out)
     };
     println!("\n[{}] {}", tag, reply);
     let tr = &out.trace;
@@ -128,9 +130,16 @@ fn handle_learn(engine: &mut HermitCrabV2, next_pid: &mut usize, payload: &str) 
     } else {
         (None, trimmed)
     };
-    let pid = *next_pid;
-    *next_pid += 1;
+    let pid = engine.dialogue.next_paragraph_id.max(*next_pid);
+    *next_pid = pid + 1;
+    engine.dialogue.next_paragraph_id = pid + 1;
     let rep = engine.learn_paragraph(pid, text, room_name);
+    if let Some(ref h5) = engine.hippo_512 {
+        if h5.episodic.len() > 0 {
+            engine.dialogue.active_passage_entry_id = Some(h5.episodic.len() - 1);
+            engine.dialogue.active_passage_text = Some(text.to_string());
+        }
+    }
     println!(
         "[在线学习完成] 段落#{} | 切出={}句 | 新记={}句 | 去重跳过={}句 | 抽出因果边={}条",
         rep.paragraph_id,
@@ -341,8 +350,8 @@ fn run_cli() {
             handle_learn(&mut engine, &mut next_pid, text);
         }
         for q in &batch_queries {
-            println!("\n> 问题: {}", q);
-            print_outcome(q, &engine, verbose_trace, debate_mode);
+            println!("\n> 输入: {}", q);
+            print_outcome(q, &mut engine, verbose_trace, debate_mode);
         }
         if let Some(ref sp) = save_path {
             save_engine(&engine, &meta, sp);
@@ -365,6 +374,9 @@ fn run_cli() {
             break;
         } else if trimmed == "/help" {
             print_help();
+        } else if trimmed == "/reset-ctx" {
+            engine.reset_dialogue_context();
+            println!("[已清空多轮对话短期上下文] 已记住的事实、RAG 知识库与 8×8 逻辑房全部保持 0-bit 完好。");
         } else if let Some(rest) = trimmed.strip_prefix("/learn") {
             handle_learn(&mut engine, &mut next_pid, rest);
         } else if let Some(rest) = trimmed.strip_prefix("/save-rag") {
@@ -576,7 +588,7 @@ fn run_cli() {
                 save_engine(&engine, &meta, Path::new(target));
             }
         } else {
-            print_outcome(trimmed, &engine, verbose_trace, debate_mode);
+            print_outcome(trimmed, &mut engine, verbose_trace, debate_mode);
         }
         print!("\nhermitcrab> ");
         let _ = stdout.flush();

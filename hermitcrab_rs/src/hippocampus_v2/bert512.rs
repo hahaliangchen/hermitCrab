@@ -17,6 +17,7 @@ use crate::hippocampus_v2::episodic::{
 use crate::hippocampus_v2::function_gate::WordRoleClass;
 use crate::hippocampus_v2::realizer::ChineseRealizer512V3;
 use crate::hippocampus_v2::{MaterialBriefing, MaterialRecallSource, ReadOutput};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -916,12 +917,12 @@ impl Hippocampus512 {
         let is_tsv = lower.ends_with(".tsv") || lower.ends_with(".tsv.gz");
         let is_jsonl = lower.ends_with(".jsonl") || lower.ends_with(".jsonl.gz");
 
-        let mut added = 0usize;
+        let mut pending: Vec<(String, String)> = Vec::new();
         let cap = if max_entries == 0 { usize::MAX } else { max_entries };
 
         if is_tsv {
             for (li, ln) in raw_content.lines().enumerate() {
-                if added >= cap {
+                if pending.len() >= cap {
                     break;
                 }
                 let mut cols = ln.split('\t');
@@ -937,13 +938,11 @@ impl Hippocampus512 {
                 } else {
                     format!("{} | {}", fname, src)
                 };
-                let id = self.memorize_new_sentence_inner(ans, false);
-                self.rag_sources.insert(id, label);
-                added += 1;
+                pending.push((ans.to_string(), label));
             }
         } else if is_jsonl {
             for (li, ln) in raw_content.lines().enumerate() {
-                if added >= cap {
+                if pending.len() >= cap {
                     break;
                 }
                 let t = ln.trim();
@@ -953,12 +952,17 @@ impl Hippocampus512 {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else {
                     continue;
                 };
-                let title = v["title"]
-                    .as_str()
-                    .or_else(|| v["q"].as_str())
-                    .or_else(|| v["prompt"].as_str())
-                    .unwrap_or("")
-                    .trim();
+                let explicit_src = v["source"].as_str().map(|s| s.trim()).unwrap_or("");
+                let title = if !explicit_src.is_empty() {
+                    explicit_src
+                } else {
+                    v["title"]
+                        .as_str()
+                        .or_else(|| v["q"].as_str())
+                        .or_else(|| v["prompt"].as_str())
+                        .unwrap_or("")
+                        .trim()
+                };
                 let body = v["answer"]
                     .as_str()
                     .or_else(|| v["a"].as_str())
@@ -969,27 +973,27 @@ impl Hippocampus512 {
                     .unwrap_or("")
                     .trim();
                 for sent in body.split(|c| matches!(c, '。' | '！' | '？' | '\n')) {
-                    if added >= cap {
+                    if pending.len() >= cap {
                         break;
                     }
                     let s = sent.trim();
                     if s.chars().count() < 6 {
                         continue;
                     }
-                    let label = if title.is_empty() {
+                    let label = if !explicit_src.is_empty() {
+                        explicit_src.to_string()
+                    } else if title.is_empty() {
                         format!("{}#{}", fname, li + 1)
                     } else {
                         format!("{} | {}", fname, title)
                     };
-                    let id = self.memorize_new_sentence_inner(&format!("{}。", s), false);
-                    self.rag_sources.insert(id, label);
-                    added += 1;
+                    pending.push((format!("{}。", s), label));
                 }
             }
         } else {
             let mut cur_heading = String::new();
             for (li, ln) in raw_content.lines().enumerate() {
-                if added >= cap {
+                if pending.len() >= cap {
                     break;
                 }
                 let trimmed = ln.trim();
@@ -1001,7 +1005,7 @@ impl Hippocampus512 {
                     continue;
                 }
                 for sent in trimmed.split(|c| matches!(c, '。' | '！' | '？')) {
-                    if added >= cap {
+                    if pending.len() >= cap {
                         break;
                     }
                     let s = sent.trim();
@@ -1013,11 +1017,46 @@ impl Hippocampus512 {
                     } else {
                         format!("{} §{}", fname, cur_heading)
                     };
-                    let id = self.memorize_new_sentence_inner(&format!("{}。", s), false);
-                    self.rag_sources.insert(id, label);
-                    added += 1;
+                    pending.push((format!("{}。", s), label));
                 }
             }
+        }
+
+        // Parallel read-only 512D surface encoding (`0-bit` frozen weights untouched!) followed by
+        // deterministic sequential insertion so entry IDs & hashes stay 100% reproducible.
+        let encoded: Vec<(String, String, Vec<String>, Vec<f32>, FxHashSet<String>)> = pending
+            .into_par_iter()
+            .map(|(text, label)| {
+                let trimmed = text.trim().to_string();
+                let chars: Vec<char> = trimmed.chars().collect();
+                let hidden = self.encode_chars_private(&chars);
+                let (tokens, _) = self.decode_from_hidden(&chars, &hidden);
+                let spans = tokens_to_spans(&tokens);
+                let roles = self.classify_roles_from_hidden(&chars, &hidden, &tokens, &spans);
+                let sig = self.pool_surface_private(&hidden, &tokens, &spans, &roles);
+                let kvec = self.project_surface(&self.surf_wk, &sig);
+                let cues: FxHashSet<String> = tokens
+                    .iter()
+                    .zip(roles.iter())
+                    .filter(|(t, r)| !t.chars().all(is_boundary_punct) && **r != WordRoleClass::Glue)
+                    .map(|(t, _)| t.clone())
+                    .collect();
+                (trimmed, label, tokens, kvec, cues)
+            })
+            .collect();
+
+        let added = encoded.len();
+        for (trimmed, label, tokens, kvec, cues) in encoded {
+            let id = self.episodic.memorize(&trimmed, tokens);
+            if id >= self.surface_keys.len() {
+                self.surface_keys.resize(id + 1, None);
+            }
+            if id >= self.entry_cues.len() {
+                self.entry_cues.resize_with(id + 1, FxHashSet::default);
+            }
+            self.surface_keys[id] = Some(kvec);
+            self.entry_cues[id] = cues;
+            self.rag_sources.insert(id, label);
         }
 
         if added > 0 {

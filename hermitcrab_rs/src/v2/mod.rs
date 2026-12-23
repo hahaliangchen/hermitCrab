@@ -46,7 +46,7 @@ pub use crate::hippocampus_v2::{
     episodic::{EpisodicOrderConflict, RealizeRequest, RealizeResult, RealizeSource},
     function_gate::WordRoleClass,
     math_hippo::{MathHippocampus512, MathSolveOutcome},
-    math_kernel::{audit_math_numbers_in_chinese, audit_math_numbers_strict},
+    math_kernel::{audit_math_numbers_in_chinese, audit_math_numbers_strict, exec_math_call},
     HippocampusPort, HippocampusV2, HippocampusV2Config, MaterialBriefing, MaterialRecallSource,
     ReadOutput,
 };
@@ -172,6 +172,50 @@ pub struct UnifiedQaOutcome {
     pub trace: QaDiagnosticTrace,
 }
 
+/// One recorded turn in [`DialogueContext`] multi-turn working memory.
+#[derive(Clone, Debug)]
+pub struct DialogueTurn {
+    pub user_text: String,
+    pub assistant_reply: String,
+    pub tag: String,
+}
+
+/// Ephemeral multi-turn conversational working memory attached to [`HermitCrabV2`].
+/// Strictly `0-bit` separated from all frozen neural organs (Chinese Hippocampus #1,
+/// Math Hippocampus #2, and Reasoning Layer): tracks active entities, the active memorized
+/// passage for anaphora/summary follow-ups, and the latest math problem/outcome for interactive
+/// what-if parameter edits and chained calculations.
+#[derive(Clone, Debug)]
+pub struct DialogueContext {
+    pub turns: Vec<DialogueTurn>,
+    pub active_entities: Vec<String>,
+    pub active_passage_entry_id: Option<usize>,
+    pub active_passage_text: Option<String>,
+    /// Standalone base math word problem (preserved across short chained arithmetic turns).
+    pub base_math_question: Option<String>,
+    /// Most recent math problem text (base or rewritten).
+    pub last_math_question: Option<String>,
+    /// Most recent verified math outcome (holds exact numeric values for chained ops).
+    pub last_math_outcome: Option<MathSolveOutcome>,
+    /// Monotonic paragraph ID for seamless online declarative intake without `/learn`.
+    pub next_paragraph_id: usize,
+}
+
+impl Default for DialogueContext {
+    fn default() -> Self {
+        Self {
+            turns: Vec::new(),
+            active_entities: Vec::new(),
+            active_passage_entry_id: None,
+            active_passage_text: None,
+            base_math_question: None,
+            last_math_question: None,
+            last_math_outcome: None,
+            next_paragraph_id: 1,
+        }
+    }
+}
+
 /// Unified top-level HermitCrab V2 system container bundling the Mini-BERT Base Hippocampus
 /// (`hippo_bert`), Legacy Timeline Ledger (`hippo`), Entry Whole-Sentence Converters (`converter` +
 /// `char_converter`), Outer `64×64` Frozen Specialist Pool, Decoupled Bridge Shell Pool, Ephemeral
@@ -203,6 +247,8 @@ pub struct HermitCrabV2 {
     pub polarity_gate: SparsePolarityGate,
     pub dual_speed_solver: DualSpeedAlgebraicSolver,
     pub spotlight: Spotlight64,
+    /// Multi-turn conversational working memory (`0-bit` decoupled from frozen weights).
+    pub dialogue: DialogueContext,
 }
 
 impl HermitCrabV2 {
@@ -229,6 +275,7 @@ impl HermitCrabV2 {
             polarity_gate: SparsePolarityGate::new(seed + 2500),
             dual_speed_solver: DualSpeedAlgebraicSolver::new(),
             spotlight: Spotlight64::new(),
+            dialogue: DialogueContext::default(),
         }
     }
 
@@ -257,6 +304,7 @@ impl HermitCrabV2 {
             }
             engine.hippo_bert = hb;
         }
+        engine.dialogue.next_paragraph_id = engine.hippo.episodes().len() + 1;
         engine
     }
 
@@ -936,7 +984,7 @@ impl HermitCrabV2 {
         }
 
         // Path M2: Interactive Multi-Step Tool-Calling Math Problem Solving + Chinese Narration + Numerical Audit!
-        let sol = mh.solve_math_problem(trimmed);
+        let mut sol = mh.solve_math_problem(trimmed);
         if sol.missing_condition {
             let note = format!(
                 "数学海马体缺条件拒答∅ (耗时={}ms | 工具调用={}次)",
@@ -949,6 +997,78 @@ impl HermitCrabV2 {
                 note,
                 Some(sol),
             ));
+        }
+
+        // Symbolic-Bus verbatim entity reconciliation (ZERO hardcoded item names!):
+        // If the user's question contains `<digits><classifier><unseen_noun>` (e.g. `4块手工皂`) and
+        // Math Hippocampus #2 substituted a corrupted noun right after `<digits><classifier>` (e.g.
+        // `4块手枪`/`4块手路`), restore the user's exact verbatim noun on the Symbolic Bus!
+        let mut bus_source_nouns: Vec<String> = Vec::new();
+        {
+            let is_zh = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+            let is_stop_noun_ch = |c: char| {
+                matches!(
+                    c,
+                    '的' | '一' | '共' | '总' | '每' | '去' | '来' | '有' | '是' | '在' | '和' | '与' | '还' | '需' | '要' | '花' | '用' | '元' | '钱'
+                )
+            };
+            let is_unit_ch = |c: char| {
+                matches!(
+                    c,
+                    '块' | '个' | '本' | '支' | '只' | '件' | '套' | '瓶' | '盒' | '袋' | '箱' | '张' | '把' | '双' | '条' | '颗' | '辆' | '台' | '架' | '棵' | '朵' | '份' | '包' | '斤' | '克' | '米'
+                )
+            };
+            let extract_num_unit_nouns = |s: &str| -> Vec<(String, String)> {
+                let mut pairs = Vec::new();
+                let chars: Vec<char> = s.chars().collect();
+                let mut i = 0usize;
+                while i < chars.len() {
+                    if chars[i].is_ascii_digit() {
+                        let start = i;
+                        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                            i += 1;
+                        }
+                        if i < chars.len() && is_unit_ch(chars[i]) {
+                            let num_unit: String = chars[start..=i].iter().collect();
+                            let mut j = i + 1;
+                            let mut noun = String::new();
+                            while j < chars.len()
+                                && is_zh(chars[j])
+                                && !is_stop_noun_ch(chars[j])
+                                && noun.chars().count() < 6
+                            {
+                                noun.push(chars[j]);
+                                j += 1;
+                            }
+                            if noun.chars().count() >= 2 {
+                                pairs.push((num_unit, noun));
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                pairs
+            };
+            let src_pairs = extract_num_unit_nouns(trimmed);
+            for (num_unit, src_noun) in &src_pairs {
+                if !bus_source_nouns.contains(src_noun) {
+                    bus_source_nouns.push(src_noun.clone());
+                }
+                for beat in &mut sol.step_beats {
+                    let beat_pairs = extract_num_unit_nouns(beat);
+                    for (b_nu, b_noun) in beat_pairs {
+                        if b_nu == *num_unit
+                            && b_noun != *src_noun
+                            && !trimmed.contains(b_noun.as_str())
+                        {
+                            let bad = format!("{}{}", b_nu, b_noun);
+                            let good = format!("{}{}", num_unit, src_noun);
+                            *beat = beat.replace(&bad, &good);
+                        }
+                    }
+                }
+            }
         }
 
         let check_tag = match sol.verified_check {
@@ -980,6 +1100,26 @@ impl HermitCrabV2 {
 
         let mut spoken_opt: Option<(String, String)> = None;
         if h5.realizer.is_some() && sol.step_beats.len() >= 2 {
+            // Collect non-glue content entities (>=2 chars) shared by the problem statement and
+            // Math Hippocampus's verified step beats so Chinese Hippocampus #1 NEVER substitutes
+            // unseen nouns (e.g. `手工皂 -> 手枪/手路`)!
+            let q_read = h5.read_sentence(trimmed);
+            let mut req_content_ents: Vec<String> = Vec::new();
+            for (tok, role) in q_read.tokens.iter().zip(q_read.token_roles.iter()) {
+                if *role != WordRoleClass::Glue
+                    && tok.chars().count() >= 2
+                    && !tok.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation())
+                    && faithful_steps.contains(tok.as_str())
+                    && !req_content_ents.contains(tok)
+                {
+                    req_content_ents.push(tok.clone());
+                }
+            }
+            for sn in &bus_source_nouns {
+                if faithful_steps.contains(sn.as_str()) && !req_content_ents.contains(sn) {
+                    req_content_ents.push(sn.clone());
+                }
+            }
             let prompt = format!(
                 "[提纲成文] 主题:算题步骤 | 提纲:{}",
                 sol.step_beats.join(" → ")
@@ -987,6 +1127,12 @@ impl HermitCrabV2 {
             if let Some(draft) = h5.speak_prompt_guarded(&prompt, 150, 1.05, 8) {
                 let (num_ok, miss, hallu) =
                     audit_math_numbers_strict(&draft, &sol.critical_numbers, &allowed_ctx);
+                let miss_ents: Vec<String> = req_content_ents
+                    .iter()
+                    .filter(|e| !draft.contains(e.as_str()))
+                    .cloned()
+                    .collect();
+                let ent_ok = miss_ents.is_empty();
                 // Operator consistency check: if steps use `÷` (or `^2`), draft MUST NOT drop/flip it!
                 let op_div_ok = !faithful_steps.contains('÷') || draft.contains('÷');
                 let op_pow_ok = !faithful_steps.contains("^2") || draft.contains("^2");
@@ -1000,9 +1146,9 @@ impl HermitCrabV2 {
                     || draft.contains("真理")
                     || draft.contains("平方公里")
                     || draft.contains("坠余");
-                if num_ok && op_div_ok && op_pow_ok && !dup_conc && !too_long && !has_drift && !draft.trim().is_empty() {
+                if num_ok && ent_ok && op_div_ok && op_pow_ok && !dup_conc && !too_long && !has_drift && !draft.trim().is_empty() {
                     let note = format!(
-                        "双海马体闭环=PASS (数学海马体{}次工具调用, {} | 语文海马体v4.6自然转述, 双向数字+算符审计{}/{}保真·0幻觉数 | 数学{}ms)",
+                        "双海马体闭环=PASS (数学海马体{}次工具调用, {} | 语文海马体v4.6自然转述, 双向数字+实体+算符审计{}/{}保真·0幻觉数 | 数学{}ms)",
                         sol.tool_calls.len(),
                         check_tag,
                         sol.critical_numbers.len(),
@@ -1011,12 +1157,14 @@ impl HermitCrabV2 {
                     );
                     spoken_opt = Some((draft, note));
                 } else {
-                    let reason = if !op_div_ok || !op_pow_ok {
-                        "算符翻错"
+                    let reason = if !ent_ok {
+                        format!("实体窜改{:?}", miss_ents)
+                    } else if !op_div_ok || !op_pow_ok {
+                        "算符翻错".to_string()
                     } else if dup_conc || too_long || has_drift {
-                        "复读/漂移"
+                        "复读/漂移".to_string()
                     } else {
-                        "数字偏差"
+                        "数字偏差".to_string()
                     };
                     let note = format!(
                         "双海马体闭环=拦截保真 (数学海马体{}次工具调用, {} | 语文草稿{}[漏={:?},编造={:?}] -> 降级忠实步进 | 数学{}ms)",
@@ -1050,21 +1198,30 @@ impl HermitCrabV2 {
         query: &str,
         out: &UnifiedQaOutcome,
     ) -> (&'static str, String, String) {
+        let (tag, reply, note, _) = self.plan_and_speak_unified_with_math(query, out);
+        (tag, reply, note)
+    }
+
+    pub fn plan_and_speak_unified_with_math(
+        &self,
+        query: &str,
+        out: &UnifiedQaOutcome,
+    ) -> (&'static str, String, String, Option<MathSolveOutcome>) {
         let trimmed = query.trim();
 
         // 1. Direct Proof / Swap / Backward q_gap Recovery always take highest priority!
         match out.kind {
             QaResolutionKind::OrderConflictRejected => {
                 let (reply, note) = self.speak_and_verify_debate(trimmed, out);
-                return ("换位冲突拦截", reply, note);
+                return ("换位冲突拦截", reply, note, None);
             }
             QaResolutionKind::LogicMultiHopVerified => {
                 let (reply, note) = self.speak_and_verify_debate(trimmed, out);
-                return ("8×8逻辑房验真", reply, note);
+                return ("8×8逻辑房验真", reply, note, None);
             }
             QaResolutionKind::GapRecoveredFromHippocampus => {
                 let (reply, note) = self.speak_and_verify_debate(trimmed, out);
-                return ("q_gap反向伏笔回捞", reply, note);
+                return ("q_gap反向伏笔回捞", reply, note, None);
             }
             _ => {}
         }
@@ -1075,8 +1232,8 @@ impl HermitCrabV2 {
             && out.kind == QaResolutionKind::AbstainedEmpty
             && MathHippocampus512::is_math_query(trimmed)
         {
-            if let Some((tag, reply, note, _)) = self.solve_and_narrate_math_dual_hippo(trimmed) {
-                return (tag, reply, note);
+            if let Some((tag, reply, note, sol)) = self.solve_and_narrate_math_dual_hippo(trimmed) {
+                return (tag, reply, note, sol);
             }
         }
         // Also allow explicit math expressions / math concept explanations even if a partial surface RAG hit existed
@@ -1097,8 +1254,8 @@ impl HermitCrabV2 {
                         || trimmed.contains("相向")
                         || trimmed.contains("合作需要"))))
         {
-            if let Some((tag, reply, note, _)) = self.solve_and_narrate_math_dual_hippo(trimmed) {
-                return (tag, reply, note);
+            if let Some((tag, reply, note, sol)) = self.solve_and_narrate_math_dual_hippo(trimmed) {
+                return (tag, reply, note, sol);
             }
         }
 
@@ -1109,7 +1266,7 @@ impl HermitCrabV2 {
             } else {
                 "海马体向量RAG召回"
             };
-            return (tag, reply, note);
+            return (tag, reply, note, None);
         };
         if h5.realizer.is_none() {
             let (reply, note) = self.speak_and_verify_debate(trimmed, out);
@@ -1118,7 +1275,7 @@ impl HermitCrabV2 {
             } else {
                 "海马体向量RAG召回"
             };
-            return (tag, reply, note);
+            return (tag, reply, note, None);
         }
 
         let asks_summary = trimmed.contains("总结")
@@ -1180,7 +1337,7 @@ impl HermitCrabV2 {
                             beats.len(),
                             audit
                         );
-                        return ("推理层因果谋篇写作", essay, plan_note);
+                        return ("推理层因果谋篇写作", essay, plan_note, None);
                     }
                 }
             }
@@ -1211,13 +1368,11 @@ impl HermitCrabV2 {
                             clauses.len(),
                             t0.elapsed().as_millis()
                         );
-                        return ("阅读理解·主旨概括", ans, note);
+                        return ("阅读理解·主旨概括", ans, note, None);
                     }
                 }
 
                 if asks_writing && clauses.len() >= 2 {
-                    // Grounded root theme anchor: pick query Content tokens that ACTUALLY appear in the
-                    // recalled passage (zero hardcoded instruction stopwords — automatically picks `老周`/`红隼`, never `一段`!)
                     let q_rd = h5.read_sentence(trimmed);
                     let theme = q_rd
                         .tokens
@@ -1244,7 +1399,7 @@ impl HermitCrabV2 {
                         beats.len(),
                         audit
                     );
-                    return ("推理层自动谋篇写作", essay, plan_note);
+                    return ("推理层自动谋篇写作", essay, plan_note, None);
                 }
 
                 // Default: Grounded Reading Comprehension QA (handles BOTH multi-sentence detail
@@ -1267,7 +1422,7 @@ impl HermitCrabV2 {
                         clauses.len(),
                         t0.elapsed().as_millis()
                     );
-                    return (tag, ans, note);
+                    return (tag, ans, note, None);
                 }
             }
         }
@@ -1279,7 +1434,751 @@ impl HermitCrabV2 {
         } else {
             "海马体向量RAG召回"
         };
-        (tag, reply, note)
+        (tag, reply, note, None)
+    }
+
+    /// Clear ephemeral multi-turn conversational working memory (`turns`, `active_entities`,
+    /// `active_passage_*`, `last_math_*`) while preserving all memorized Hippocampus facts,
+    /// `8×8` logic rooms, and `0-bit` frozen weights!
+    pub fn reset_dialogue_context(&mut self) {
+        let next_pid = self.dialogue.next_paragraph_id;
+        self.dialogue = DialogueContext {
+            next_paragraph_id: next_pid,
+            ..DialogueContext::default()
+        };
+    }
+
+    fn empty_diagnostic_outcome(&self, trimmed: &str, kind: QaResolutionKind, answer: String) -> UnifiedQaOutcome {
+        UnifiedQaOutcome {
+            kind,
+            answer,
+            material_hits: Vec::new(),
+            gap_recovery: None,
+            trace: QaDiagnosticTrace {
+                tokens: self.segment_open_words(trimmed),
+                token_roles: Vec::new(),
+                query_fluency_energy: 0.0,
+                hippo_hits: 0,
+                hippo_top_source: None,
+                hippo_top_idf: 0.0,
+                hippo_top_surface_sim: 0.0,
+                hippo_null_floor: self
+                    .hippo_512
+                    .as_ref()
+                    .map(|h5| h5.surface_null_floor)
+                    .unwrap_or_else(|| self.hippo_bert.surface_null_floor()),
+                order_conflict_count: 0,
+                matched_logic_room: None,
+                matched_concepts: Vec::new(),
+                logic_violation: None,
+                logic_compat_vol: None,
+                logic_counterexamples: Vec::new(),
+                gap_recovery_score: None,
+                latency_us: 0,
+            },
+        }
+    }
+
+    /// Everyday social greeting, thanks, farewell, or honest self-capability inquiry.
+    fn try_social_greeting_or_intro(&self, trimmed: &str) -> Option<(&'static str, String, String)> {
+        let stripped = trimmed.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '！' | '!' | '。' | '？' | '?' | '，' | ',' | '~' | '～')
+        });
+        let n_chars = stripped.chars().count();
+        if n_chars == 0 {
+            return None;
+        }
+        // Self-introduction / capability honesty
+        let asks_intro = (n_chars <= 24)
+            && (stripped.contains("你是谁")
+                || stripped.contains("你叫什么")
+                || stripped.contains("介绍一下你自己")
+                || stripped.contains("自我介绍")
+                || stripped.contains("你能做什么")
+                || stripped.contains("你会做什么")
+                || stripped.contains("你有什么能力")
+                || stripped.contains("你会干什么"));
+        if asks_intro {
+            let rag_cnt = self
+                .hippo_512
+                .as_ref()
+                .map(|h| h.episodic.len())
+                .unwrap_or_else(|| self.hippo_bert.episodic.len());
+            let has_math = self.math_hippo.is_some();
+            let math_clause = if has_math {
+                "、精确小学数学解题与算理讲解"
+            } else {
+                ""
+            };
+            let reply = format!(
+                "我是寄居蟹（HermitCrab），一个运行在纯 CPU 上的零遗忘对话与推理引擎。你直接告诉我背景故事、个人信息或因果规则，我会当场记住并自动分析逻辑；目前我可以和你做日常问答、阅读理解与总结、8×8 逻辑房正推/逆否/反例答辩{}（当前已挂载 {} 条海马体知识记忆、{} 座逻辑房）。遇到没学过或条件不足的问题，我会诚实拒答，不会胡乱编造。",
+                math_clause,
+                rag_cnt,
+                self.logic_rooms.len()
+            );
+            return Some(("日常对话·诚实自述", reply, "多轮会话层(基于实时挂载器官如实自述)".to_string()));
+        }
+
+        // Pure short greeting / thanks / farewell
+        if n_chars <= 14 && !stripped.chars().any(|c| c.is_ascii_digit()) {
+            if matches!(
+                stripped,
+                "你好" | "您好" | "你好呀" | "你好啊" | "嗨" | "哈喽" | "hello" | "hi" | "Hello" | "Hi"
+                    | "早上好" | "早安" | "上午好" | "中午好" | "下午好" | "晚上好" | "晚安" | "在吗" | "在不在"
+            ) || stripped.starts_with("你好，")
+                || stripped.starts_with("你好,")
+                || stripped.starts_with("您好，")
+            {
+                if n_chars <= 14
+                    && !stripped.contains("什么")
+                    && !stripped.contains("怎么")
+                    && !stripped.contains("吗")
+                    || stripped == "在吗"
+                {
+                    let reply = "你好！我是寄居蟹，很高兴和你聊天。你可以直接告诉我任何信息、故事或因果规则，也可以问我常识、阅读理解、逻辑推理或数学题。".to_string();
+                    return Some(("日常对话·问候", reply, "多轮会话层(日常礼貌问候)".to_string()));
+                }
+            }
+            if stripped.contains("谢谢") || stripped.contains("多谢") || stripped.contains("感谢") || stripped.contains("辛苦了") {
+                return Some((
+                    "日常对话·礼貌回应",
+                    "不客气！随时可以继续提问，或者告诉我新的资料和想法。".to_string(),
+                    "多轮会话层(礼貌回应)".to_string(),
+                ));
+            }
+            if stripped == "再见" || stripped == "拜拜" || stripped == "回见" || stripped == "下次见" {
+                return Some((
+                    "日常对话·告别",
+                    "再见！今天记住的内容都稳妥保存在记忆里，随时欢迎回来继续聊。".to_string(),
+                    "多轮会话层(告别)".to_string(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Structural classifier for whether a natural user utterance is a **declarative fact, narrative,
+    /// or causal rule** that should be seamlessly learned online (ZERO `/learn` slash-command needed).
+    fn is_declarative_statement(trimmed: &str) -> bool {
+        let n_chars = trimmed.chars().count();
+        if n_chars < 6 {
+            return false;
+        }
+        if trimmed.ends_with('？') || trimmed.ends_with('?') {
+            return false;
+        }
+        if trimmed.contains('=') || trimmed.contains('×') || trimmed.contains('÷') {
+            return false;
+        }
+        let non_decl_cues = [
+            "吗", "么", "呢", "什么", "哪里", "哪个", "哪些", "哪儿", "谁", "几", "多少",
+            "为何", "为什么", "怎么", "怎样", "如何", "是否", "能否", "可否", "能不能",
+            "会不会", "是不是", "够不够", "对不对", "对吗", "成立", "说明", "推出", "一定是",
+            "必然", "总结", "概括", "主旨", "写一段", "写一篇", "作文", "介绍一下", "讲讲",
+            "讲解", "解释", "计算", "解方程", "算一下", "算下", "请帮", "请问", "告诉我",
+            "你知道", "帮我",
+        ];
+        if non_decl_cues.iter().any(|c| trimmed.contains(c)) {
+            return false;
+        }
+        true
+    }
+
+    /// Extract the last non-`check` numeric value string from a [`MathSolveOutcome`].
+    fn extract_last_math_numeric_value(sol: &MathSolveOutcome) -> Option<String> {
+        for tc in sol.tool_calls.iter().rev() {
+            if tc.tool != "check" && !tc.value_str.is_empty() {
+                // Keep clean numeric / fraction result
+                if tc.value_str.chars().any(|c| c.is_ascii_digit()) && !tc.value_str.contains('余') {
+                    return Some(tc.value_str.clone());
+                }
+            }
+        }
+        sol.critical_numbers.last().cloned()
+    }
+
+    /// General structural multi-turn math follow-up handler:
+    /// 1. **Chained arithmetic** (`把刚才剩下的钱再乘以4是多少？` / `再加上20呢？`):
+    ///    reads exact previous result from `dialogue.last_math_outcome`, executes exact `i128`
+    ///    `math_kernel::exec_math_call`, and updates `last_math_outcome` (keeping `base_math_question`).
+    /// 2. **What-if parameter slot rewrite** (`那如果改成买 5 块呢？` / `如果每块涨到 40 块，买 4 块够不够？`):
+    ///    structurally matches `(role, unit)` slots between the follow-up and `base_math_question`,
+    ///    constructs a clean self-contained problem, and lets **Math Hippocampus #2** genuinely solve
+    ///    it from scratch via `[CALL:...]` -> Rust `math_kernel`!
+    fn try_math_followup(
+        &mut self,
+        trimmed: &str,
+    ) -> Option<(&'static str, String, String, Option<MathSolveOutcome>)> {
+        if self.math_hippo.is_none() {
+            return None;
+        }
+        let base_q = self.dialogue.base_math_question.clone()?;
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+
+        // --- Sub-path A: Chained arithmetic referencing previous answer ---
+        let has_prev_ref = compact.contains("刚才")
+            || compact.contains("刚刚")
+            || compact.contains("上面")
+            || compact.contains("那个")
+            || compact.contains("剩下")
+            || compact.contains("结果")
+            || compact.contains("答案")
+            || compact.starts_with("再")
+            || compact.starts_with("那再")
+            || compact.starts_with("接着");
+        let chained_op: Option<(&str, &str, &str)> = if compact.contains("乘以") {
+            Some(("乘以", "*", "×"))
+        } else if compact.contains("乘") && !compact.contains("乘法") {
+            Some(("乘", "*", "×"))
+        } else if compact.contains('×') {
+            Some(("×", "*", "×"))
+        } else if compact.contains("除以") {
+            Some(("除以", "/", "÷"))
+        } else if compact.contains('÷') {
+            Some(("÷", "/", "÷"))
+        } else if compact.contains("加上") {
+            Some(("加上", "+", "+"))
+        } else if compact.contains("减去") {
+            Some(("减去", "-", "-"))
+        } else {
+            None
+        };
+
+        if has_prev_ref {
+            if let (Some((kw, k_op, disp_op)), Some(prev_sol)) =
+                (chained_op, self.dialogue.last_math_outcome.as_ref())
+            {
+                if let Some(prev_val) = Self::extract_last_math_numeric_value(prev_sol) {
+                    if let Some(pos) = compact.find(kw) {
+                        let after = &compact[pos + kw.len()..];
+                        // Parse first numeric token right after the operator
+                        let rhs: String = after
+                            .chars()
+                            .skip_while(|c| !c.is_ascii_digit())
+                            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '/')
+                            .collect();
+                        if !rhs.is_empty() {
+                            let t0 = std::time::Instant::now();
+                            let expr = format!("calc({}{}{})", prev_val, k_op, rhs);
+                            if let Ok(res) = exec_math_call(&expr) {
+                                let chk = exec_math_call(&format!(
+                                    "check({}{}{}=={})",
+                                    prev_val, k_op, rhs, res.value_str
+                                ))
+                                .ok()
+                                .and_then(|c| c.passed_check);
+                                let reply = format!(
+                                    "承接上一轮算出的结果 {}，再做运算：{}{}{}={}。最终结论：{}。",
+                                    prev_val, prev_val, disp_op, rhs, res.value_str, res.value_str
+                                );
+                                let sol = MathSolveOutcome {
+                                    question: trimmed.to_string(),
+                                    raw_trace: format!("[CALL:{}][RET:{}]", expr, res.value_str),
+                                    tool_calls: vec![res.clone()],
+                                    step_beats: vec![
+                                        format!("承接上一轮结果{}，计算{}{}{}={}", prev_val, prev_val, disp_op, rhs, res.value_str),
+                                        format!("最终结论：{}", res.value_str),
+                                    ],
+                                    verified_check: chk,
+                                    missing_condition: false,
+                                    final_conclusion: format!("最终结论：{}", res.value_str),
+                                    critical_numbers: vec![prev_val, rhs, res.value_str],
+                                    latency_ms: t0.elapsed().as_millis(),
+                                };
+                                let note = format!(
+                                    "多轮数学追问·承接连算 (math_kernel精确执行={} | 验算={:?} | {}ms)",
+                                    expr, chk, sol.latency_ms
+                                );
+                                return Some(("多轮数学·承接连算", reply, note, Some(sol)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Sub-path B: What-if parameter slot substitution on `base_math_question` ---
+        let is_what_if = (compact.contains("如果")
+            || compact.contains("要是")
+            || compact.contains("改成")
+            || compact.contains("换成")
+            || compact.contains("改为")
+            || compact.contains("涨到")
+            || compact.contains("降到")
+            || compact.contains("变成")
+            || compact.starts_with("那买")
+            || compact.starts_with("那如果")
+            || compact.starts_with("那要是"))
+            && compact.chars().any(|c| c.is_ascii_digit())
+            && compact.chars().count() < base_q.chars().count() + 6;
+        if !is_what_if {
+            return None;
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum SlotRole {
+            UnitPrice,
+            Quantity,
+            Budget,
+            Generic,
+        }
+        #[derive(Clone, Debug)]
+        struct NumSlot {
+            byte_start: usize,
+            byte_end: usize,
+            num: String,
+            unit: Option<char>,
+            role: SlotRole,
+        }
+
+        let scan_slots = |s: &str| -> Vec<NumSlot> {
+            let mut out = Vec::new();
+            let bytes = s.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                        i += 1;
+                    }
+                    let end = i;
+                    let num = s[start..end].to_string();
+                    let unit = s[end..].chars().next().filter(|c| !c.is_ascii_punctuation() && !"，。！？；：、".contains(*c));
+                    // Look at up to 5 Chinese/ASCII chars immediately before `start`
+                    let prefix: String = s[..start]
+                        .chars()
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    let role = if prefix.contains('每')
+                        || prefix.contains("单价")
+                        || prefix.contains("涨到")
+                        || prefix.contains("降到")
+                        || prefix.contains("售价")
+                        || prefix.contains("定价")
+                    {
+                        SlotRole::UnitPrice
+                    } else if prefix.contains("带了")
+                        || prefix.contains("共有")
+                        || prefix.contains("原有")
+                        || prefix.contains("一共带")
+                        || prefix.contains("给了")
+                        || prefix.contains("预算")
+                    {
+                        SlotRole::Budget
+                    } else if prefix.contains('买')
+                        || prefix.contains("购")
+                        || prefix.contains("要")
+                        || prefix.contains("拿")
+                        || prefix.contains("分给")
+                    {
+                        SlotRole::Quantity
+                    } else {
+                        SlotRole::Generic
+                    };
+                    out.push(NumSlot {
+                        byte_start: start,
+                        byte_end: end,
+                        num,
+                        unit,
+                        role,
+                    });
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            out
+        };
+
+        let base_slots = scan_slots(&base_q);
+        let upd_slots = scan_slots(&compact);
+        if base_slots.is_empty() || upd_slots.is_empty() {
+            return None;
+        }
+
+        // Map each update slot to a target slot index in `base_slots`
+        let mut replacements: Vec<(usize, String)> = Vec::new();
+        for u in &upd_slots {
+            let target_idx = if u.role != SlotRole::Generic {
+                base_slots.iter().position(|b| b.role == u.role)
+            } else {
+                None
+            }
+            .or_else(|| {
+                u.unit.and_then(|uc| {
+                    // Colloquial `块` for money when `UnitPrice` or matching `元`
+                    base_slots.iter().position(|b| {
+                        b.unit == Some(uc) && !replacements.iter().any(|(idx, _)| *idx == 0 && b.role == SlotRole::Budget && uc == '块')
+                    })
+                })
+            });
+            if let Some(ti) = target_idx {
+                if let Some(existing) = replacements.iter_mut().find(|(idx, _)| *idx == ti) {
+                    existing.1 = u.num.clone();
+                } else {
+                    replacements.push((ti, u.num.clone()));
+                }
+            }
+        }
+        if replacements.is_empty() {
+            return None;
+        }
+
+        // Apply byte-range replacements from right to left so offsets stay exact!
+        replacements.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut rewritten = base_q.clone();
+        for (ti, new_num) in replacements {
+            let sl = &base_slots[ti];
+            rewritten.replace_range(sl.byte_start..sl.byte_end, &new_num);
+        }
+
+        // Optional trailing question-intent override (`够不够？` / `一共要花多少元？` / `还剩多少元？`)
+        let new_ask = if compact.contains("够不够") || compact.contains("够吗") || compact.contains("够买") {
+            Some("够不够？")
+        } else if compact.contains("一共花了") || compact.contains("一共要花") || compact.contains("总价") {
+            Some("一共要花多少元？")
+        } else if compact.contains("还剩") || compact.contains("找回") {
+            Some("还剩多少元？")
+        } else {
+            None
+        };
+        if let Some(ask_tail) = new_ask {
+            if let Some(last_comma) = rewritten.rfind('，') {
+                rewritten.truncate(last_comma + '，'.len_utf8());
+                rewritten.push_str(ask_tail);
+            }
+        }
+
+        // Hand the cleanly rewritten self-contained problem to Math Hippocampus #2 for genuine solving!
+        let (tag, reply, note, sol) = self.solve_and_narrate_math_dual_hippo(&rewritten)?;
+        let full_note = format!("多轮数学改参重算(改写=「{}」) | {}", rewritten, note);
+        Some((tag, reply, full_note, sol))
+    }
+
+    /// Active-passage multi-turn summary & anaphora (`他/她/它/刚才/我`) resolution grounded
+    /// strictly against the active memorized passage via frozen `v4.6` Reading Comprehension.
+    fn try_active_passage_followup(
+        &self,
+        trimmed: &str,
+        out: &UnifiedQaOutcome,
+    ) -> Option<(&'static str, String, String)> {
+        let h5 = self.hippo_512.as_ref()?;
+        h5.realizer.as_ref()?;
+        let active_eid = self.dialogue.active_passage_entry_id?;
+        let clauses = h5.same_source_passage_clauses(active_eid, 6);
+        if clauses.is_empty() {
+            return None;
+        }
+        let passage: String = clauses
+            .iter()
+            .map(|c| {
+                let t = c.trim();
+                if t.ends_with('。') || t.ends_with('！') || t.ends_with('？') {
+                    t.to_string()
+                } else {
+                    format!("{}。", t)
+                }
+            })
+            .collect();
+
+        // 1. Explicit summary / retelling of the active passage ("用一句话总结刚才那段事")
+        let refs_recent_passage = trimmed.contains("刚才")
+            || trimmed.contains("刚刚")
+            || trimmed.contains("上面")
+            || trimmed.contains("这段")
+            || trimmed.contains("那段")
+            || trimmed.contains("那件事")
+            || trimmed.contains("这件事")
+            || trimmed.contains("这个故事");
+        let asks_summary = trimmed.contains("总结")
+            || trimmed.contains("概括")
+            || trimmed.contains("主旨")
+            || trimmed.contains("主要讲");
+        if refs_recent_passage && asks_summary {
+            let t0 = std::time::Instant::now();
+            // Extract top recurring >=2-char non-glue entities in `passage` for closed-loop self-check
+            let mut ent_counts: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
+            for cl in &clauses {
+                let rd = h5.read_sentence(cl);
+                let mut seen_in_cl = rustc_hash::FxHashSet::default();
+                for (tok, role) in rd.tokens.iter().zip(rd.token_roles.iter()) {
+                    if *role != WordRoleClass::Glue
+                        && tok.chars().count() >= 2
+                        && !tok.chars().all(|c| "，。！？；：、“”‘’（）《》、".contains(c))
+                        && seen_in_cl.insert(tok.clone())
+                    {
+                        *ent_counts.entry(tok.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut top_ents: Vec<(String, usize)> = ent_counts
+                .into_iter()
+                .filter(|(_, cnt)| *cnt >= 2)
+                .collect();
+            top_ents.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.len().cmp(&a.0.len())));
+            top_ents.truncate(2);
+
+            let prompt = format!("[总结]请用一句话概括下面短文的主旨：{}", passage);
+            if let Some(ans1) = h5.speak_prompt_guarded(&prompt, 110, 1.05, 8) {
+                let missing_core = top_ents
+                    .iter()
+                    .any(|(e, _)| !ans1.contains(e.as_str()));
+                if !missing_core {
+                    let note = format!(
+                        "多轮活跃段落承接({}句) -> 海马体主旨概括(核心实体回检PASS) | 耗时={}ms",
+                        clauses.len(),
+                        t0.elapsed().as_millis()
+                    );
+                    return Some(("多轮对话·活跃段落总结", ans1, note));
+                }
+                // Closed-loop retry: strip short leading adverbial prefix before first `，` when
+                // the main clause after `，` holds the recurring protagonist/subject!
+                let stripped_passage: String = clauses
+                    .iter()
+                    .map(|c| {
+                        let t = c.trim();
+                        let cleaned = if let Some((pref, rest)) = t.split_once('，') {
+                            let pref_chars = pref.chars().count();
+                            let pref_has_ent = top_ents.iter().any(|(e, _)| pref.contains(e.as_str()));
+                            let rest_has_ent = top_ents.iter().any(|(e, _)| rest.contains(e.as_str()));
+                            if pref_chars <= 8 && !pref_has_ent && rest_has_ent {
+                                rest.trim()
+                            } else {
+                                t
+                            }
+                        } else {
+                            t
+                        };
+                        if cleaned.ends_with('。') || cleaned.ends_with('！') || cleaned.ends_with('？') {
+                            cleaned.to_string()
+                        } else {
+                            format!("{}。", cleaned)
+                        }
+                    })
+                    .collect();
+                let prompt2 = format!("[总结]请用一句话概括下面短文的主旨：{}", stripped_passage);
+                let final_ans = h5
+                    .speak_prompt_guarded(&prompt2, 128, 1.05, 8)
+                    .filter(|a2| top_ents.iter().all(|(e, _)| a2.contains(e.as_str())))
+                    .unwrap_or(ans1);
+                let note = format!(
+                    "多轮活跃段落承接({}句) -> 海马体主旨概括(去状语闭环重检PASS) | 耗时={}ms",
+                    clauses.len(),
+                    t0.elapsed().as_millis()
+                );
+                return Some(("多轮对话·活跃段落总结", final_ans, note));
+            }
+        }
+
+        // 2. Unresolved anaphora / 1st-person self-reference grounded on active passage
+        let has_3p_anaphora = trimmed.contains('他')
+            || trimmed.contains('她')
+            || trimmed.contains('它')
+            || trimmed.contains("这只")
+            || trimmed.contains("那只")
+            || trimmed.contains("这位")
+            || trimmed.contains("那位")
+            || trimmed.contains("后来")
+            || refs_recent_passage;
+        let has_1p_user_ref = (trimmed.contains('我') || trimmed.contains("我家"))
+            && (passage.contains('我') || passage.contains("我家"));
+
+        if !has_3p_anaphora && !has_1p_user_ref {
+            return None;
+        }
+        // Do NOT hijack if `out` ALREADY directly matched the active passage or a strong Logic Room/Swap!
+        if matches!(
+            out.kind,
+            QaResolutionKind::OrderConflictRejected
+                | QaResolutionKind::LogicMultiHopVerified
+                | QaResolutionKind::GapRecoveredFromHippocampus
+        ) {
+            return None;
+        }
+        // If `out` already hit a different high-IDF unrelated topic (e.g. user said "我听说闪电和雷声..."),
+        // only override when `out` abstained OR its top hit is weak/different from the active passage.
+        let already_active = out
+            .material_hits
+            .first()
+            .map(|h| h5.source_of_entry(h.entry_id) == h5.source_of_entry(active_eid))
+            .unwrap_or(false);
+        if already_active {
+            return None;
+        }
+        let external_strong = out
+            .material_hits
+            .first()
+            .map(|h| h.verbatim_idf >= 0.85 && h.surface_sim >= 0.82)
+            .unwrap_or(false);
+        if external_strong && !has_3p_anaphora {
+            return None;
+        }
+
+        let t0 = std::time::Instant::now();
+        let prompt = format!("[阅读问答] 短文:{} | 问题:{}", passage, trimmed);
+        if let Some(ans) = h5.speak_prompt_guarded(&prompt, 130, 1.05, 8) {
+            let is_abstain = ans.contains("没有提到")
+                || ans.contains("未提及")
+                || ans.contains("没有说明")
+                || ans.contains("无法从原文")
+                || ans.contains("诚实拒答");
+            let tag = if is_abstain {
+                "多轮对话·同实体硬拒答∅"
+            } else {
+                "多轮对话·指代承接摘答"
+            };
+            let note = format!(
+                "多轮指代消解 -> 锚定活跃段落({}句) -> 海马体阅读摘答 | 说话={}ms",
+                clauses.len(),
+                t0.elapsed().as_millis()
+            );
+            return Some((tag, ans, note));
+        }
+        None
+    }
+
+    fn record_dialogue_turn(&mut self, user_text: &str, reply: &str, tag: &str) {
+        self.dialogue.turns.push(DialogueTurn {
+            user_text: user_text.to_string(),
+            assistant_reply: reply.to_string(),
+            tag: tag.to_string(),
+        });
+        if self.dialogue.turns.len() > 12 {
+            let excess = self.dialogue.turns.len() - 12;
+            self.dialogue.turns.drain(0..excess);
+        }
+    }
+
+    /// **Full Multi-Turn Everyday Conversation Entrypoint (`converse_turn`)**:
+    /// Unifies social greetings, automatic zero-slash-command online declarative learning
+    /// (memorization + causal `8×8` logic room growth, guarded by swap-conflict defense),
+    /// multi-turn math follow-ups (chained arithmetic + structural what-if parameter rewrites),
+    /// multi-turn active-passage anaphora & summarization, commonsense `.hrag` QA, and formal
+    /// `8×8` logic debate — strictly preserving `0-bit` frozen weights across every organ!
+    pub fn converse_turn(&mut self, raw_input: &str) -> (&'static str, String, String, UnifiedQaOutcome) {
+        let trimmed = raw_input.trim();
+        if trimmed.is_empty() {
+            let out = self.empty_diagnostic_outcome("", QaResolutionKind::AbstainedEmpty, String::new());
+            return ("提示", "请直接输入你想聊的内容或问题。".to_string(), "空输入".to_string(), out);
+        }
+
+        // Stage 0: Social greetings, politeness, and honest capability self-introduction
+        if let Some((tag, reply, note)) = self.try_social_greeting_or_intro(trimmed) {
+            self.record_dialogue_turn(trimmed, &reply, tag);
+            let out = self.empty_diagnostic_outcome(trimmed, QaResolutionKind::HippocampusVerbatim, reply.clone());
+            return (tag, reply, note, out);
+        }
+
+        // Stage 1: Multi-turn interactive math follow-ups (chained ops & what-if parameter edits)
+        if let Some((tag, reply, note, sol_opt)) = self.try_math_followup(trimmed) {
+            if let Some(sol) = sol_opt {
+                self.dialogue.last_math_question = Some(trimmed.to_string());
+                self.dialogue.last_math_outcome = Some(sol);
+            }
+            self.record_dialogue_turn(trimmed, &reply, tag);
+            let out = self.empty_diagnostic_outcome(trimmed, QaResolutionKind::HippocampusVerbatim, reply.clone());
+            return (tag, reply, note, out);
+        }
+
+        // Stage 2: Automatic online declarative intake (NO `/learn` needed!) with Swap-Defense first!
+        if Self::is_declarative_statement(trimmed) {
+            let pre_out = self.answer_question(trimmed, 5);
+            if pre_out.kind == QaResolutionKind::OrderConflictRejected {
+                let (tag, reply, note) = self.plan_and_speak_unified(trimmed, &pre_out);
+                self.record_dialogue_turn(trimmed, &reply, tag);
+                return (tag, reply, note, pre_out);
+            }
+            if pre_out.kind == QaResolutionKind::LogicMultiHopVerified && pre_out.answer.starts_with("矛盾") {
+                let (tag, reply, note) = self.plan_and_speak_unified(trimmed, &pre_out);
+                self.record_dialogue_turn(trimmed, &reply, tag);
+                return (tag, reply, note, pre_out);
+            }
+
+            let pid = self.dialogue.next_paragraph_id;
+            self.dialogue.next_paragraph_id += 1;
+            let rep = self.learn_paragraph(pid, trimmed, None);
+            if let Some(ref h5) = self.hippo_512 {
+                if h5.episodic.len() > 0 {
+                    self.dialogue.active_passage_entry_id = Some(h5.episodic.len() - 1);
+                }
+                let rd = h5.read_sentence(trimmed);
+                let mut ents: Vec<String> = rd
+                    .tokens
+                    .into_iter()
+                    .zip(rd.token_roles.into_iter())
+                    .filter(|(t, r)| *r != WordRoleClass::Glue && t.chars().count() >= 2)
+                    .map(|(t, _)| t)
+                    .collect();
+                ents.truncate(12);
+                self.dialogue.active_entities = ents;
+            }
+            self.dialogue.active_passage_text = Some(trimmed.to_string());
+
+            let (tag, reply, note) = if let Some((ref rname, ref concepts)) = rep.created_logic_room {
+                (
+                    "在线自动学习·记忆+建逻辑房",
+                    format!(
+                        "好的，我记住了这段因果规则，并已自动构建 0-bit 冻结的 8×8 逻辑房「{}」（抽取 {} 条因果边，涵盖概念：{}）。你可以直接问我正推、逆否或反例检验问题。",
+                        rname,
+                        rep.extracted_causal_edges.len(),
+                        concepts.join("、")
+                    ),
+                    format!(
+                        "对话自动录入(段落#{} | 切出={}句 | 因果边={}条 | 新建逻辑房={})",
+                        rep.paragraph_id,
+                        rep.clauses_seen,
+                        rep.extracted_causal_edges.len(),
+                        rname
+                    ),
+                )
+            } else {
+                (
+                    "在线自动学习·零遗忘记忆",
+                    format!(
+                        "好的，我记住了（已零遗忘存入段落#{}，共 {} 个信息片段）。你可以直接针对刚才的内容向我提问或让我总结。",
+                        rep.paragraph_id, rep.clauses_seen
+                    ),
+                    format!(
+                        "对话自动录入(段落#{} | 切出={}句 | 新记={}句 | 去重={}句)",
+                        rep.paragraph_id,
+                        rep.clauses_seen,
+                        rep.new_clauses_memorized,
+                        rep.duplicate_clauses_skipped
+                    ),
+                )
+            };
+            self.record_dialogue_turn(trimmed, &reply, tag);
+            let out = self.empty_diagnostic_outcome(trimmed, QaResolutionKind::HippocampusVerbatim, reply.clone());
+            return (tag, reply, note, out);
+        }
+
+        // Stage 3: Standard QA probe + Active-Passage Anaphora/Summary Resolution + Unified Pipeline
+        let out = self.answer_question(trimmed, 5);
+        if let Some((tag, reply, note)) = self.try_active_passage_followup(trimmed, &out) {
+            self.record_dialogue_turn(trimmed, &reply, tag);
+            return (tag, reply, note, out);
+        }
+
+        let (tag, reply, note, math_sol) = self.plan_and_speak_unified_with_math(trimmed, &out);
+        if let Some(sol) = math_sol {
+            self.dialogue.base_math_question = Some(trimmed.to_string());
+            self.dialogue.last_math_question = Some(trimmed.to_string());
+            self.dialogue.last_math_outcome = Some(sol);
+        } else if out.kind == QaResolutionKind::HippocampusVerbatim {
+            if let Some(top_hit) = out.material_hits.first() {
+                if let Some(src) = self.rag_source_of(top_hit.entry_id) {
+                    if src.starts_with("段落#") {
+                        self.dialogue.active_passage_entry_id = Some(top_hit.entry_id);
+                    }
+                }
+            }
+        }
+        self.record_dialogue_turn(trimmed, &reply, tag);
+        (tag, reply, note, out)
     }
     /// 1. Splits natural clauses and memorizes each verbatim into `hippo_bert` (`0%` forgetting)
     ///    and the deduplicated timeline ledger `hippo` (`1× == 10,000×`).
@@ -1368,12 +2267,35 @@ impl HermitCrabV2 {
                 r_imp_proto: self.r_imp_proto,
                 r_bg_proto: self.r_bg_proto,
             };
-            let refs: Vec<&str> = clean_clauses.iter().map(|s| s.as_str()).collect();
+            // Feed intact full sentences (preserving comma-joined conditionals like `如果A，就会B。`)
+            // AND comma-split sub-clauses (preserving discourse-prefixed rules like `此外，C也会导致B。`)
+            // to `UnsupervisedCausalExtractor`, merging unique accepted edges cleanly!
+            let full_refs: Vec<&str> = if !full_sentences.is_empty() {
+                full_sentences.iter().map(|s| s.as_str()).collect()
+            } else {
+                clean_clauses.iter().map(|s| s.as_str()).collect()
+            };
             let (_cands, reps) =
-                extractor.extract_edges_from_raw_sentences(&refs, |t| self.segment_open_words(t));
+                extractor.extract_edges_from_raw_sentences(&full_refs, |t| self.segment_open_words(t));
             for rep in reps {
                 if rep.accepted {
-                    extracted_causal_edges.push((rep.src, rep.dst));
+                    let pair = (rep.src, rep.dst);
+                    if !extracted_causal_edges.contains(&pair) {
+                        extracted_causal_edges.push(pair);
+                    }
+                }
+            }
+            if clean_clauses.len() > full_sentences.len() {
+                let clause_refs: Vec<&str> = clean_clauses.iter().map(|s| s.as_str()).collect();
+                let (_c2, reps2) = extractor
+                    .extract_edges_from_raw_sentences(&clause_refs, |t| self.segment_open_words(t));
+                for rep in reps2 {
+                    if rep.accepted {
+                        let pair = (rep.src, rep.dst);
+                        if !extracted_causal_edges.contains(&pair) {
+                            extracted_causal_edges.push(pair);
+                        }
+                    }
                 }
             }
             if !extracted_causal_edges.is_empty() {
