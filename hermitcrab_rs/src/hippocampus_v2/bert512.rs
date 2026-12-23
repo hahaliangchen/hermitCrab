@@ -1351,6 +1351,123 @@ impl Hippocampus512 {
             );
         }
 
+        // Paragraph-Level Cross-Sentence Bookmark (handles cross-sentence pronoun coreference like
+        // "老周" in sent 1 + "石桥/他" in sent 2 without polluting sentence-level swap defense!):
+        if !self.rag_sources.is_empty() && !q_set.is_empty() {
+            let mut groups: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+            for (&eid, src) in &self.rag_sources {
+                groups.entry(src.as_str()).or_default().push(eid);
+            }
+            for (_src, mut ids) in groups {
+                if ids.len() < 2 {
+                    continue;
+                }
+                ids.sort_unstable();
+                let mut para_cues: FxHashSet<&str> = FxHashSet::default();
+                let mut best_surf = 0.0f64;
+                let mut sum_k = vec![0.0f32; self.surf_dim];
+                let mut k_cnt = 0usize;
+                let mut rep_id = ids[0];
+                let mut best_rep_score = -1.0f64;
+                let mut already_hit = false;
+                for &eid in &ids {
+                    if by_id.contains_key(&eid) {
+                        already_hit = true;
+                        break;
+                    }
+                    let s_sim = if let Some(Some(k_vec)) = self.surface_keys.get(eid) {
+                        k_cnt += 1;
+                        let mut sim = 0.0f64;
+                        for i in 0..self.surf_dim {
+                            sum_k[i] += k_vec[i];
+                            sim += (q_vec[i] * k_vec[i]) as f64;
+                        }
+                        sim.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    if s_sim > best_surf {
+                        best_surf = s_sim;
+                    }
+                    let mut sent_hits = 0usize;
+                    if let Some(ec) = self.entry_cues.get(eid) {
+                        for t in ec {
+                            para_cues.insert(t.as_str());
+                            if q_set.contains(t.as_str()) {
+                                sent_hits += 1;
+                            }
+                        }
+                    }
+                    let rep_sc = s_sim + 0.25 * (sent_hits as f64);
+                    if rep_sc > best_rep_score {
+                        best_rep_score = rep_sc;
+                        rep_id = eid;
+                    }
+                }
+                if already_hit {
+                    continue;
+                }
+                let para_surf = if k_cnt > 0 {
+                    let norm = sum_k.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt().max(1e-8);
+                    let mut sim = 0.0f64;
+                    for i in 0..self.surf_dim {
+                        sim += (q_vec[i] as f64) * ((sum_k[i] as f64) / norm);
+                    }
+                    sim.max(0.0).max(best_surf)
+                } else {
+                    best_surf
+                };
+                let mut matched_idf = 0.0f64;
+                let mut matched_cnt = 0usize;
+                for t in &q_set {
+                    if para_cues.contains(t.as_str()) {
+                        matched_cnt += 1;
+                        let df = *q_df.get(t.as_str()).unwrap_or(&0);
+                        matched_idf += if df > 0 {
+                            (((n_ep as f64) + 1.0) / ((df as f64) + 1.0)).ln() + 1.0
+                        } else {
+                            max_idf
+                        };
+                    }
+                }
+                // Require >= 2 distinct cues across the paragraph so single-word noise never triggers!
+                if matched_cnt < 2 {
+                    continue;
+                }
+                let para_idf_cov = if q_total_idf > 1e-6 {
+                    matched_idf / q_total_idf
+                } else {
+                    0.0
+                };
+                // Cross-sentence paragraph recall: combines paragraph-pooled surface sim + cue coverage,
+                // OR strong multi-cue cross-sentence grounding (`>= 3` distinct non-Glue cues + positive surface sim)
+                let para_fusion = para_surf + 0.70 * para_idf_cov;
+                let strong_cross_sent = matched_cnt >= 3 && para_idf_cov >= 0.35 && para_surf > 0.12;
+                if (para_fusion > floor && para_surf > 0.25) || strong_cross_sent {
+                    if let Some(entry) = self.episodic.entry(rep_id) {
+                        by_id.insert(
+                            rep_id,
+                            (
+                                para_fusion,
+                                MaterialBriefing {
+                                    entry_id: rep_id,
+                                    raw_text: entry.raw_text.clone(),
+                                    tokens: entry.tokens.clone(),
+                                    matched_cues: matched_cnt,
+                                    total_cues: q_cues.len(),
+                                    verbatim_idf: para_idf_cov,
+                                    exact_order_match: false,
+                                    surface_sim: para_surf,
+                                    recall_source: MaterialRecallSource::DualConfirmed,
+                                    order_conflicts: Vec::new(),
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
         for conf in order_conflicts {
             if let Some((_, b)) = by_id.get_mut(&conf.memory_id) {
                 b.order_conflicts.push(conf);
