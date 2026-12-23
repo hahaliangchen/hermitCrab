@@ -40,6 +40,11 @@ fn print_help() {
     println!("  /save-rag <路径.hrag>     将当前 512D 海马体向量化 RAG 索引落盘，下次毫秒级冷启");
     println!("  /recall <查询>            直接查看 512D 海马体向量化 RAG 召回的 Top-5 原文与来源");
     println!("  /speak <指令原文>         直接调用海马体说话嘴(如 [缩句]... / [扩句]... / [总结]... / [作文]...)");
+    println!("  /read <短文> || <问题>    阅读理解细节问答(原文未提及自动拒答)");
+    println!("  /judge <原文> || <说法>   阅读理解三分类判断(符合原文 / 与原文矛盾 / 原文未提及)");
+    println!("  /summary <短文>           陌生短文主旨概括");
+    println!("  /essay <题目或要求>       命题小作文(120~240字起承转合)");
+    println!("  /outline <主题> || <要点1 → 要点2>  推理层防跑题闭环提纲成文");
     println!("  /debate on|off            开启/关闭自然语言逻辑答辩润色输出（默认 on）");
     println!("  /rooms                    查看当前全部已冻结 8×8 逻辑房及概念");
     println!("  /audit                    执行全器官 0-bit 物理零遗忘校验");
@@ -395,15 +400,94 @@ fn run_cli() {
         } else if let Some(rest) = trimmed.strip_prefix("/speak") {
             let p = rest.trim();
             if p.is_empty() {
-                println!("用法: /speak [缩句]原句 | [扩句]骨架 | [总结]段落 | [作文]提纲");
+                println!("用法: /speak [缩句]原句 | [扩句]骨架 | [总结]段落 | [命题作文]题目");
             } else if let Some(ref h5) = engine.hippo_512 {
                 let ts = Instant::now();
-                match h5.speak_prompt(p, 128) {
+                match h5.speak_prompt(p, 210) {
                     Some(out) => println!("[海马体说话嘴 {}ms] {}", ts.elapsed().as_millis(), out),
                     None => println!("未挂载 --realizer <HCR3> 说话嘴。"),
                 }
             } else {
                 println!("请先通过 --hippo-512 挂载 512D 海马体。");
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("/read") {
+            let body = rest.trim();
+            if let Some((passage, q)) = body.split_once("||") {
+                if let Some(ref h5) = engine.hippo_512 {
+                    let prompt = format!("[阅读问答] 短文:{} | 问题:{}", passage.trim(), q.trim());
+                    let ts = Instant::now();
+                    match h5.speak_prompt(&prompt, 128) {
+                        Some(out) => println!("[阅读理解问答 {}ms] {}", ts.elapsed().as_millis(), out),
+                        None => println!("未挂载 --realizer 说话嘴。"),
+                    }
+                } else {
+                    println!("请先挂载 --hippo-512。");
+                }
+            } else {
+                println!("用法: /read <短文> || <问题>");
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("/judge") {
+            let body = rest.trim();
+            if let Some((p, h)) = body.split_once("||") {
+                if let Some(ref h5) = engine.hippo_512 {
+                    let prompt = format!("[阅读判断] 原文:{} | 说法:{}", p.trim(), h.trim());
+                    let ts = Instant::now();
+                    match h5.speak_prompt(&prompt, 84) {
+                        Some(out) => println!("[阅读理解判断 {}ms] {}", ts.elapsed().as_millis(), out),
+                        None => println!("未挂载 --realizer 说话嘴。"),
+                    }
+                } else {
+                    println!("请先挂载 --hippo-512。");
+                }
+            } else {
+                println!("用法: /judge <原文> || <说法>");
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("/summary") {
+            let body = rest.trim();
+            if body.is_empty() {
+                println!("用法: /summary <短文>");
+            } else if let Some(ref h5) = engine.hippo_512 {
+                let prompt = format!("[总结]请用一句话概括下面短文的主旨：{}", body);
+                let ts = Instant::now();
+                match h5.speak_prompt(&prompt, 96) {
+                    Some(out) => println!("[主旨概括 {}ms] {}", ts.elapsed().as_millis(), out),
+                    None => println!("未挂载 --realizer 说话嘴。"),
+                }
+            } else {
+                println!("请先挂载 --hippo-512。");
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("/essay") {
+            let body = rest.trim();
+            if body.is_empty() {
+                println!("用法: /essay <作文题目或要求>");
+            } else if let Some(ref h5) = engine.hippo_512 {
+                let prompt = format!("[命题作文]{}", body);
+                let ts = Instant::now();
+                match h5.speak_prompt(&prompt, 220) {
+                    Some(out) => println!("[命题作文 {}ms]\n{}", ts.elapsed().as_millis(), out),
+                    None => println!("未挂载 --realizer 说话嘴。"),
+                }
+            } else {
+                println!("请先挂载 --hippo-512。");
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("/outline") {
+            let body = rest.trim();
+            if body.is_empty() {
+                println!("用法: /outline <主题> || <要点1 → 要点2 → 要点3>");
+            } else {
+                let (theme, beats_raw) = if let Some((th, b)) = body.split_once("||") {
+                    (th.trim(), b.trim())
+                } else {
+                    let first = body.split('→').next().unwrap_or(body).trim();
+                    (first, body)
+                };
+                let beats: Vec<String> = beats_raw
+                    .split('→')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let (essay, audit) = engine.compose_essay_closed_loop(theme, &beats);
+                println!("[闭环提纲成文] {}\n  {}", essay, audit);
             }
         } else if let Some(rest) = trimmed.strip_prefix("/debate") {
             match rest.trim() {

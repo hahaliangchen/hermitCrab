@@ -432,7 +432,26 @@ impl Hippocampus512 {
     /// Speak a natural Chinese sentence from a symbolic prompt using the mounted `HCR3` speaking organ.
     pub fn speak_prompt(&self, prompt: &str, max_new_tokens: usize) -> Option<String> {
         let rz = self.realizer.as_ref()?;
-        Some(rz.generate(prompt, &self.char_to_id, &self.id_to_char, max_new_tokens, 1.08))
+        Some(rz.generate_with_guard(prompt, &self.char_to_id, &self.id_to_char, max_new_tokens, 1.06, 7))
+    }
+
+    /// Speak with custom repetition penalty and hard no-repeat n-gram guard (e.g. `ng=5` for essays).
+    pub fn speak_prompt_guarded(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        repetition_penalty: f32,
+        no_repeat_ngram: usize,
+    ) -> Option<String> {
+        let rz = self.realizer.as_ref()?;
+        Some(rz.generate_with_guard(
+            prompt,
+            &self.char_to_id,
+            &self.id_to_char,
+            max_new_tokens,
+            repetition_penalty,
+            no_repeat_ngram,
+        ))
     }
 
     pub fn compute_weights_checksum(&self) -> u64 {

@@ -339,7 +339,8 @@ impl ChineseRealizer512V3 {
         }
     }
 
-    /// Generate natural Chinese text from a symbolic prompt using KV-cached greedy decoding.
+    /// Generate natural Chinese text from a symbolic prompt using KV-cached greedy decoding
+    /// with 48-token mild repetition penalty and Hard No-Repeat N-gram Blocking (`no_repeat_ngram`).
     pub fn generate(
         &self,
         prompt: &str,
@@ -347,6 +348,18 @@ impl ChineseRealizer512V3 {
         id_to_char: &[char],
         max_new_tokens: usize,
         repetition_penalty: f32,
+    ) -> String {
+        self.generate_with_guard(prompt, char_to_id, id_to_char, max_new_tokens, repetition_penalty, 6)
+    }
+
+    pub fn generate_with_guard(
+        &self,
+        prompt: &str,
+        char_to_id: &FxHashMap<char, usize>,
+        id_to_char: &[char],
+        max_new_tokens: usize,
+        repetition_penalty: f32,
+        no_repeat_ngram: usize,
     ) -> String {
         let d = self.d_model;
         let max_prefix = self.max_len.saturating_sub(max_new_tokens + 2);
@@ -397,8 +410,9 @@ impl ChineseRealizer512V3 {
             rmsnorm_f32(&x, &self.final_norm_w, &mut h);
             matvec_f32(&self.tok_emb, None, &h, &mut logits);
 
+            // 1. Mild repetition penalty over last 48 generated tokens
             if repetition_penalty > 1.0 && !gen.is_empty() {
-                let start = gen.len().saturating_sub(16);
+                let start = gen.len().saturating_sub(48);
                 let mut seen = Vec::new();
                 for &pid in &gen[start..] {
                     if !seen.contains(&pid) {
@@ -411,6 +425,21 @@ impl ChineseRealizer512V3 {
                     }
                 }
             }
+
+            // 2. Hard No-Repeat N-gram blocking on generated text (kills sentence loops!)
+            if no_repeat_ngram >= 3 && gen.len() >= no_repeat_ngram {
+                let k = no_repeat_ngram - 1;
+                let tail = &gen[gen.len() - k..];
+                for i in 0..=(gen.len() - no_repeat_ngram) {
+                    if &gen[i..i + k] == tail {
+                        let banned = gen[i + k];
+                        if banned < logits.len() {
+                            logits[banned] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
+
             logits[0] = f32::NEG_INFINITY;
             logits[1] = f32::NEG_INFINITY;
             logits[self.bos_id] = f32::NEG_INFINITY;

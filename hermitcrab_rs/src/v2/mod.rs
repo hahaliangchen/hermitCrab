@@ -695,6 +695,129 @@ impl HermitCrabV2 {
         }
     }
 
+    /// **Reasoning-Layer Anchored Essay Composition Closed Loop ("推理层定主题提纲防跑题 -> 海马体执笔成文 -> 回听闭环校验")**:
+    ///
+    /// Strictly obeys module separation (`AGENTS.md` §3):
+    /// - **Reasoning Layer / Planner** owns the root theme gravity field (`theme`) and ordered outline
+    ///   beats (`beats`), optionally drawing supporting facts from Hippocampus memory if `beats` is empty;
+    /// - **Hippocampus Speaking Organ (`HCR3`)** faithfully articulates the planned beats into fluent,
+    ///   non-repetitive native Chinese (`no_repeat_ngram=5`);
+    /// - **Anti-Drift Closed-Loop Audit** verifies that the root theme anchor did NOT drift and that
+    ///   planned beats are covered (retrying with stricter guard if drift is detected!).
+    pub fn compose_essay_closed_loop(&self, theme: &str, beats: &[String]) -> (String, String) {
+        let Some(ref h5) = self.hippo_512 else {
+            return (String::new(), "未挂载 512D 海马体".to_string());
+        };
+        if h5.realizer.is_none() {
+            return (String::new(), "未挂载 HCR3 说话嘴".to_string());
+        }
+
+        let clean_theme = theme.trim();
+        let mut active_beats: Vec<String> = beats
+            .iter()
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty())
+            .collect();
+
+        // If no explicit beats were passed, let Hippocampus recall relevant grounded memories for the theme
+        if active_beats.is_empty() {
+            let hits = self.recall_and_verify_qa(clean_theme, 3);
+            for h in hits {
+                active_beats.push(h.verbatim_text.trim_end_matches('。').to_string());
+            }
+            if active_beats.is_empty() {
+                active_beats.push(format!("围绕{}展开描写", clean_theme));
+            }
+        }
+
+        let outline = active_beats.join(" → ");
+        let prompt = format!("[提纲成文] 主题:{} | 提纲:{}", clean_theme, outline);
+
+        // Extract non-Glue content anchors from theme + beats via Hippocampus open segmentation (0 hardcoded lists!)
+        let theme_read = h5.read_sentence(clean_theme);
+        let theme_anchors: Vec<String> = theme_read
+            .tokens
+            .iter()
+            .zip(theme_read.token_roles.iter())
+            .filter(|(t, r)| **r != WordRoleClass::Glue && t.chars().count() >= 1 && !t.chars().all(|c| c.is_ascii_punctuation() || "，。！？；：、“”‘’（）《》、".contains(c)))
+            .map(|(t, _)| t.clone())
+            .collect();
+
+        let beat_anchors: Vec<Vec<String>> = active_beats
+            .iter()
+            .map(|b| {
+                let rd = h5.read_sentence(b);
+                rd.tokens
+                    .iter()
+                    .zip(rd.token_roles.iter())
+                    .filter(|(t, r)| **r != WordRoleClass::Glue && t.chars().count() >= 2)
+                    .map(|(t, _)| t.clone())
+                    .collect()
+            })
+            .collect();
+
+        let eval_draft = |txt: &str| -> (bool, usize, usize) {
+            let theme_ok = txt.contains(clean_theme)
+                || (!theme_anchors.is_empty()
+                    && theme_anchors.iter().filter(|a| txt.contains(a.as_str())).count() * 2 >= theme_anchors.len());
+            let mut beat_cov = 0usize;
+            for anc in &beat_anchors {
+                if anc.is_empty() || anc.iter().any(|a| txt.contains(a.as_str())) {
+                    beat_cov += 1;
+                }
+            }
+            (theme_ok, beat_cov, beat_anchors.len())
+        };
+
+        let t0 = std::time::Instant::now();
+        let draft1 = h5
+            .speak_prompt_guarded(&prompt, 210, 1.08, 5)
+            .unwrap_or_default();
+        let (ok1, cov1, tot_b) = eval_draft(&draft1);
+        if ok1 && (tot_b == 0 || cov1 * 10 >= tot_b * 7) {
+            return (
+                draft1,
+                format!(
+                    "防跑题闭环=PASS (根主题「{}」稳固 | 提纲覆盖 {}/{} | 耗时={}ms)",
+                    clean_theme,
+                    cov1,
+                    tot_b,
+                    t0.elapsed().as_millis()
+                ),
+            );
+        }
+
+        // Retry with stricter anti-drift guard
+        let draft2 = h5
+            .speak_prompt_guarded(&prompt, 210, 1.12, 4)
+            .unwrap_or_default();
+        let (ok2, cov2, _) = eval_draft(&draft2);
+        if ok2 && cov2 >= cov1 {
+            (
+                draft2,
+                format!(
+                    "防跑题闭环=重审PASS (根主题「{}」稳固 | 提纲覆盖 {}/{} | 耗时={}ms)",
+                    clean_theme,
+                    cov2,
+                    tot_b,
+                    t0.elapsed().as_millis()
+                ),
+            )
+        } else {
+            let chosen = if cov2 > cov1 { draft2 } else { draft1 };
+            (
+                chosen,
+                format!(
+                    "防跑题闭环=预警 (根主题命中={} | 提纲覆盖 {}/{} | 耗时={}ms)",
+                    ok1 || ok2,
+                    cov1.max(cov2),
+                    tot_b,
+                    t0.elapsed().as_millis()
+                ),
+            )
+        }
+    }
+
     /// Unified online streaming learning entrypoint for a raw natural-language paragraph:
     /// 1. Splits natural clauses and memorizes each verbatim into `hippo_bert` (`0%` forgetting)
     ///    and the deduplicated timeline ledger `hippo` (`1× == 10,000×`).
