@@ -987,14 +987,22 @@ impl HermitCrabV2 {
             if let Some(draft) = h5.speak_prompt_guarded(&prompt, 150, 1.05, 8) {
                 let (num_ok, miss, hallu) =
                     audit_math_numbers_strict(&draft, &sol.critical_numbers, &allowed_ctx);
+                // Operator consistency check: if steps use `÷` (or `^2`), draft MUST NOT drop/flip it!
+                let op_div_ok = !faithful_steps.contains('÷') || draft.contains('÷');
+                let op_pow_ok = !faithful_steps.contains("^2") || draft.contains("^2");
+                // Anti-rambling / anti-repetition check: forbid duplicating conclusion or bloating past 1.5x steps!
+                let dup_conc = draft.matches("最终结论").count() > 1;
+                let too_long = draft.chars().count() > faithful_steps.chars().count() + 28;
                 let has_drift = draft.contains("方法论")
                     || draft.contains("连锁因果")
                     || draft.contains("随机化学")
+                    || draft.contains("随机算法")
                     || draft.contains("真理")
-                    || draft.contains("平方公里");
-                if num_ok && !has_drift && !draft.trim().is_empty() {
+                    || draft.contains("平方公里")
+                    || draft.contains("坠余");
+                if num_ok && op_div_ok && op_pow_ok && !dup_conc && !too_long && !has_drift && !draft.trim().is_empty() {
                     let note = format!(
-                        "双海马体闭环=PASS (数学海马体{}次工具调用, {} | 语文海马体v4.6自然转述, 双向数字审计{}/{}保真·0幻觉数 | 数学{}ms)",
+                        "双海马体闭环=PASS (数学海马体{}次工具调用, {} | 语文海马体v4.6自然转述, 双向数字+算符审计{}/{}保真·0幻觉数 | 数学{}ms)",
                         sol.tool_calls.len(),
                         check_tag,
                         sol.critical_numbers.len(),
@@ -1003,10 +1011,18 @@ impl HermitCrabV2 {
                     );
                     spoken_opt = Some((draft, note));
                 } else {
+                    let reason = if !op_div_ok || !op_pow_ok {
+                        "算符翻错"
+                    } else if dup_conc || too_long || has_drift {
+                        "复读/漂移"
+                    } else {
+                        "数字偏差"
+                    };
                     let note = format!(
-                        "双海马体闭环=拦截保真 (数学海马体{}次工具调用, {} | 语文草稿漏={:?}/编造={:?} -> 降级忠实步进 | 数学{}ms)",
+                        "双海马体闭环=拦截保真 (数学海马体{}次工具调用, {} | 语文草稿{}[漏={:?},编造={:?}] -> 降级忠实步进 | 数学{}ms)",
                         sol.tool_calls.len(),
                         check_tag,
+                        reason,
                         miss,
                         hallu,
                         sol.latency_ms
