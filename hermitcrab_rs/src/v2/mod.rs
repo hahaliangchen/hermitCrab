@@ -553,14 +553,19 @@ impl HermitCrabV2 {
                         )
                     } else if !tr.logic_counterexamples.is_empty() {
                         let ce_str = tr.logic_counterexamples.join("、");
-                        let mut ents = vec![ca.clone(), cb.clone()];
+                        let (obs_c, guess_c) = if !pa && !pb {
+                            (cb.clone(), ca.clone())
+                        } else {
+                            (ca.clone(), cb.clone())
+                        };
+                        let mut ents = vec![obs_c.clone(), guess_c.clone()];
                         for ce in &tr.logic_counterexamples {
                             ents.push(ce.clone());
                         }
                         (
                             format!(
                                 "[答辩] 结论:不必然 | 观测:{} | 猜测:{} | 反例:{}",
-                                ca, cb, ce_str
+                                obs_c, guess_c, ce_str
                             ),
                             ents,
                             ExpectedIntent::FallacyNotNec,
@@ -1152,40 +1157,156 @@ impl HermitCrabV2 {
         }
     }
 
-    /// Evaluate the learned polarity of `concept` within its containing natural sub-clause of `text`
-    /// using `SparsePolarityGate` (ZERO hardcoded negation words!). Defaults to `true` (positive)
-    /// if `pol_bridge` has not yet been calibrated.
-    fn judge_concept_polarity_in_text(&self, text: &str, concept: &str) -> bool {
+    /// Evaluate the learned polarity of `concept` within its local syntactic scope inside `text`
+    /// using `SparsePolarityGate` (ZERO hardcoded negation words!). When multiple matched concepts
+    /// share a single comma-less sub-clause (e.g. `既有A又没有B成立吗？`), each concept evaluates strictly
+    /// within its own pre-concept window `[prev_end .. concept_end]` so a negation before `B` NEVER
+    /// leaks backwards onto `A`, while tightly coordinated siblings (`<= 1` connecting token, e.g.
+    /// `排除了X和Y`) cleanly inherit their shared group prefix!
+    fn judge_concept_polarity_in_text(
+        &self,
+        text: &str,
+        concept: &str,
+        all_concepts: &[(usize, String)],
+    ) -> bool {
         let Some(ref pb) = self.pol_bridge else {
             return true;
         };
+        // Locate `concept` inside `sub_clause` (exact contiguous match OR split-predicate `prefix + gap + suffix`)
+        let split_concept_pieces = |s: &str, c: &str| -> Option<(usize, usize, Vec<String>)> {
+            if let Some(p) = s.find(c) {
+                return Some((p, p + c.len(), vec![c.to_string()]));
+            }
+            let chars: Vec<(usize, char)> = c.char_indices().collect();
+            if chars.len() < 4 {
+                return None;
+            }
+            for split_i in 2..=(chars.len() - 2) {
+                let b = chars[split_i].0;
+                let pref = &c[..b];
+                let suff = &c[b..];
+                if let Some(p1) = s.find(pref) {
+                    let after = p1 + pref.len();
+                    if let Some(rel) = s[after..].find(suff) {
+                        let gap_chars = s[after..after + rel].chars().count();
+                        if (1..=4).contains(&gap_chars) {
+                            let end = after + rel + suff.len();
+                            return Some((p1, end, vec![pref.to_string(), suff.to_string()]));
+                        }
+                    }
+                }
+            }
+            None
+        };
+
         let sub_clause = Hippocampus::split_natural_clauses(text)
             .into_iter()
-            .find(|c| c.contains(concept))
+            .find(|c| split_concept_pieces(c, concept).is_some())
             .unwrap_or_else(|| text.to_string());
         let word_pol = self.converter.build_identity_anchored_view(0.85);
         let char_pol = self.char_converter.build_identity_anchored_view(0.85);
-        let (toks, pos) = segment_preserving_spans(&sub_clause, &[concept], |t| {
-            self.segment_open_words(t)
-        });
-        let Some(cp) = pos.first().and_then(|&o| o) else {
-            return true;
+
+        let eval_slice = |slice: &str| -> bool {
+            let pieces: Vec<String> = split_concept_pieces(slice, concept)
+                .map(|(_, _, ps)| ps)
+                .unwrap_or_else(|| vec![concept.to_string()]);
+            let piece_refs: Vec<&str> = pieces.iter().map(|s| s.as_str()).collect();
+            let (toks, pos) = segment_preserving_spans(slice, &piece_refs, |t| {
+                self.segment_open_words(t)
+            });
+            // Filter out ALL matched concept piece tokens while keeping intervening modifiers (`没有`/`排除`) visible!
+            let mask_set: Vec<usize> = pos.into_iter().flatten().collect();
+            if mask_set.is_empty() {
+                return true;
+            }
+            if mask_set.len() == 1 {
+                let cp = mask_set[0];
+                if cp >= toks.len() {
+                    return true;
+                }
+                let feats =
+                    SparsePolarityGate::extract_features(&word_pol, &char_pol, pb, &toks, Some(cp));
+                return self.polarity_gate.negation_energy(&feats).2 < 0.08;
+            }
+            // Multi-piece split concept (e.g. `企业[没有]虚增收入`): strip the entity pieces so
+            // SparsePolarityGate inspects every surrounding & intervening modifier cleanly!
+            let filtered_toks: Vec<String> = toks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !mask_set.contains(i))
+                .map(|(_, t)| t.clone())
+                .collect();
+            if filtered_toks.is_empty() {
+                return true;
+            }
+            let feats =
+                SparsePolarityGate::extract_features(&word_pol, &char_pol, pb, &filtered_toks, None);
+            self.polarity_gate.negation_energy(&feats).2 < 0.08
         };
-        if cp >= toks.len() {
-            return true;
+
+        // Locate all matched concepts that fall inside this same `sub_clause`
+        let mut local_hits: Vec<(usize, usize, &str)> = all_concepts
+            .iter()
+            .filter_map(|(_, c)| split_concept_pieces(&sub_clause, c.as_str()).map(|(p, e, _)| (p, e, c.as_str())))
+            .collect();
+        local_hits.sort_by_key(|x| x.0);
+        if local_hits.len() <= 1 {
+            return eval_slice(&sub_clause);
         }
-        let feats = SparsePolarityGate::extract_features(&word_pol, &char_pol, pb, &toks, Some(cp));
-        self.polarity_gate.negation_energy(&feats).2 < 0.08
+        let Some(k) = local_hits.iter().position(|&(_, _, c)| c == concept) else {
+            return eval_slice(&sub_clause);
+        };
+        let (pk, ek, _) = local_hits[k];
+        if k == 0 {
+            return eval_slice(&sub_clause[..ek]);
+        }
+        let prev_end = local_hits[k - 1].1;
+        let local_slice = if prev_end <= pk {
+            &sub_clause[prev_end..ek]
+        } else {
+            &sub_clause[..ek]
+        };
+        // If local pre-concept window already has negation, return negative immediately
+        if !eval_slice(local_slice) {
+            return false;
+        }
+        // Tight coordination inheritance (ZERO hardcoded conjunctions): if `c_{k-1}` and `c_k` are
+        // separated by at most 1 token (e.g. `排除了X和Y` / `排除了X、Y`), inherit the shared group prefix!
+        if prev_end <= pk {
+            let between_toks = self.segment_open_words(&sub_clause[prev_end..pk]);
+            if between_toks.len() <= 1 {
+                // Walk back to the start of the coordinated group
+                let mut g = k - 1;
+                while g > 0 {
+                    let pe = local_hits[g - 1].1;
+                    let pg = local_hits[g].0;
+                    if pe <= pg && self.segment_open_words(&sub_clause[pe..pg]).len() <= 1 {
+                        g -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let grp_start = if g == 0 { 0 } else { local_hits[g - 1].1 };
+                let grp_prefix = &sub_clause[grp_start..local_hits[g].0];
+                let synthetic = format!("{}{}", grp_prefix, concept);
+                return eval_slice(&synthetic);
+            }
+        }
+        true
     }
 
     /// Find non-overlapping concept occurrences from `room.concepts` inside `query`, ordered by byte
-    /// offset (longest match first at overlapping spans; zero hardcoded rules).
+    /// offset (Phase 1: exact longest match first; Phase 2: pure structural split-predicate fallback
+    /// for `>= 4`-char concepts split by a short 1..=4 char modifier in Chinese, e.g. `企业[没有]虚增收入`,
+    /// zero hardcoded words!).
     fn match_room_concepts_in_query(room: &ProjectorLogicRoom, query: &str) -> Vec<(usize, String)> {
         let mut ordered: Vec<&String> = room.concepts.iter().collect();
         ordered.sort_by(|a, b| b.len().cmp(&a.len()));
         let mut occupied = vec![false; query.len()];
         let mut hits: Vec<(usize, String)> = Vec::new();
-        for c in ordered {
+        let mut matched_names: Vec<&str> = Vec::new();
+        // Phase 1: Exact contiguous match
+        for c in &ordered {
             if c.is_empty() {
                 continue;
             }
@@ -1195,7 +1316,44 @@ impl HermitCrabV2 {
                     for b in &mut occupied[pos..end] {
                         *b = true;
                     }
-                    hits.push((pos, c.clone()));
+                    hits.push((pos, (*c).clone()));
+                    matched_names.push(c.as_str());
+                }
+            }
+        }
+        // Phase 2: Pure structural split-predicate fallback (e.g. `企业[一定]虚增收入`, `企业[没有]虚增收入`)
+        for c in &ordered {
+            if matched_names.contains(&c.as_str()) {
+                continue;
+            }
+            let chars: Vec<(usize, char)> = c.char_indices().collect();
+            if chars.len() < 4 {
+                continue;
+            }
+            'split_loop: for split_i in 2..=(chars.len() - 2) {
+                let b = chars[split_i].0;
+                let pref = &c[..b];
+                let suff = &c[b..];
+                if let Some(p1) = query.find(pref) {
+                    let after = p1 + pref.len();
+                    if let Some(rel) = query[after..].find(suff) {
+                        let gap = &query[after..after + rel];
+                        let gap_chars = gap.chars().count();
+                        let crosses_punct = gap.chars().any(|ch| "，。！？；：、".contains(ch));
+                        if (1..=4).contains(&gap_chars) && !crosses_punct {
+                            let end = after + rel + suff.len();
+                            if !occupied[p1..after].iter().any(|&x| x)
+                                && !occupied[after + rel..end].iter().any(|&x| x)
+                            {
+                                for x in &mut occupied[p1..end] {
+                                    *x = true;
+                                }
+                                hits.push((p1, (*c).clone()));
+                                matched_names.push(c.as_str());
+                                break 'split_loop;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1299,7 +1457,7 @@ impl HermitCrabV2 {
             trace.matched_logic_room = Some(rname.clone());
             let mut polar_matched: Vec<(String, bool)> = Vec::with_capacity(matched.len());
             for (_, cname) in &matched {
-                let is_pos = self.judge_concept_polarity_in_text(trimmed, cname);
+                let is_pos = self.judge_concept_polarity_in_text(trimmed, cname, &matched);
                 polar_matched.push((cname.clone(), is_pos));
             }
             trace.matched_concepts = polar_matched.clone();
@@ -1356,6 +1514,13 @@ impl HermitCrabV2 {
                 trace.logic_compat_vol = Some(compat);
                 let ces: Vec<String> = if pa && pb && viol >= 0.08 {
                     room.find_counterexamples(ca, cb)
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect()
+                } else if !pa && !pb && viol >= 0.08 {
+                    // Exact orthogonal-complement duality for Denying the Antecedent (`¬A ⇏ ¬B`):
+                    // `(I - Π_A) \ (I - Π_B) = Π_B \ Π_A` -> alternative causes of `B` outside `A`!
+                    room.find_counterexamples(cb, ca)
                         .into_iter()
                         .map(|(name, _)| name)
                         .collect()
@@ -1533,6 +1698,11 @@ impl HermitCrabV2 {
         let mut hits: Vec<(usize, usize, f64, String, String)> = Vec::new();
         for (ep_idx, ep) in self.hippo.episodes().iter().enumerate() {
             let raw_text: String = ep.words.concat();
+            // A conditional rule defining `cause -> obs_concept` mentions `obs_concept` itself and
+            // is NEVER an independent episodic observation that `cause` actually occurred!
+            if raw_text.contains(obs_concept) {
+                continue;
+            }
             let read = if let Some(ref h5) = self.hippo_512 {
                 h5.read_sentence(&raw_text)
             } else {

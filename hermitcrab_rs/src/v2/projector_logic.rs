@@ -1022,7 +1022,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         smooth_unit64(&sub).0
     }
 
-    fn token_bridge_affinity(&self, h2: &[Vec64], t: usize) -> (f64, f64) {
+    pub fn token_bridge_affinity(&self, h2: &[Vec64], t: usize) -> (f64, f64) {
         let mut raw = [0.0; D];
         for i in 0..D {
             let mut s = 0.0;
@@ -1076,7 +1076,9 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
             for (t, w) in toks.iter().enumerate() {
                 let bf = self.word_conv_role.freq_of_word(w);
                 let (sim_imp, sim_bg) = self.token_bridge_affinity(&p2.h, t);
-                let neural_op = sim_imp > 0.24 || sim_bg > 0.30;
+                // A causal operator strictly aligns with `r_imp_proto` (NEVER `sim_bg > 0.32`, which
+                // fires on normal concept tokens whenever `r_bg_proto ≈ -r_imp_proto`!).
+                let neural_op = sim_imp > 0.28 && sim_imp > sim_bg + 0.15;
                 // Only high-freq tokens (>= glue_freq_cap) or neural relational operators are general glue.
                 let is_glue = bf >= glue_freq_cap || neural_op;
                 glue.push(is_glue);
@@ -1096,7 +1098,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         let mut span_sent_sets: FxHashMap<String, FxHashSet<usize>> = FxHashMap::default();
         let mut span_tokens_repr: FxHashMap<String, Vec<String>> = FxHashMap::default();
 
-        let mod_cap = glue_freq_cap * 4;
+        let mod_cap = glue_freq_cap * 10;
         for (si, toks) in sent_toks.iter().enumerate() {
             let n = toks.len();
             for l in 0..n {
@@ -1107,11 +1109,11 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                         break;
                     }
                     let mut ok_boundary = true;
-                    let mut has_rare = false;
+                    let mut has_content = false;
                     for k in l..=r {
                         let bf = self.word_conv_role.freq_of_word(&toks[k]);
-                        if sent_is_rare[si][k] {
-                            has_rare = true;
+                        if !sent_is_glue[si][k] && !sent_neural_op[si][k] {
+                            has_content = true;
                         }
                         if l == r {
                             if sent_is_glue[si][k] || sent_neural_op[si][k] {
@@ -1123,12 +1125,12 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                                 ok_boundary = false;
                                 break;
                             }
-                        } else if bf >= mod_cap {
+                        } else if sent_neural_op[si][k] {
                             ok_boundary = false;
                             break;
                         }
                     }
-                    if !ok_boundary || !has_rare {
+                    if !ok_boundary || !has_content {
                         continue;
                     }
                     if !(2..=6).contains(&acc_chars) {
@@ -1184,12 +1186,12 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         for sp in &recurring {
             let mut cur_sp = sp.clone();
             if let Some(tvec) = span_tokens_repr.get(sp) {
-                // Only strip leading causal-verb prefixes from `>= 5`-char multi-token spans
-                // (`trimmed >= 3` chars), so genuine 4-char domain compounds (`海拔缺氧 / 银行抽贷 / 肺部炎症`)
-                // are never over-trimmed into generic 2-char stubs!
-                if tvec.len() >= 2 && cur_sp.chars().count() >= 5 {
+                // Pure-geometric boundary sharpening on `>= 4`-char multi-token spans (`trimmed >= 2` chars):
+                // releases a leading causal operator token only when doing so strictly lifts causal bridge contrast!
+                if tvec.len() >= 2 && cur_sp.chars().count() >= 4 {
                     let trimmed_lead: String = tvec[1..].concat();
-                    if trimmed_lead.chars().count() >= 3 {
+                    let min_gain = if cur_sp.chars().count() >= 5 { 0.03 } else { 0.12 };
+                    if trimmed_lead.chars().count() >= 2 {
                         let mut gain_sum = 0.0;
                         let mut gain_cnt = 0usize;
                         for &raw in raw_sents {
@@ -1214,7 +1216,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                                 gain_cnt += 1;
                             }
                         }
-                        if gain_cnt > 0 && gain_sum / (gain_cnt as f64) > 0.03 {
+                        if gain_cnt > 0 && gain_sum / (gain_cnt as f64) > min_gain {
                             cur_sp = trimmed_lead;
                         }
                     }
@@ -1226,8 +1228,9 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         }
         recurring = refined_recurring;
 
-        // Pass 3: Discover 1-occurrence rare compound concepts (e.g. `抵押物贬值`) strictly as maximal contiguous
-        // rare-token islands (2..=6 chars, every constituent token rare `bf <= rare_freq_cap`, never exceeding 6 chars!).
+        // Pass 3: Discover 1-occurrence domain concepts (e.g. `酸雨 / 忘了合闸 / 抵押物贬值 / 企业虚增收入`)
+        // strictly as maximal non-operator islands flanked by neural operators (`!sent_neural_op`),
+        // containing >= 1 rare/domain token (2..=6 chars, zero hardcoded words!).
         let mut rare_singles: Vec<String> = Vec::new();
         for (si, toks) in sent_toks.iter().enumerate() {
             let n = toks.len();
@@ -1240,24 +1243,46 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
             }
             let mut l = 0usize;
             while l < n {
-                if !sent_is_rare[si][l] {
+                let bf_l = self.word_conv_role.freq_of_word(&toks[l]);
+                if sent_neural_op[si][l] || bf_l >= mod_cap {
                     l += 1;
                     continue;
                 }
                 let mut r = l;
                 let mut acc_chars = toks[l].chars().count();
-                while r + 1 < n && sent_is_rare[si][r + 1] && (r + 1 - l) < 5 {
+                let mut has_content = !sent_is_glue[si][l] && !sent_neural_op[si][l];
+                while r + 1 < n && !sent_neural_op[si][r + 1] && (r + 1 - l) < 5 {
                     let next_chars = toks[r + 1].chars().count();
                     if acc_chars + next_chars > 6 {
                         break;
                     }
+                    let bf_next = self.word_conv_role.freq_of_word(&toks[r + 1]);
+                    // Allow internal ultra-high-freq particle (e.g. `了` in `忘了合闸`) only if a non-operator token follows!
+                    if bf_next >= mod_cap {
+                        let has_follow_non_glue = r + 2 < n
+                            && !sent_neural_op[si][r + 2]
+                            && self.word_conv_role.freq_of_word(&toks[r + 2]) < mod_cap
+                            && acc_chars + next_chars + toks[r + 2].chars().count() <= 6;
+                        if !has_follow_non_glue {
+                            break;
+                        }
+                    }
                     acc_chars += next_chars;
+                    if !sent_is_glue[si][r + 1] && !sent_neural_op[si][r + 1] {
+                        has_content = true;
+                    }
                     r += 1;
+                }
+                // Trim any trailing ultra-high-freq particle or neural operator from the island
+                while r > l
+                    && (sent_neural_op[si][r]
+                        || self.word_conv_role.freq_of_word(&toks[r]) >= mod_cap)
+                {
+                    r -= 1;
                 }
                 let joined: String = toks[l..=r].concat();
                 let ch_len = joined.chars().count();
-                // Require genuine rare compound (`>= 3` chars) so stray 2-char verbs like `提到/放在/讨论` are excluded!
-                if (3..=6).contains(&ch_len) {
+                if has_content && (2..=6).contains(&ch_len) {
                     if let Some(p) = raw.find(joined.as_str()) {
                         let e = p + joined.len();
                         let overlaps = covered.iter().any(|&(cs, ce)| p < ce && cs < e);
