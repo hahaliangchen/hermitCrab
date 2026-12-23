@@ -301,6 +301,14 @@ impl HermitCrabV2 {
         Ok(())
     }
 
+    /// Mount a GPU-trained `HCR3` Prefix-Causal Speaking Organ inside the 512D Hippocampus.
+    pub fn load_realizer_hcr3<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), String> {
+        let Some(ref mut h5) = self.hippo_512 else {
+            return Err("挂载 HCR3 说话嘴之前必须先通过 --hippo-512 挂载 512D 海马体".to_string());
+        };
+        h5.load_realizer_hcr3(path)
+    }
+
     /// Segment a Chinese clause using the active Hippocampus (`Hippocampus512` if attached, else
     /// 64D `HippocampusV2`) open vocabulary (strips pure punctuation tokens; ZERO `jieba`!).
     pub fn segment_open_words(&self, text: &str) -> Vec<String> {
@@ -459,6 +467,231 @@ impl HermitCrabV2 {
             QaResolutionKind::AbstainedEmpty => {
                 "我目前没有查到足够可靠的事实资料或逻辑闭环证据，拒绝编造答案（∅）。你可以用 `/learn` 告诉我背景规则，或用 `/rag` 挂载相关资料库后再继续讨论。".to_string()
             }
+        }
+    }
+
+    /// **Expression Closed-Loop Verification ("思考 -> 开口 -> 海马体+推理层回听自检 -> 闭环放行/开环拦截")**:
+    ///
+    /// 1. Converts the Reasoning Layer's verified [`UnifiedQaOutcome`] into a compact symbolic
+    ///    `[答辩]` / `[常识]` prompt + exact entity & polarity expectations.
+    /// 2. Lets the Hippocampus's Prefix-Causal Speaking Organ (`ChineseRealizer512V3`) articulate it
+    ///    into fluent natural Chinese on pure CPU.
+    /// 3. **Closed-loop re-read audit**: feeds the generated text back through Hippocampus + Reasoning
+    ///    Layer rules to verify:
+    ///    - Every required entity/fact/counterexample/evidence span is preserved verbatim (blocking
+    ///      "刘邦封韩信 -> 韩世嘉封" hallucinations);
+    ///    - Negation/polarity/swap intent (`Switch` role & order) is preserved without flipping.
+    /// 4. Returns `(final_reply, audit_note)`: passes fluent neural Chinese if verified, or cleanly
+    ///    intercepts open-loop drift and falls back to grounded deterministic verbalization.
+    pub fn speak_and_verify_debate(&self, query: &str, out: &UnifiedQaOutcome) -> (String, String) {
+        let Some(ref h5) = self.hippo_512 else {
+            return (self.format_debate_response(out), "未挂载512D海马体(模板忠实直出)".to_string());
+        };
+        if h5.realizer.is_none() {
+            return (self.format_debate_response(out), "未挂载HCR3说话嘴(模板忠实直出)".to_string());
+        }
+
+        let tr = &out.trace;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ExpectedIntent {
+            PositiveDeduction,
+            ContrapositiveNeg,
+            FallacyNotNec,
+            Contradiction,
+            SwapRejected,
+            GapRecovered,
+            VerbatimFact,
+            Abstain,
+        }
+
+        let clean_q = query
+            .trim()
+            .trim_end_matches(&['？', '?', '吗', '嘛', '么', '。', '！', '!'][..])
+            .trim();
+
+        let (prompt, req_entities, intent): (String, Vec<String>, ExpectedIntent) = match out.kind {
+            QaResolutionKind::OrderConflictRejected => {
+                let fact = out
+                    .material_hits
+                    .first()
+                    .map(|h| h.verbatim_text.trim_end_matches('。').to_string())
+                    .unwrap_or_else(|| out.answer.clone());
+                let wrong = clean_q.to_string();
+                (
+                    format!("[答辩] 结论:换位冲突 | 事实:{} | 错误:{}", fact, wrong),
+                    vec![fact, wrong],
+                    ExpectedIntent::SwapRejected,
+                )
+            }
+            QaResolutionKind::LogicMultiHopVerified => {
+                let viol = tr.logic_violation.unwrap_or(1.0);
+                let compat = tr.logic_compat_vol.unwrap_or(1.0);
+                if tr.matched_concepts.len() >= 2 {
+                    let (ref ca, pa) = tr.matched_concepts[0];
+                    let (ref cb, pb) = tr.matched_concepts[tr.matched_concepts.len() - 1];
+                    if viol < 0.08 {
+                        if !pa && !pb {
+                            (
+                                format!("[答辩] 结论:成立 | 方式:逆否 | 排除:{} | 推出:没有{}", ca, cb),
+                                vec![ca.clone(), cb.clone()],
+                                ExpectedIntent::ContrapositiveNeg,
+                            )
+                        } else {
+                            (
+                                format!("[答辩] 结论:成立 | 方式:正推 | 前提:{} | 推出:{}", ca, cb),
+                                vec![ca.clone(), cb.clone()],
+                                ExpectedIntent::PositiveDeduction,
+                            )
+                        }
+                    } else if compat < 0.08 {
+                        let c1 = if pa { ca.clone() } else { format!("没有{}", ca) };
+                        let c2 = if pb { cb.clone() } else { format!("没有{}", cb) };
+                        (
+                            format!("[答辩] 结论:矛盾 | 条件1:{} | 条件2:{}", c1, c2),
+                            vec![ca.clone(), cb.clone()],
+                            ExpectedIntent::Contradiction,
+                        )
+                    } else if !tr.logic_counterexamples.is_empty() {
+                        let ce_str = tr.logic_counterexamples.join("、");
+                        let mut ents = vec![ca.clone(), cb.clone()];
+                        for ce in &tr.logic_counterexamples {
+                            ents.push(ce.clone());
+                        }
+                        (
+                            format!(
+                                "[答辩] 结论:不必然 | 观测:{} | 猜测:{} | 反例:{}",
+                                ca, cb, ce_str
+                            ),
+                            ents,
+                            ExpectedIntent::FallacyNotNec,
+                        )
+                    } else {
+                        return (
+                            self.format_debate_response(out),
+                            "相容无必推(模板直出)".to_string(),
+                        );
+                    }
+                } else {
+                    return (self.format_debate_response(out), "概念不足(模板直出)".to_string());
+                }
+            }
+            QaResolutionKind::GapRecoveredFromHippocampus => {
+                if let Some(ref rec) = out.gap_recovery {
+                    let ev = rec.verbatim_evidence.trim_end_matches('。').to_string();
+                    (
+                        format!("[答辩] 结论:回捞伏笔 | 线索:{} | 证据:{}", rec.concept_name, ev),
+                        vec![rec.concept_name.clone(), ev],
+                        ExpectedIntent::GapRecovered,
+                    )
+                } else {
+                    return (self.format_debate_response(out), "无回捞记录(模板直出)".to_string());
+                }
+            }
+            QaResolutionKind::HippocampusVerbatim => {
+                if let Some(hit) = out.material_hits.first() {
+                    let ev = hit.verbatim_text.clone();
+                    (
+                        format!("[常识]{} | 资料:{}", query.trim(), ev),
+                        vec![ev.trim_end_matches('。').to_string()],
+                        ExpectedIntent::VerbatimFact,
+                    )
+                } else {
+                    return (self.format_debate_response(out), "无原话命中(模板直出)".to_string());
+                }
+            }
+            QaResolutionKind::AbstainedEmpty => (
+                "[答辩] 结论:拒答 | 依据:无".to_string(),
+                Vec::new(),
+                ExpectedIntent::Abstain,
+            ),
+        };
+
+        let t_sp = std::time::Instant::now();
+        let spoken = match h5.speak_prompt(&prompt, 112) {
+            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => {
+                return (
+                    self.format_debate_response(out),
+                    "闭环拦截: 生成为空 -> 降级忠实表达".to_string(),
+                );
+            }
+        };
+        let speak_ms = t_sp.elapsed().as_millis();
+
+        // --- Closed-Loop Self-Check ("海马体 + 推理层回听自检") ---
+        let mut missing_ents = Vec::new();
+        for ent in &req_entities {
+            if !ent.is_empty() && !spoken.contains(ent.as_str()) {
+                missing_ents.push(ent.clone());
+            }
+        }
+
+        let reread = h5.read_sentence(&spoken);
+        let has_switch = reread
+            .token_roles
+            .iter()
+            .any(|&r| r == WordRoleClass::Switch)
+            || spoken.contains('不')
+            || spoken.contains('没')
+            || spoken.contains('未')
+            || spoken.contains("并非")
+            || spoken.contains("排除");
+
+        let polarity_ok = match intent {
+            ExpectedIntent::PositiveDeduction => {
+                !spoken.contains("不必然") && !spoken.contains("矛盾") && !spoken.contains("拒答")
+            }
+            ExpectedIntent::ContrapositiveNeg => has_switch,
+            ExpectedIntent::FallacyNotNec => {
+                has_switch
+                    && (spoken.contains("不必然")
+                        || spoken.contains("不一定")
+                        || spoken.contains("未必")
+                        || spoken.contains("不能")
+                        || spoken.contains("反例"))
+            }
+            ExpectedIntent::Contradiction => {
+                spoken.contains("矛盾") || spoken.contains("冲突") || spoken.contains("无法同时") || spoken.contains("不可能")
+            }
+            ExpectedIntent::SwapRejected => {
+                let pos_fact = req_entities.first().and_then(|e| spoken.find(e.as_str()));
+                let pos_wrong = req_entities.get(1).and_then(|e| spoken.find(e.as_str()));
+                has_switch && matches!((pos_fact, pos_wrong), (Some(pf), Some(pw)) if pf < pw)
+            }
+            ExpectedIntent::GapRecovered => true,
+            ExpectedIntent::VerbatimFact => true,
+            ExpectedIntent::Abstain => {
+                spoken.contains("没有") || spoken.contains("拒答") || spoken.contains("不能") || spoken.contains("无法")
+            }
+        };
+
+        if missing_ents.is_empty() && polarity_ok {
+            let mut final_reply = spoken;
+            if let Some(hit) = out.material_hits.first() {
+                if let Some(src) = self.rag_source_of(hit.entry_id) {
+                    if intent == ExpectedIntent::VerbatimFact {
+                        final_reply.push_str(&format!("（来源：{}）", src));
+                    }
+                }
+            }
+            let note = format!(
+                "闭环回检=PASS (实体 {}/{} | 极性/语序一致 | 说话={}ms)",
+                req_entities.len(),
+                req_entities.len(),
+                speak_ms
+            );
+            (final_reply, note)
+        } else {
+            let reason = if !missing_ents.is_empty() {
+                format!("实体丢失/窜改={:?}", missing_ents)
+            } else {
+                "极性/逻辑方向不一致".to_string()
+            };
+            let note = format!(
+                "闭环回检=拦截 ({} | 原始草稿=「{}」 | 说话={}ms -> 降级忠实表达)",
+                reason, spoken, speak_ms
+            );
+            (self.format_debate_response(out), note)
         }
     }
 

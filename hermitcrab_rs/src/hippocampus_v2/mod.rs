@@ -14,6 +14,7 @@ pub mod bootstrap_seg;
 pub mod encoder;
 pub mod episodic;
 pub mod function_gate;
+pub mod realizer;
 
 use bootstrap_seg::{is_boundary_punct, BootstrapSegConfig, UnsupervisedBootstrapper};
 use encoder::{BertHippocampusEncoder, EncoderConfig, Rng, SwapScoreOutput, D_MODEL};

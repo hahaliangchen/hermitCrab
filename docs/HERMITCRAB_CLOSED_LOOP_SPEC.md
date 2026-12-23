@@ -1457,6 +1457,24 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
 4. **海马体 512D 向量化 RAG 资料库接口与自然语言逻辑答辩表达（[bert512.rs](../hermitcrab_rs/src/hippocampus_v2/bert512.rs)、[v2/mod.rs](../hermitcrab_rs/src/v2/mod.rs)、[v2_chat.rs](../hermitcrab_rs/src/bin/v2_chat.rs)）**：
    - 严守模块责任分离：海马体 512D 新增 `ingest_rag_file`（支持 `.tsv/.tsv.gz/.jsonl/.jsonl.gz/.txt/.md` 批量 `O(N)` 入库与来源标签记录，编码器严格 `0-bit` 不动）、`v2_chat` 新增 `--rag / /rag / /recall / /debate` 命令与 `format_debate_response` 自然语言逻辑答辩组织（覆盖 3 跳正推、零样本逆否、谬误矩阵反例反驳、矛盾揭穿、换位拦截、跨段 `q_gap` 伏笔回捞、向量化 RAG 带出处召回与未知诚实拒答 `∅`）。
 
+### 第三十九轮：多海马体插槽（`HippocampusPort`）× 小学语文 4 关表达头 `ChineseRealizer512 v3`（Prefix-Causal 治嘴歪）× 说前自检闭环（2026-12-23）
+
+在 512D 海马体与 40k 纯推理层完全解耦并 `0-bit` 冻结的基础上，围绕「一脑多官（未来可热插数学/代码/视觉海马体）+ 中文海马体先过小学语文 4 关、能说顺溜人话并做自然逻辑答辩」的目标，完成以下结构落地与实测验收（全程 `0-bit` 冻结既有海马体与推理层权重，严守 `<=` 海马体词表、零硬编码停用词/同义映射）：
+
+1. **多海马体统一接口与 `.hrag` 向量化 RAG 毫秒级冷启**（[hippocampus_v2/mod.rs](../hermitcrab_rs/src/hippocampus_v2/mod.rs)、[bert512.rs](../hermitcrab_rs/src/hippocampus_v2/bert512.rs)）：
+   - 抽象出 `pub trait HippocampusPort`（`Hippocampus512` 与 `HippocampusV2` 均已实现），为后续数学/代码/视觉多海马体热插拔提供零耦合符号契约；
+   - 实现 `.hrag` 二进制预编码向量索引持久化（`save_rag_index` / `load_rag_index`）：80 条原资料编码 `6.91s` → `79.03 KB` 落盘 → **`0.00s` 瞬时冷启**且召回打分逐比特一致（`surf=0.845`）。
+2. **9 册小学语文教材清洗与「说话嘴」v2 → v3 根治实体幻觉对比**（[build_elementary_chinese_corpus.py](../scripts/build_elementary_chinese_corpus.py)、[train_hippo_chinese_realizer_v3_a100.py](../scripts/train_hippo_chinese_realizer_v3_a100.py)）：
+   - 清洗 `data/china_textbook/yw_g1_1..yw_g6_2.txt` 全部 9 册教材，按 85/15 课文级切分为 `2,441` 洁净段落与 `8,665` 洁净单句（严格 `0%` 验证泄漏）；
+   - **v2（Encoder-Decoder Cross-Attention，`26.50M` / `50.54 MB`）暴露的“嘴歪”根因**：Cross-Attention 只能看冻结 4 层 BERT 末层语义隐态而看不见原始汉字，加上 20 组固定日常答辩话题过拟合，导致逻辑层判对但嘴巴念错未见专有名词（`刘邦封韩信为齐王 → 韩世嘉封`、`伪造财报 → 报销`、`呼吸困难 → 室内突然财经消毒`，未见实体保真率 `0/14`）；
+   - **v3（Prefix-Causal `6L×512D`，去 Cross-Attention，参数反降至 `20.30M` / `38.71 MB FP16`，专用不冲突 `BOS/SEP/EOS` + 14,996 开放词表真短语随机答辩样本）**：
+     - 阶段 A（`12.59M` 字纯中文语感预热，4 轮，`241s`）：`lm_loss 4.80 → 3.44 (ppl 31.30)`；阶段 B（`83,180` 精调对，8 轮）：`sft_loss 1.75 → 0.59 (ppl 1.81)`；
+     - **小学语文 4 关 100% 未见盲考**：缩句 F1 **`65.8% → 75.2% (+9.4%)`**、扩句核心词保真率 **`84.2% → 95.0% (+10.8%)`**（`四十 不是 十四 十四 不是 四十 → 四十不是十四，十四不是四十。` 极性 100% 保真）、段落总结与闭环小作文全面通顺；
+     - **全新未见领域（金融/医疗/史记，训练 0 出现）逻辑答辩实体一字不差保真率**：从 v2 的 **`0/14 (0%)` 飙升至 `14/14 (100.0%)`**！
+3. **纯 CPU Rust KV-Cache `HCR3` 引擎 + 「思考 → 开口 → 海马体+推理层回听自检」表达闭环**（[realizer.rs](../hermitcrab_rs/src/hippocampus_v2/realizer.rs)、[v2/mod.rs](../hermitcrab_rs/src/v2/mod.rs) `speak_and_verify_debate`、[v2_chat.rs](../hermitcrab_rs/src/bin/v2_chat.rs) `--realizer / /speak`）：
+   - 纯 CPU Rust 冷加载 `chinese_realizer_512d_v3.hcr` 仅需 **`0.04–0.09s`**，生成与 A100 Python 100% 逐字一致；
+   - 每次推理层产出结构化结论后，由海马体说话嘴生成自然中文草稿，再**回送海马体 + 推理层复核核心实体保真与极性/换位开关一致**（闭环 `PASS` 才放行，开环漂移直接拦截降级为忠实表达），端到端 7 类场景（多跳正推、谬误反例反驳、零样本逆否、跨跳矛盾、跨段 `q_gap` 伏笔回捞、主宾换位拦截、未知诚实拒答）全线 **`闭环回检=PASS`**，且全器官 `0-bit` 完整性审计 `8/8 (true)`。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：

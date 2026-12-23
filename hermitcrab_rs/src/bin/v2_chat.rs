@@ -39,6 +39,7 @@ fn print_help() {
     println!("  /rag <文件路径> [上限N]   接入外部资料库(.txt/.md/.tsv/.jsonl)或秒载预编码索引(.hrag)");
     println!("  /save-rag <路径.hrag>     将当前 512D 海马体向量化 RAG 索引落盘，下次毫秒级冷启");
     println!("  /recall <查询>            直接查看 512D 海马体向量化 RAG 召回的 Top-5 原文与来源");
+    println!("  /speak <指令原文>         直接调用海马体说话嘴(如 [缩句]... / [扩句]... / [总结]... / [作文]...)");
     println!("  /debate on|off            开启/关闭自然语言逻辑答辩润色输出（默认 on）");
     println!("  /rooms                    查看当前全部已冻结 8×8 逻辑房及概念");
     println!("  /audit                    执行全器官 0-bit 物理零遗忘校验");
@@ -57,16 +58,17 @@ fn print_outcome(query: &str, engine: &HermitCrabV2, verbose_trace: bool, debate
         QaResolutionKind::HippocampusVerbatim => "海马体向量RAG召回",
         QaResolutionKind::AbstainedEmpty => "诚实拒答∅",
     };
-    let reply = if debate_mode {
-        engine.format_debate_response(&out)
+    let (reply, verify_note) = if debate_mode {
+        engine.speak_and_verify_debate(query, &out)
     } else {
-        out.answer.clone()
+        (out.answer.clone(), "原始模式".to_string())
     };
     println!("\n[{}] {}", tag, reply);
     let tr = &out.trace;
     println!(
-        "  诊断摘要: 耗时={}µs | 海马体命中={} (来源={:?}, idf={:.2}, surf={:.3}/底={:.3}) | 逻辑房={:?} | viol={:?}",
+        "  诊断摘要: 耗时={}µs | {} | 海马体命中={} (来源={:?}, idf={:.2}, surf={:.3}/底={:.3}) | 逻辑房={:?} | viol={:?}",
         tr.latency_us,
+        verify_note,
         tr.hippo_hits,
         tr.hippo_top_source,
         tr.hippo_top_idf,
@@ -144,6 +146,7 @@ fn run_cli() {
     let args: Vec<String> = env::args().collect();
     let mut load_path: Option<PathBuf> = None;
     let mut hippo_512_path: Option<PathBuf> = None;
+    let mut realizer_path: Option<PathBuf> = None;
     let mut save_path: Option<PathBuf> = None;
     let mut rag_paths: Vec<PathBuf> = Vec::new();
     let mut save_rag_path: Option<PathBuf> = None;
@@ -162,6 +165,10 @@ fn run_cli() {
             }
             "--hippo-512" if i + 1 < args.len() => {
                 hippo_512_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--realizer" if i + 1 < args.len() => {
+                realizer_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--rag" if i + 1 < args.len() => {
@@ -197,7 +204,7 @@ fn run_cli() {
                 i += 1;
             }
             "--help" | "-h" => {
-                println!("用法: v2_chat [--load <ckpt.hcv2>] [--hippo-512 <hippo_512d.hcb>] [--rag <知识库文件>]... [--rag-limit <N>] [--learn <段落>]... [--query <问题>]... [--save <out.hcv2>] [--brief] [--raw]");
+                println!("用法: v2_chat [--load <ckpt.hcv2>] [--hippo-512 <hippo_512d.hcb>] [--realizer <realizer_v3.hcr>] [--rag <知识库文件>]... [--rag-limit <N>] [--learn <段落>]... [--query <问题>]... [--save <out.hcv2>] [--brief] [--raw]");
                 return;
             }
             _ => i += 1,
@@ -251,6 +258,24 @@ fn run_cli() {
             h5.bootstrap_vocab_size(),
             h5.surface_null_floor,
             h5.verify_frozen_0bit()
+        );
+    }
+
+    if let Some(ref rp) = realizer_path {
+        let tr = Instant::now();
+        engine
+            .load_realizer_hcr3(rp)
+            .unwrap_or_else(|e| panic!("加载 HCR3 说话嘴 {} 失败: {}", rp.display(), e));
+        let rz = engine.hippo_512.as_ref().unwrap().realizer.as_ref().unwrap();
+        println!(
+            "  ★ 已挂载海马体说话嘴 HCR3 ({:.2}s) | 文件={} | {}L×{}D | vocab={} | max_len={} | 0-bit={}",
+            tr.elapsed().as_secs_f64(),
+            rp.display(),
+            rz.n_layers,
+            rz.d_model,
+            rz.vocab_size,
+            rz.max_len,
+            rz.verify_frozen_0bit()
         );
     }
 
@@ -366,6 +391,19 @@ fn run_cli() {
                         );
                     }
                 }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("/speak") {
+            let p = rest.trim();
+            if p.is_empty() {
+                println!("用法: /speak [缩句]原句 | [扩句]骨架 | [总结]段落 | [作文]提纲");
+            } else if let Some(ref h5) = engine.hippo_512 {
+                let ts = Instant::now();
+                match h5.speak_prompt(p, 128) {
+                    Some(out) => println!("[海马体说话嘴 {}ms] {}", ts.elapsed().as_millis(), out),
+                    None => println!("未挂载 --realizer <HCR3> 说话嘴。"),
+                }
+            } else {
+                println!("请先通过 --hippo-512 挂载 512D 海马体。");
             }
         } else if let Some(rest) = trimmed.strip_prefix("/debate") {
             match rest.trim() {

@@ -15,6 +15,7 @@ use crate::hippocampus_v2::episodic::{
     EpisodicOrderConflict, RealizeRequest, RealizeResult, RealizeSource, SparseEpisodicBank,
 };
 use crate::hippocampus_v2::function_gate::WordRoleClass;
+use crate::hippocampus_v2::realizer::ChineseRealizer512V3;
 use crate::hippocampus_v2::{MaterialBriefing, MaterialRecallSource, ReadOutput};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
@@ -177,6 +178,9 @@ pub struct Hippocampus512 {
     pub cut_threshold: f32,
 
     char_emb: FxHashMap<char, Vec<f32>>,
+    /// Exact integer character ID mapping matching `HCB5` file order (`id = idx + 2`; `0=PAD, 1=UNK`).
+    pub char_to_id: FxHashMap<char, usize>,
+    pub id_to_char: Vec<char>,
     layers: Vec<Layer512>,
     final_norm_w: Vec<f32>,
 
@@ -208,6 +212,8 @@ pub struct Hippocampus512 {
     entry_cues: Vec<FxHashSet<String>>,
     /// Optional Vector-RAG source labels (`entry_id -> source title / file#chunk`) for grounded citations.
     rag_sources: FxHashMap<usize, String>,
+    /// Optional pure-CPU Prefix-Causal Speaking Organ (`ChineseRealizer512V3`, `HCR3`, strictly inside Hippocampus).
+    pub realizer: Option<ChineseRealizer512V3>,
     frozen_checksum: u64,
 }
 
@@ -272,12 +278,17 @@ impl Hippocampus512 {
 
         let char_n = read_u64(&mut r)? as usize;
         let mut char_emb = FxHashMap::default();
+        let mut char_to_id = FxHashMap::default();
+        let mut id_to_char = vec!['\0'; char_n + 2];
         char_emb.reserve(char_n);
-        for _ in 0..char_n {
+        char_to_id.reserve(char_n);
+        for idx in 0..char_n {
             let cu = read_u32(&mut r)?;
             let ch = char::from_u32(cu).ok_or_else(|| format!("Invalid char code {}", cu))?;
             let emb = read_f32_vec(&mut r, d_model)?;
             char_emb.insert(ch, emb);
+            char_to_id.insert(ch, idx + 2);
+            id_to_char[idx + 2] = ch;
         }
 
         let mut layers = Vec::with_capacity(num_layers);
@@ -363,6 +374,8 @@ impl Hippocampus512 {
             seed,
             cut_threshold: 0.5,
             char_emb,
+            char_to_id,
+            id_to_char,
             layers,
             final_norm_w,
             cut_fc1,
@@ -388,6 +401,7 @@ impl Hippocampus512 {
             surface_keys: Vec::new(),
             entry_cues: Vec::new(),
             rag_sources: FxHashMap::default(),
+            realizer: None,
             frozen_checksum: 0,
         };
         h.frozen_checksum = h.compute_weights_checksum();
@@ -405,6 +419,20 @@ impl Hippocampus512 {
 
     pub fn bootstrap_vocab_size(&self) -> usize {
         self.boot.word_scores.len()
+    }
+
+    /// Mount a GPU-trained Prefix-Causal Speaking Organ (`HCR3`) inside this 512D Hippocampus.
+    /// Does NOT touch a single bit of the frozen 512D BERT encoder or Reasoning Layer.
+    pub fn load_realizer_hcr3<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
+        let model = ChineseRealizer512V3::load_hcr3(path)?;
+        self.realizer = Some(model);
+        Ok(())
+    }
+
+    /// Speak a natural Chinese sentence from a symbolic prompt using the mounted `HCR3` speaking organ.
+    pub fn speak_prompt(&self, prompt: &str, max_new_tokens: usize) -> Option<String> {
+        let rz = self.realizer.as_ref()?;
+        Some(rz.generate(prompt, &self.char_to_id, &self.id_to_char, max_new_tokens, 1.08))
     }
 
     pub fn compute_weights_checksum(&self) -> u64 {
