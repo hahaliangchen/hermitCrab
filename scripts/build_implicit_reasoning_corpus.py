@@ -37,13 +37,18 @@ EXAM_FORBID_WORDS = [
     "阿强", "配电箱", "合闸", "停电", "电表", "欠费", "短路",
     # Mirror 3 (volcano / crop / landslide)
     "火山", "火山灰", "阳光受阻", "气温骤降", "农作物", "减产", "暴雨", "山路", "塌方",
-    # Mirror 4 (6 analogy test scenarios)
+    # Mirror 4 (6 original analogy test scenarios)
     "君主", "将领", "元帅", "反叛", "老板", "经理", "财务", "卷款", "背离",
     "森林", "砍伐", "水土流失", "河道", "淤塞", "核心工厂", "原料短缺", "产线", "停摆",
     "气象台", "暴雪", "警报", "牧民", "转场", "羊群", "运维", "过载", "扩容", "宕机",
     "巡抚", "账册", "印章", "冤屈", "裁判", "录像", "犯规", "罚分",
     "农夫", "禾苗", "助长", "枯死", "家长", "代劳", "包办", "独立能力",
     "节省开支", "埋下", "缓解疼痛", "损伤肠胃", "根治病灶",
+    # Mirror 4B (4 brand-new BLIND UNSEEN-ARCHETYPE test scenarios — BOTH words & archetypes banned!)
+    "水手", "顺风", "扬帆", "滑翔", "气流", "盘旋",
+    "壁虎", "断尾", "天敌", "车队", "物资", "暴风雪",
+    "铁匠", "钢坯", "火候", "宝刀", "面包师", "塌陷", "发酵", "欧包",
+    "防波堤", "内港", "巨浪", "倾覆", "哨站", "补给营", "遇袭",
     # Mirror 5 (financial sophistry & swap)
     "虚增", "财务造假", "审计爆雷", "股价", "崩盘", "股东", "清仓", "政策收紧", "甲公司", "乙公司",
     # Existing Medical / Shiji evals
@@ -277,35 +282,135 @@ def build_implicit_analogy_triplets(char2id: Dict[str, int], seed: int = 2026122
             ("仓库大门并未上锁，导致夜里一阵风就把它吹开了。", "管理员傍晚检查仓库窗户插销，顺手把钥匙挂回值班室墙上。"),
             ("花盆底部没有留排水孔，结果浇水后积水排不出去淹了花根。", "阳台上摆着一排素雅陶瓷花盆，里面种着绿油油的多肉植物。"),
         ],
+        # 9. Single bottleneck stalling an entire flow
+        "bottleneck_stall": [
+            ("收费站只有一条通道开放，结果造成整条高速排起数公里长龙。", "司机摇下车窗递过高速通行卡，收费员微笑点头示意放行。"),
+            ("厨房仅剩一只灶眼能点火，导致大堂十几桌客人迟迟等不到菜。", "服务员端着瓷盘穿梭在餐桌之间，礼貌询问客人茶水是否续杯。"),
+            ("印刷厂装订机突然卡纸，使得全部已经印好的画册堆在车间出不去。", "工人在印刷车间核对画册色卡，把刚裁切好的封面叠放整齐。"),
+            ("诊所抽血窗口只安排一人值守，结果候诊大厅挤满焦急等待的病人。", "护士在候诊大厅整理叫号屏，提醒病人按照顺序安静就座。"),
+            ("渡口仅留一艘老旧木船摆渡，造成两岸赶集村民从清晨等到正午。", "船夫解开岸边缆绳撑起竹篙，清澈江面上飘过几只白鹭。"),
+            ("分拣中心扫码仪频繁失灵，导致数千件包裹滞留在传送带前无法发货。", "快递员把包裹按区域搬上货架，仔细核对每张运单上的条码。"),
+        ],
+        # 10. Mutual concession reaching durable settlement
+        "mutual_concession_peace": [
+            ("两户邻居各自退让半尺地界，多年争执不休的宅基纠纷终于彻底平息。", "两户邻居在宅基地旁栽下枣树，傍晚坐在门槛边聊起家常。"),
+            ("茶商主动降低三成运费而货主延长交期，双方顺利签下长期供货协议。", "茶商与货主在茶室品尝新茶，翻看今年各省茶园的采摘记录。"),
+            ("乐队主唱放宽编曲限制且鼓手调整节奏，整支团队重归默契录完新专辑。", "主唱和鼓手在录音棚调试话筒，检查琴弦音准与耳机监听音量。"),
+            ("摊主同意让利两元而顾客多买两斤，原本僵持的讨价还价立刻皆大欢喜。", "摊主在菜市场摆好新鲜番茄，顾客提着竹篮挑选饱满红润的果实。"),
+            ("甲方放宽验收周期且乙方补派两名技师，停滞半月的装修工程重新启动。", "技师在客厅墙面拉起水平线，认真测量瓷砖缝隙与踢脚线尺寸。"),
+            ("两所中学商定共享操场并错开课间，长期紧张的场地矛盾迎刃而解。", "中学生们在操场跑道上做早操，清晨阳光洒满红色塑胶草坪。"),
+        ],
+        # 11. Gradual small neglect accumulating into sudden collapse
+        "gradual_erosion_collapse": [
+            ("屋檐瓦片长年渗水无人修补，日积月累泡烂主梁终于在一夜暴雨中塌顶。", "木匠搬来竹梯靠在屋檐边，逐片擦净青瓦上的苔藓与落叶。"),
+            ("帐目每天少记几笔零星开销，半年滚雪球般累积出巨大亏空震惊全行。", "会计坐在书桌前拨动算盘，按月份把票据装订进牛皮纸档案袋。"),
+            ("绳索天天在石棱上轻微磨损，起初毫不起眼最终吊起重物时骤然崩断。", "石匠把麻绳盘成圆圈挂在墙钩，拿起凿子轻轻修整石块边缘。"),
+            ("鱼缸滤棉数月不洗悄悄滋生杂质，水质慢慢恶化直到整缸锦鲤突然翻白。", "主人站在鱼缸前撒下一小撮鱼食，观赏色彩斑斓的锦鲤游来游去。"),
+            ("轴承每天少滴几滴润滑油，磨损一点点加深终于在满载运转时彻底抱死。", "机修工擦净双手翻开保养手册，记录这台电机本月的累计工时。"),
+            ("草坪边缘杂草起初只冒出几株，放任不管两个夏天竟蔓延吞没整片花坛。", "园丁推着修剪机沿花坛慢行，空气中弥漫着青草泥土的清香。"),
+        ],
+        # 12. Wrong diagnosis / treating symptom instead of root cause
+        "misdiagnosis_worsen": [
+            ("木船漏水却只顾往外舀水不堵裂缝，忙活半天船舱照样越灌越满。", "老船工坐在船舱里整理木桨，把防水桐油均匀刷在甲板木板上。"),
+            ("屋里潮湿发霉却只靠反复粉刷白墙，未修外墙暗管结果墙皮再次大片脱落。", "油漆工调好乳胶漆拎起滚筒，沿着墙角细致涂刷洁白均匀的涂层。"),
+            ("机器异响却只把外壳螺栓越拧越紧，没换弯曲主轴反而加速零件全部磨损。", "操作工站在机床旁核对图纸，按流程检查仪表盘上的各项参数。"),
+            ("池塘藻类疯长却只靠人工打捞表面浮藻，不截断上游污水没三天又绿成一片。", "清洁员划着小舟穿过荷花池，把飘落的枯叶收进船头的竹篓里。"),
+            ("员工士气低落却只靠严厉罚款施压，不解决排班过重导致辞职人数翻倍增加。", "主管在会议室宣读下月值班表，提醒大家按时提交季度工作总结。"),
+            ("庄稼发黄却盲目狂撒化肥不查虫害，根部早被地下害虫啃空越施肥越枯萎。", "村民背着竹篓走过田埂小路，查看灌溉水渠里的水位与流速。"),
+        ],
+        # 13. Diverting resources to one side starving the other
+        "resource_diversion_neglect": [
+            ("剧组把九成经费全砸在华丽布景上，导致剧本打磨仓促上映后口碑惨淡。", "美术师在摄影棚搭建古风庭院布景，认真核对灯笼雕花与门窗配色。"),
+            ("城守抽调全部精锐奔赴东门迎敌，致使西门空虚被敌军趁夜轻松突破。", "守城士兵列队走上青砖城墙，轮班擦拭长矛并检查箭楼火把。"),
+            ("工坊把所有熟手都调去赶制高价雕件，结果常规日用器皿断货丢掉老客源。", "工匠在木桌前仔细雕刻花纹，把完工的木盒整齐摆进展示橱窗。"),
+            ("农户把全部井水引去浇灌南坡果树，致使北坡麦田干裂抽穗期大幅减收。", "农户清晨打开水泵检查胶管，沿着果园石阶察看树冠枝叶长势。"),
+            ("车厂把全部芯片优先装进新款旗舰车，导致主力畅销车型停产交期一再延误。", "质检员在装配车间核对车身编号，逐项测试车灯仪表与门锁开关。"),
+            ("报社抽走调查记者全部改写娱乐花边，结果深度专栏质量滑坡读者大量流失。", "记者坐在办公桌前翻看旧报纸，把本周采访提纲工整抄进笔记本。"),
+        ],
+        # 14. Dual-track hard multi-noun trust/proof expansions (broad everyday scenes, 0 Mirror 4 words!)
+        "hidden_truth_vindication": [
+            ("审计员逐页翻查旧合同揪出暗中篡改的日期，当众还了采购员一个公道。", "采购员抱着合同文件夹走进档案室，按照年份标签整齐摆上铁架。"),
+            ("钟表师拆开古钟机芯找到卡住齿轮的断针，当场证明了看管员并非失职。", "看管员拿着绒布擦拭古钟玻璃门，听着均匀清脆的摆锤滴答声。"),
+            ("园长查看温棚记录仪发现昨夜突然断电，立刻取消了对值夜工的严厉处分。", "值夜工沿着温棚走廊巡查温度计，顺手关好门口通风纱窗。"),
+            ("队长复盘登山轨迹确认信号盲区所致，公开撤回了对向导擅自脱队的指责。", "向导背着登山包站在山脚路牌下，向队员讲解沿途补水点位置。"),
+            ("药房掌柜复称草药核对抓药底方证实秤砣松动，当面洗清了学徒偷工的冤名。", "学徒在药房柜台后整理百子柜抽屉，把晒干的枸杞甘草分袋装好。"),
+            ("校方调看实验日志查明试剂出厂早已变质，彻底澄清了对助教操作失误的误解。", "助教穿着白大褂整理实验台玻璃瓶，把试管架冲洗干净倒扣晾干。"),
+        ],
     }
 
+    # Purely automatic uniform multi-noun surface-trap generator across ALL 14 archetypes
+    # (ZERO manual per-archetype bias dict!): samples 3 distinct 2-char content chunks from
+    # each anchor into neutral routine templates so EVERY archetype equally trains `BridgeQK64`
+    # to suppress shared concrete nouns and lock onto pure abstract relational structure!
+    hard_neutral_templates = [
+        "{n1}在旁边整理{n2}，随后又仔细查看了{n3}的摆放位置。",
+        "大家围着{n1}和{n2}轻声交流，顺便把{n3}登记到日常清单里。",
+        "清晨阳光照在{n1}身上，旁边的{n2}与{n3}都显得格外安静整洁。",
+        "{n1}按惯例巡视了一圈，顺手擦净{n2}并核对好{n3}的数量。",
+    ]
+
+    def extract_three_chunks(sent: str) -> List[str]:
+        parts = [p for p in re.split(r"[，。！？、；：]", sent) if len(p) >= 2]
+        chunks: List[str] = []
+        for p in parts:
+            for s in (p[:2], p[len(p)//2:len(p)//2+2], p[-2:]):
+                if len(s) == 2 and s not in chunks and is_safe(s, char2id):
+                    chunks.append(s)
+        return chunks
+
     triplets: List[Dict] = []
+    target_per_arch = 140
     for arch_name, items in archetypes.items():
         clean_items = [(iso, trap) for (iso, trap) in items if is_safe(iso, char2id) and is_safe(trap, char2id)]
         n = len(clean_items)
+        arch_triplets: List[Dict] = []
         for i in range(n):
             anc, trap_i = clean_items[i]
+            chunks = extract_three_chunks(anc)
+            auto_traps: List[str] = []
+            if len(chunks) >= 3:
+                for tpl in hard_neutral_templates:
+                    n1, n2, n3 = rng.sample(chunks, 3)
+                    cand = tpl.format(n1=n1, n2=n2, n3=n3)
+                    if is_safe(cand, char2id):
+                        auto_traps.append(cand)
             for j in range(n):
                 if i == j:
                     continue
                 iso_j, _ = clean_items[j]
-                # Cross-domain positive + same-domain surface trap negative!
-                triplets.append({
+                # 1. Hand-crafted same-domain surface trap
+                arch_triplets.append({
                     "archetype": arch_name,
                     "anchor": anc,
                     "pos_iso": iso_j,
                     "neg_trap": trap_i,
                 })
-                # Also add cross-archetype negative for diversity
+                # 2. Automatic 3-chunk hard routine trap (uniformly across ALL 14 archetypes!)
+                if auto_traps:
+                    arch_triplets.append({
+                        "archetype": arch_name,
+                        "anchor": anc,
+                        "pos_iso": iso_j,
+                        "neg_trap": rng.choice(auto_traps),
+                    })
+                # 3. Cross-archetype negative (keeps distinct relational archetypes cleanly separated)
                 other_arch = rng.choice([k for k in archetypes.keys() if k != arch_name])
                 other_iso = rng.choice(archetypes[other_arch])[0]
                 if is_safe(other_iso, char2id):
-                    triplets.append({
+                    arch_triplets.append({
                         "archetype": arch_name,
                         "anchor": anc,
                         "pos_iso": iso_j,
                         "neg_trap": other_iso,
                     })
+        rng.shuffle(arch_triplets)
+        # Strictly uniform per-archetype quota so NO archetype dominates or gets starved!
+        if len(arch_triplets) >= target_per_arch:
+            triplets.extend(arch_triplets[:target_per_arch])
+        else:
+            # Upsample cleanly to exact uniform quota
+            for k in range(target_per_arch):
+                triplets.append(arch_triplets[k % len(arch_triplets)])
 
     rng.shuffle(triplets)
     return triplets
@@ -343,7 +448,7 @@ def main():
         f"0% 5-Mirror leak, 0 OOV (<= {len(char2id)} Hippocampus chars)!\n"
         f"  · implicit_causal_pairs.jsonl  : {len(causal_rows)} rows "
         f"(causal={sum(1 for r in causal_rows if r['kind']=='causal')}, bg={sum(1 for r in causal_rows if r['kind']=='bg')})\n"
-        f"  · implicit_analogy_triplets.jsonl: {len(analogy_rows)} triplets across 8 cross-domain archetypes!"
+        f"  · implicit_analogy_triplets.jsonl: {len(analogy_rows)} triplets across 14 cross-domain archetypes!"
     )
 
 

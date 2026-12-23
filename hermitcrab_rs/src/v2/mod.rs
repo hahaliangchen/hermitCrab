@@ -406,6 +406,11 @@ impl HermitCrabV2 {
                                 rname, ca, cb, viol
                             )
                         }
+                    } else if out.answer.starts_with("无因果关联") {
+                        format!(
+                            "这两件事属于彼此独立的因果支路，不能由「{}」推出「{}」。在逻辑房「{}」中，二者分属不同连通支路、没有因果传导关系（违背度 viol={:.4}）。",
+                            ca, cb, rname, viol
+                        )
                     } else if compat < 0.08 {
                         let sa = if pa { format!("存在「{}」", ca) } else { format!("不存在「{}」", ca) };
                         let sb = if pb { format!("存在「{}」", cb) } else { format!("不存在「{}」", cb) };
@@ -543,6 +548,11 @@ impl HermitCrabV2 {
                                 ExpectedIntent::PositiveDeduction,
                             )
                         }
+                    } else if out.answer.starts_with("无因果关联") {
+                        return (
+                            self.format_debate_response(out),
+                            "独立支路隔离(忠实直出)".to_string(),
+                        );
                     } else if compat < 0.08 {
                         let c1 = if pa { ca.clone() } else { format!("没有{}", ca) };
                         let c2 = if pb { cb.clone() } else { format!("没有{}", cb) };
@@ -1536,9 +1546,18 @@ impl HermitCrabV2 {
                         format!("¬{}", c)
                     }
                 };
+                let same_comp = room.in_same_component(ca, cb);
                 let verdict = if viol < 0.08 {
                     format!(
                         "成立：{} ⇒ {}（逻辑房「{}」，viol={:.4}）",
+                        lbl(ca, pa),
+                        lbl(cb, pb),
+                        rname,
+                        viol
+                    )
+                } else if !same_comp {
+                    format!(
+                        "无因果关联（独立支路）：{} 与 {} 互不连通，无推导关系（逻辑房「{}」，viol={:.4}）",
                         lbl(ca, pa),
                         lbl(cb, pb),
                         rname,

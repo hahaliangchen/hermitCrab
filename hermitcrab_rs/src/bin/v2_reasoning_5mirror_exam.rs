@@ -398,6 +398,61 @@ fn run_exam() {
             );
         }
         println!("  => 照妖镜 4 得分: 冻结桥 {}/{} (对照原词向量 {}/{})", br_ok, analogies.len(), raw_ok, analogies.len());
+
+        // Extra Anti-Cheating Blind Check (Mirror 4B): 4 BRAND-NEW UNSEEN ARCHETYPES
+        // (ZERO word overlap AND ZERO archetype overlap with ANY training data!)
+        println!("\n[照妖镜 4B · 防作弊加试：完全未见抽象原型盲考（4 道新原型，0 词重合 + 0 原型重合）]");
+        let blind_analogies = [
+            (
+                "4g. 借力打力(未见原型)",
+                "水手借助顺风扬帆省力渡过海峡。",
+                "滑翔员乘上升气流盘旋飞越山谷。",
+                "水手在码头修补风帆并检查海图。",
+            ),
+            (
+                "4h. 丢卒保车(未见原型)",
+                "壁虎危急时断尾摆脱天敌保住性命。",
+                "车队遇险丢弃沉重物资轻装冲出暴风雪。",
+                "壁虎趴在暖石上晒太阳观察四周动静。",
+            ),
+            (
+                "4i. 久病成医(未见原型)",
+                "铁匠屡次锻裂钢坯后摸清火候炼出宝刀。",
+                "面包师多次塌陷后掌握发酵温度烤出松软欧包。",
+                "铁匠擦亮钢坯摆在炉旁仔细清点工具。",
+            ),
+            (
+                "4j. 唇亡齿寒(未见原型)",
+                "外围防波堤被冲毁后内港渔船接连遭巨浪倾覆。",
+                "前沿哨站失守导致后方补给营直接暴露遇袭。",
+                "渔民在防波堤旁停靠渔船整理缆绳与浮标。",
+            ),
+        ];
+        let mut blind_raw_ok = 0usize;
+        let mut blind_br_ok = 0usize;
+        for (name, anc, iso, trap) in &blind_analogies {
+            let (ha, ba) = encode_reasoning_structure(&eng, anc);
+            let (hi, bi) = encode_reasoning_structure(&eng, iso);
+            let (ht, bt) = encode_reasoning_structure(&eng, trap);
+            let r_iso = cosine64(&ha, &hi);
+            let r_trap = cosine64(&ha, &ht);
+            let b_iso = cosine64(&ba, &bi);
+            let b_trap = cosine64(&ba, &bt);
+            if r_iso > r_trap { blind_raw_ok += 1; }
+            let ok = b_iso > b_trap;
+            if ok { blind_br_ok += 1; }
+            println!(
+                "  [{}] {} | 冻结桥(同构={:+.3} vs 表面词陷阱={:+.3}, Δ={:+.3}) | 原词向量({:+.3} vs {:+.3})",
+                if ok { "PASS" } else { "FAIL" },
+                name,
+                b_iso,
+                b_trap,
+                b_iso - b_trap,
+                r_iso,
+                r_trap
+            );
+        }
+        println!("  => 照妖镜 4B (完全未见新原型防作弊加试): 冻结桥 {}/{} (对照原词向量 {}/{})", blind_br_ok, blind_analogies.len(), blind_raw_ok, blind_analogies.len());
     }
 
     // =========================================================================

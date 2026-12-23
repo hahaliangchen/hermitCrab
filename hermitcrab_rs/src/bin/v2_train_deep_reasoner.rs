@@ -20,6 +20,7 @@ use hermitcrab_rs::v2::bridge_qk::{BridgeQKGrad, DecoupledBridgeQK64, QKPassCach
 use hermitcrab_rs::v2::math64::{cos64, dot64, smooth_unit64, smooth_unit64_bwd, Vec64, D};
 use hermitcrab_rs::v2::projector_logic::{convert_clause_hybrid_v2, segment_preserving_spans};
 use hermitcrab_rs::v2::V2FormalCheckpoint;
+use rayon::prelude::*;
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -523,74 +524,79 @@ fn main() {
         raw_op_indices: Vec<usize>,
         raw_concept_indices: Vec<usize>,
     }
-    let mut enc_causal: Vec<EncCausal> = Vec::with_capacity(causal_rows.len());
-    for row in &causal_rows {
-        let (toks, pos) = segment_preserving_spans(&row.text, &[&row.src, &row.dst], &seg_fn);
-        let (Some(si), Some(di)) = (pos[0], pos[1]) else {
-            continue;
-        };
-        if si == di || toks.len() < 3 {
-            continue;
-        }
-        let ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &toks);
+    let enc_causal: Vec<EncCausal> = causal_rows
+        .par_iter()
+        .filter_map(|row| {
+            let (toks, pos) = segment_preserving_spans(&row.text, &[&row.src, &row.dst], &seg_fn);
+            let (Some(si), Some(di)) = (pos[0], pos[1]) else {
+                return None;
+            };
+            if si == di || toks.len() < 3 {
+                return None;
+            }
+            let ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &toks);
 
-        // Raw un-glued segmentation for token operator vs concept contrast (ALL sub-tokens of src/dst!)
-        let raw_toks = seg_fn(&row.text);
-        let (Some(src_s), Some(dst_s)) = (row.text.find(&row.src), row.text.find(&row.dst)) else {
-            continue;
-        };
-        let src_e = src_s + row.src.len();
-        let dst_e = dst_s + row.dst.len();
-        let mid_lo = src_e.min(dst_e);
-        let mid_hi = src_s.max(dst_s);
-        let mut raw_op_indices = Vec::new();
-        let mut raw_concept_indices = Vec::new();
-        let mut cursor = 0usize;
-        for (ti, tk) in raw_toks.iter().enumerate() {
-            if let Some(rel) = row.text[cursor..].find(tk.as_str()) {
-                let ts = cursor + rel;
-                let te = ts + tk.len();
-                cursor = te;
-                let in_src = ts < src_e && src_s < te;
-                let in_dst = ts < dst_e && dst_s < te;
-                if in_src || in_dst {
-                    raw_concept_indices.push(ti);
-                } else if ts >= mid_lo && te <= mid_hi {
-                    raw_op_indices.push(ti);
+            let raw_toks = seg_fn(&row.text);
+            let (Some(src_s), Some(dst_s)) = (row.text.find(&row.src), row.text.find(&row.dst)) else {
+                return None;
+            };
+            let src_e = src_s + row.src.len();
+            let dst_e = dst_s + row.dst.len();
+            let mid_lo = src_e.min(dst_e);
+            let mid_hi = src_s.max(dst_s);
+            let mut raw_op_indices = Vec::new();
+            let mut raw_concept_indices = Vec::new();
+            let mut cursor = 0usize;
+            for (ti, tk) in raw_toks.iter().enumerate() {
+                if let Some(rel) = row.text[cursor..].find(tk.as_str()) {
+                    let ts = cursor + rel;
+                    let te = ts + tk.len();
+                    cursor = te;
+                    let in_src = ts < src_e && src_s < te;
+                    let in_dst = ts < dst_e && dst_s < te;
+                    if in_src || in_dst {
+                        raw_concept_indices.push(ti);
+                    } else if ts >= mid_lo && te <= mid_hi {
+                        raw_op_indices.push(ti);
+                    }
                 }
             }
-        }
-        if raw_op_indices.is_empty() || raw_concept_indices.is_empty() {
-            continue;
-        }
-        let raw_ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &raw_toks);
+            if raw_op_indices.is_empty() || raw_concept_indices.is_empty() {
+                return None;
+            }
+            let raw_ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &raw_toks);
 
-        enc_causal.push(EncCausal {
-            is_causal: row.kind == "causal",
-            ys,
-            src_i: si,
-            dst_i: di,
-            raw_ys,
-            raw_op_indices,
-            raw_concept_indices,
-        });
-    }
+            Some(EncCausal {
+                is_causal: row.kind == "causal",
+                ys,
+                src_i: si,
+                dst_i: di,
+                raw_ys,
+                raw_op_indices,
+                raw_concept_indices,
+            })
+        })
+        .collect();
 
-    // Pre-tokenize all cross-domain analogy triplets
+    // Pre-tokenize all cross-domain analogy triplets in parallel!
     struct EncAnalogy {
         ys_a: Vec<Vec64>,
         ys_p: Vec<Vec64>,
         ys_n: Vec<Vec64>,
     }
-    let mut enc_analogy: Vec<EncAnalogy> = Vec::with_capacity(analogy_rows.len());
-    for row in &analogy_rows {
-        let ya = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.anchor));
-        let yp = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.pos_iso));
-        let yn = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.neg_trap));
-        if ya.len() >= 3 && yp.len() >= 3 && yn.len() >= 3 {
-            enc_analogy.push(EncAnalogy { ys_a: ya, ys_p: yp, ys_n: yn });
-        }
-    }
+    let enc_analogy: Vec<EncAnalogy> = analogy_rows
+        .par_iter()
+        .filter_map(|row| {
+            let ya = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.anchor));
+            let yp = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.pos_iso));
+            let yn = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.neg_trap));
+            if ya.len() >= 3 && yp.len() >= 3 && yn.len() >= 3 {
+                Some(EncAnalogy { ys_a: ya, ys_p: yp, ys_n: yn })
+            } else {
+                None
+            }
+        })
+        .collect();
     println!(
         "  预处理完成 ({:.1}s): enc_causal={} | enc_analogy={}",
         t0.elapsed().as_secs_f64(),
@@ -607,9 +613,9 @@ fn main() {
     // STAGE 1: Deep Joint Training of `BridgeQK64` (10 epochs: Causal + Operator + Analogy!)
     // =========================================================================
     let mut rng = Rng64::new(20261223);
-    let epochs = 10usize;
+    let epochs = 12usize;
     let batch_c = 24usize;
-    let batch_a = 12usize;
+    let batch_a = 24usize;
     println!("\n  [阶段 1/3 · 深训 BridgeQK64（隐性因果方向 + 隐性算子边界 + 零词重叠结构类比，{} 轮）]", epochs);
 
     let mut c_ord: Vec<usize> = (0..enc_causal.len()).collect();
@@ -714,7 +720,7 @@ fn main() {
                 let idx = a_ord[(st * batch_a + k) % a_ord.len()];
                 let tr = &enc_analogy[idx];
                 let (la, ok) = step_analogy_triplet_bridge(
-                    &br, &tr.ys_a, &tr.ys_p, &tr.ys_n, 0.48, 2.4 * inv_ba, &mut grad,
+                    &br, &tr.ys_a, &tr.ys_p, &tr.ys_n, 0.52, 2.8 * inv_ba, &mut grad,
                 );
                 l_ana_sum += la;
                 if ok { ana_ok += 1; }

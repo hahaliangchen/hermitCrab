@@ -221,6 +221,43 @@ impl ProjectorLogicRoom {
         self.frozen_ck
     }
 
+    /// Check whether two concepts lie in the same undirected connected component of `self.edges`.
+    /// Distinguishes genuine same-component logical contradiction (`A ∧ ¬B`) from two orthogonal
+    /// independent causal branches housed in the same room (e.g. `火山喷发→…` vs `连日暴雨→山路塌方`).
+    pub fn in_same_component(&self, a: &str, b: &str) -> bool {
+        let (Some(&ia), Some(&ib)) = (self.id_map.get(a), self.id_map.get(b)) else {
+            return false;
+        };
+        if ia == ib {
+            return true;
+        }
+        let n = self.concepts.len();
+        let mut visited = vec![false; n];
+        let mut stack = vec![ia];
+        visited[ia] = true;
+        while let Some(u) = stack.pop() {
+            for &(x, y) in &self.edges {
+                let next = if x == u {
+                    Some(y)
+                } else if y == u {
+                    Some(x)
+                } else {
+                    None
+                };
+                if let Some(v) = next {
+                    if v == ib {
+                        return true;
+                    }
+                    if !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn from_persisted(
         concepts: Vec<String>,
         b_mats: Vec<Mat8>,
