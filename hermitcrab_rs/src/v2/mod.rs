@@ -45,7 +45,10 @@ pub use crate::hippocampus_v2::{
     bert512::Hippocampus512,
     episodic::{EpisodicOrderConflict, RealizeRequest, RealizeResult, RealizeSource},
     function_gate::WordRoleClass,
-    HippocampusV2, HippocampusV2Config, MaterialBriefing, MaterialRecallSource, ReadOutput,
+    math_hippo::{MathHippocampus512, MathSolveOutcome},
+    math_kernel::{audit_math_numbers_in_chinese, audit_math_numbers_strict},
+    HippocampusPort, HippocampusV2, HippocampusV2Config, MaterialBriefing, MaterialRecallSource,
+    ReadOutput,
 };
 pub use causal_engine::{DualTrackNarrativeTracker, TwoLayerCausalEngine};
 pub use clamped_relay::{
@@ -181,6 +184,10 @@ pub struct HermitCrabV2 {
     /// Optional GPU-trained 512D × 4-Layer Standard Transformer Hippocampus (`HCB5`, `0-bit` frozen).
     /// When attached, takes priority over the lightweight 64D `hippo_bert` for all read/recall/seg ops.
     pub hippo_512: Option<Hippocampus512>,
+    /// Optional independent Elementary Math Hippocampus #2 (`HippocampusPort`, `0-bit` frozen):
+    /// performs multi-step tool-calling (`math_kernel.rs`) & Grade 1-6 math concept recall,
+    /// then hands verified step outlines across the Symbolic Bus to Chinese Hippocampus #1!
+    pub math_hippo: Option<MathHippocampus512>,
     pub converter: WholeSentenceConverter,
     pub char_converter: WholeSentenceConverter,
     pub outer_pool: OuterBlockPool,
@@ -206,6 +213,7 @@ impl HermitCrabV2 {
             hippo: Hippocampus::new(),
             hippo_bert: HippocampusV2::new(hb_cfg),
             hippo_512: None,
+            math_hippo: None,
             converter: WholeSentenceConverter::new(seed),
             char_converter: WholeSentenceConverter::new(seed.wrapping_add(1)),
             outer_pool: OuterBlockPool::new(0.22, 0.95, 0.25, seed + 1000),
@@ -848,6 +856,179 @@ impl HermitCrabV2 {
     ///    - Writing / retelling request -> Reasoning Layer chronological auto-outline + `compose_essay_closed_loop`;
     ///    - Specific detail question (including same-entity unanswerable traps!) -> `[阅读问答]` grounded QA + hard abstention!
     /// 4. **Zero verified support**: honest abstention (`∅`).
+    /// Attach independent Elementary Math Hippocampus #2 (`HCR3` + Grade 1-6 textbook knowledge bank)
+    /// via the `HippocampusPort` socket — strictly `0-bit` isolated from Chinese Hippocampus #1 & Reasoning Layer!
+    pub fn load_math_hippo_hcr3<P: AsRef<std::path::Path>>(
+        &mut self,
+        hcr_path: P,
+        kb_jsonl: Option<&std::path::Path>,
+    ) -> Result<usize, String> {
+        let h5 = self
+            .hippo_512
+            .as_ref()
+            .ok_or_else(|| "请先加载 512D 中文海马体底座 (HCB5) 以共享只读字表".to_string())?;
+        let mut mh = MathHippocampus512::load(
+            hcr_path,
+            h5.char_to_id.clone(),
+            h5.id_to_char.clone(),
+        )?;
+        let kb_cnt = if let Some(kp) = kb_jsonl {
+            mh.load_knowledge_jsonl(kp)?
+        } else {
+            0
+        };
+        self.math_hippo = Some(mh);
+        Ok(kb_cnt)
+    }
+
+    /// **Dual-Hippocampus Symbolic Bus (`海马体#2 数学精确求解/定理 ↔ 冻结海马体#1 语文流畅转述 + 数字闭环回检`)**:
+    /// Handles BOTH:
+    /// - **Path M1 (Math Concept Explanation)**: Math Hippocampus #2 recalls the Grade 1-6 textbook law
+    ///   + runs a deterministic live worked demo via `math_kernel`, then hands the verified outline to
+    ///   FROZEN Chinese Hippocampus #1 (`v4.6`) to explain in fluent elementary-friendly Chinese!
+    /// - **Path M2 (Multi-Step Problem Solving)**: Math Hippocampus #2 runs interactive `[CALL:...]` ->
+    ///   Rust `math_kernel` -> `[RET:...]` -> `[CALL:check(...)]`, then hands verified step beats to
+    ///   FROZEN Chinese Hippocampus #1 (`v4.6`) for natural narration + strict numerical self-audit!
+    pub fn solve_and_narrate_math_dual_hippo(
+        &self,
+        query: &str,
+    ) -> Option<(&'static str, String, String, Option<MathSolveOutcome>)> {
+        let mh = self.math_hippo.as_ref()?;
+        let h5 = self.hippo_512.as_ref()?;
+        let trimmed = query.trim();
+
+        // Path M1: Math Concept / Formula Explanation -> Textbook Recall + Live Demo + Chinese Hippocampus #1 Narration!
+        if MathHippocampus512::is_math_concept_explanation_query(trimmed) {
+            let hits = mh.recall_math_concepts(trimmed, 2);
+            if let Some((_, _, src, rule_txt)) = hits.first() {
+                let mut beats: Vec<String> = Vec::new();
+                beats.push(rule_txt.trim_end_matches('。').to_string());
+                let mut req_nums: Vec<String> = Vec::new();
+                if let Some((demo_beat, nums)) = mh.live_concept_demo(trimmed, rule_txt) {
+                    beats.push(demo_beat);
+                    req_nums.extend(nums);
+                } else if let Some((_, _, _, extra_txt)) = hits.get(1) {
+                    beats.push(extra_txt.trim_end_matches('。').to_string());
+                }
+                // Pick grounded concept theme from query
+                let theme = src
+                    .rsplit('·')
+                    .next()
+                    .unwrap_or("小学数学概念")
+                    .to_string();
+                let (essay, audit_essay) = self.compose_essay_closed_loop(&theme, &beats);
+                let (num_ok, miss_nums) = audit_math_numbers_in_chinese(&essay, &req_nums);
+                if num_ok && !essay.trim().is_empty() {
+                    let note = format!(
+                        "双海马体协同(数学教材「{}」+现算验真 -> 语文海马体v4.6讲解 | 数字保真=PASS | {})",
+                        src, audit_essay
+                    );
+                    return Some(("双海马体·语文讲数学", essay, note, None));
+                } else {
+                    let fallback = format!("{}。", beats.join("。"));
+                    let note = format!(
+                        "双海马体协同(语文草稿漏数字{:?} -> 降级忠实讲解 | 来源={})",
+                        miss_nums, src
+                    );
+                    return Some(("双海马体·语文讲数学", fallback, note, None));
+                }
+            }
+        }
+
+        // Path M2: Interactive Multi-Step Tool-Calling Math Problem Solving + Chinese Narration + Numerical Audit!
+        let sol = mh.solve_math_problem(trimmed);
+        if sol.missing_condition {
+            let note = format!(
+                "数学海马体缺条件拒答∅ (耗时={}ms | 工具调用={}次)",
+                sol.latency_ms,
+                sol.tool_calls.len()
+            );
+            return Some((
+                "数学海马体·缺条件拒答∅",
+                sol.final_conclusion.clone(),
+                note,
+                Some(sol),
+            ));
+        }
+
+        let check_tag = match sol.verified_check {
+            Some(true) => "验算=PASS",
+            Some(false) => "验算=FAIL(已捕捉错算)",
+            None => "精确工具执行=OK",
+        };
+
+        // Hand verified step beats across the Symbolic Bus to FROZEN Chinese Hippocampus #1 (`v4.6`)!
+        // Uses strict **bidirectional** numerical audit (ZERO missing numbers AND ZERO hallucinated numbers!)
+        // so Chinese Hippocampus #1 narrates fluently ONLY when 100% mathematically faithful!
+        let allowed_ctx = format!("{} {}", trimmed, sol.raw_trace);
+        let faithful_steps = if sol.step_beats.is_empty() {
+            sol.final_conclusion.clone()
+        } else {
+            format!("{}。", sol.step_beats.join("；"))
+        };
+        let is_err_check_q =
+            trimmed.contains("对吗") || trimmed.contains("对不对") || trimmed.contains("判断对错");
+        if sol.verified_check == Some(false) && !is_err_check_q {
+            let warn_reply = format!("{}（注：数学海马体反算验真未通过，请复核列式）", faithful_steps);
+            let note = format!(
+                "数学海马体反算预警=FAIL ({}次工具调用 | 耗时={}ms)",
+                sol.tool_calls.len(),
+                sol.latency_ms
+            );
+            return Some(("数学海马体·验算预警", warn_reply, note, Some(sol)));
+        }
+
+        let mut spoken_opt: Option<(String, String)> = None;
+        if h5.realizer.is_some() && sol.step_beats.len() >= 2 {
+            let prompt = format!(
+                "[提纲成文] 主题:算题步骤 | 提纲:{}",
+                sol.step_beats.join(" → ")
+            );
+            if let Some(draft) = h5.speak_prompt_guarded(&prompt, 150, 1.05, 8) {
+                let (num_ok, miss, hallu) =
+                    audit_math_numbers_strict(&draft, &sol.critical_numbers, &allowed_ctx);
+                let has_drift = draft.contains("方法论")
+                    || draft.contains("连锁因果")
+                    || draft.contains("随机化学")
+                    || draft.contains("真理")
+                    || draft.contains("平方公里");
+                if num_ok && !has_drift && !draft.trim().is_empty() {
+                    let note = format!(
+                        "双海马体闭环=PASS (数学海马体{}次工具调用, {} | 语文海马体v4.6自然转述, 双向数字审计{}/{}保真·0幻觉数 | 数学{}ms)",
+                        sol.tool_calls.len(),
+                        check_tag,
+                        sol.critical_numbers.len(),
+                        sol.critical_numbers.len(),
+                        sol.latency_ms
+                    );
+                    spoken_opt = Some((draft, note));
+                } else {
+                    let note = format!(
+                        "双海马体闭环=拦截保真 (数学海马体{}次工具调用, {} | 语文草稿漏={:?}/编造={:?} -> 降级忠实步进 | 数学{}ms)",
+                        sol.tool_calls.len(),
+                        check_tag,
+                        miss,
+                        hallu,
+                        sol.latency_ms
+                    );
+                    spoken_opt = Some((faithful_steps.clone(), note));
+                }
+            }
+        }
+
+        let (reply, note) = spoken_opt.unwrap_or_else(|| {
+            let note = format!(
+                "数学海马体精确求解 ({}次工具调用, {} | 耗时={}ms)",
+                sol.tool_calls.len(),
+                check_tag,
+                sol.latency_ms
+            );
+            (faithful_steps, note)
+        });
+
+        Some(("双海马体·数学求解+语文讲解", reply, note, Some(sol)))
+    }
+
     pub fn plan_and_speak_unified(
         &self,
         query: &str,
@@ -870,6 +1051,39 @@ impl HermitCrabV2 {
                 return ("q_gap反向伏笔回捞", reply, note);
             }
             _ => {}
+        }
+
+        // 1.5 Dual-Hippocampus Symbolic Bus: route elementary math problems & math concept explanations
+        //     to Math Hippocampus #2 (exact Rust math_kernel) -> narrate via FROZEN Chinese Hippocampus #1!
+        if self.math_hippo.is_some()
+            && out.kind == QaResolutionKind::AbstainedEmpty
+            && MathHippocampus512::is_math_query(trimmed)
+        {
+            if let Some((tag, reply, note, _)) = self.solve_and_narrate_math_dual_hippo(trimmed) {
+                return (tag, reply, note);
+            }
+        }
+        // Also allow explicit math expressions / math concept explanations even if a partial surface RAG hit existed
+        if self.math_hippo.is_some()
+            && (MathHippocampus512::is_math_concept_explanation_query(trimmed)
+                || (MathHippocampus512::is_math_query(trimmed)
+                    && (trimmed.contains('=')
+                        || trimmed.contains('×')
+                        || trimmed.contains('÷')
+                        || trimmed.contains("解方程")
+                        || trimmed.contains("脱式计算")
+                        || trimmed.contains("分数计算")
+                        || trimmed.contains("单位换算")
+                        || trimmed.contains("一共花了")
+                        || trimmed.contains("够不够")
+                        || trimmed.contains("还剩多少")
+                        || trimmed.contains("鸡和兔")
+                        || trimmed.contains("相向")
+                        || trimmed.contains("合作需要"))))
+        {
+            if let Some((tag, reply, note, _)) = self.solve_and_narrate_math_dual_hippo(trimmed) {
+                return (tag, reply, note);
+            }
         }
 
         let Some(ref h5) = self.hippo_512 else {
@@ -1964,16 +2178,24 @@ impl HermitCrabV2 {
                 .map(|h| h.verify_frozen_0bit())
                 .unwrap_or(false),
         );
+        let mh_frozen = usize::from(self.math_hippo.is_some());
+        let mh_ok = usize::from(
+            self.math_hippo
+                .as_ref()
+                .map(|m| m.verify_frozen_0bit())
+                .unwrap_or(false),
+        );
         (
             conv_ok
                 && hb_surf_ok == hb_surf_frozen
                 && h5_ok == h5_frozen
+                && mh_ok == mh_frozen
                 && relay_ok == relay_frozen
                 && blocks_ok == blocks_frozen
                 && shells_ok == shells_frozen
                 && rooms_ok == rooms_frozen,
-            blocks_ok + shells_ok + rooms_ok + relay_ok + hb_surf_ok + h5_ok,
-            blocks_frozen + shells_frozen + rooms_frozen + relay_frozen + hb_surf_frozen + h5_frozen,
+            blocks_ok + shells_ok + rooms_ok + relay_ok + hb_surf_ok + h5_ok + mh_ok,
+            blocks_frozen + shells_frozen + rooms_frozen + relay_frozen + hb_surf_frozen + h5_frozen + mh_frozen,
         )
     }
 }

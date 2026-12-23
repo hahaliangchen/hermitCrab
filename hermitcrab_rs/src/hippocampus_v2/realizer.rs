@@ -482,4 +482,152 @@ impl ChineseRealizer512V3 {
         }
         out
     }
+
+    /// Interactive multi-step tool-calling KV-cached decoding for **Math Hippocampus #2**:
+    /// Whenever the neural planner finishes emitting `[CALL:...]` at `]`, immediately executes
+    /// the deterministic Rust `math_kernel::exec_math_call(...)`, injects `[RET:<exact_value>]`
+    /// directly into the incremental KV-cache, and continues generating the next step until `<EOS>`.
+    /// Returns `(full_trace, executed_tool_calls)`.
+    pub fn generate_interactive_math(
+        &self,
+        prompt: &str,
+        char_to_id: &FxHashMap<char, usize>,
+        id_to_char: &[char],
+        max_new_tokens: usize,
+        max_tool_calls: usize,
+    ) -> (String, Vec<crate::hippocampus_v2::math_kernel::MathCallResult>) {
+        use crate::hippocampus_v2::math_kernel::{exec_math_call, MathCallResult};
+
+        let d = self.d_model;
+        let max_prefix = self.max_len.saturating_sub(max_new_tokens + 2);
+        let mut prefix: Vec<usize> = Vec::with_capacity(prompt.chars().count().min(max_prefix) + 2);
+        prefix.push(self.bos_id);
+        for ch in prompt.chars().take(max_prefix) {
+            prefix.push(*char_to_id.get(&ch).unwrap_or(&1));
+        }
+        prefix.push(self.sep_id);
+
+        let mut k_cache: Vec<Vec<Vec<f32>>> = (0..self.n_layers)
+            .map(|_| Vec::with_capacity(self.max_len))
+            .collect();
+        let mut v_cache: Vec<Vec<Vec<f32>>> = (0..self.n_layers)
+            .map(|_| Vec::with_capacity(self.max_len))
+            .collect();
+
+        let mut x = vec![0.0f32; d];
+        let mut h = vec![0.0f32; d];
+        let mut q = vec![0.0f32; d];
+        let mut attn_out = vec![0.0f32; d];
+        let mut proj_out = vec![0.0f32; d];
+        let mut ffn_mid = vec![0.0f32; self.ffn_dim];
+        let mut logits = vec![0.0f32; self.vocab_size];
+
+        let mut pos = 0usize;
+        for &tid in &prefix {
+            self.step_token(
+                tid,
+                pos,
+                &mut k_cache,
+                &mut v_cache,
+                &mut x,
+                &mut h,
+                &mut q,
+                &mut attn_out,
+                &mut proj_out,
+                &mut ffn_mid,
+            );
+            pos += 1;
+        }
+
+        let mut out = String::with_capacity(max_new_tokens * 3);
+        let mut calls: Vec<MathCallResult> = Vec::new();
+        let mut step_cnt = 0usize;
+
+        while step_cnt < max_new_tokens && pos < self.max_len {
+            rmsnorm_f32(&x, &self.final_norm_w, &mut h);
+            matvec_f32(&self.tok_emb, None, &h, &mut logits);
+
+            logits[0] = f32::NEG_INFINITY;
+            logits[1] = f32::NEG_INFINITY;
+            logits[self.bos_id] = f32::NEG_INFINITY;
+            logits[self.sep_id] = f32::NEG_INFINITY;
+
+            let mut best_id = self.eos_id;
+            let mut best_val = f32::NEG_INFINITY;
+            for (vid, &val) in logits.iter().enumerate() {
+                if val > best_val {
+                    best_val = val;
+                    best_id = vid;
+                }
+            }
+            if best_id == self.eos_id {
+                break;
+            }
+            self.step_token(
+                best_id,
+                pos,
+                &mut k_cache,
+                &mut v_cache,
+                &mut x,
+                &mut h,
+                &mut q,
+                &mut attn_out,
+                &mut proj_out,
+                &mut ffn_mid,
+            );
+            pos += 1;
+            step_cnt += 1;
+
+            let ch = id_to_char.get(best_id).copied().unwrap_or('\0');
+            if ch != '\0' {
+                out.push(ch);
+            }
+
+            // Intercept `[CALL:...]` the instant `]` closes -> execute deterministic Rust math_kernel!
+            if ch == ']' && calls.len() < max_tool_calls {
+                if let Some(call_idx) = out.rfind("[CALL:") {
+                    let body_slice = &out[call_idx + 6..out.len() - 1];
+                    if !body_slice.contains(']') {
+                        let inject = match exec_math_call(body_slice) {
+                            Ok(res) => {
+                                let ret_tag = if let Some(chk) = res.passed_check {
+                                    if chk {
+                                        "[RET:PASS]".to_string()
+                                    } else {
+                                        "[RET:FAIL]".to_string()
+                                    }
+                                } else {
+                                    format!("[RET:{}]", res.value_str)
+                                };
+                                calls.push(res);
+                                ret_tag
+                            }
+                            Err(_) => "[RET:ERR]".to_string(),
+                        };
+                        for ich in inject.chars() {
+                            if pos >= self.max_len {
+                                break;
+                            }
+                            let tid = *char_to_id.get(&ich).unwrap_or(&1);
+                            self.step_token(
+                                tid,
+                                pos,
+                                &mut k_cache,
+                                &mut v_cache,
+                                &mut x,
+                                &mut h,
+                                &mut q,
+                                &mut attn_out,
+                                &mut proj_out,
+                                &mut ffn_mid,
+                            );
+                            pos += 1;
+                            out.push(ich);
+                        }
+                    }
+                }
+            }
+        }
+        (out, calls)
+    }
 }

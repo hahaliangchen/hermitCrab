@@ -5,7 +5,7 @@
 //! per-organ diagnostic traces, inspect `0-bit` integrity (`/audit`), list grown `8×8` logic rooms
 //! (`/rooms`), and atomically save incremental memories to a new `HCV2 v2` checkpoint (`/save`).
 
-use hermitcrab_rs::v2::{HermitCrabV2, QaResolutionKind, V2FormalCheckpoint};
+use hermitcrab_rs::v2::{HermitCrabV2, HippocampusPort, QaResolutionKind, V2FormalCheckpoint};
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -152,6 +152,8 @@ fn run_cli() {
     let mut load_path: Option<PathBuf> = None;
     let mut hippo_512_path: Option<PathBuf> = None;
     let mut realizer_path: Option<PathBuf> = None;
+    let mut math_hippo_path: Option<PathBuf> = None;
+    let mut math_kb_path: Option<PathBuf> = None;
     let mut save_path: Option<PathBuf> = None;
     let mut rag_paths: Vec<PathBuf> = Vec::new();
     let mut save_rag_path: Option<PathBuf> = None;
@@ -174,6 +176,14 @@ fn run_cli() {
             }
             "--realizer" if i + 1 < args.len() => {
                 realizer_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--math-hippo" if i + 1 < args.len() => {
+                math_hippo_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--math-kb" if i + 1 < args.len() => {
+                math_kb_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--rag" if i + 1 < args.len() => {
@@ -281,6 +291,20 @@ fn run_cli() {
             rz.vocab_size,
             rz.max_len,
             rz.verify_frozen_0bit()
+        );
+    }
+
+    if let Some(ref mp) = math_hippo_path {
+        let tm = Instant::now();
+        let kb_cnt = engine
+            .load_math_hippo_hcr3(mp, math_kb_path.as_deref())
+            .unwrap_or_else(|e| panic!("加载数学海马体#2 {} 失败: {}", mp.display(), e));
+        println!(
+            "  ★ 已热插数学海马体#2 ({:.2}s) | 文件={} | 教材概念={}条 | 0-bit={}",
+            tm.elapsed().as_secs_f64(),
+            mp.display(),
+            kb_cnt,
+            engine.math_hippo.as_ref().map(|m| m.verify_frozen_0bit()).unwrap_or(false)
         );
     }
 

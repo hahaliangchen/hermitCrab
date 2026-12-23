@@ -14,6 +14,8 @@ pub mod bootstrap_seg;
 pub mod encoder;
 pub mod episodic;
 pub mod function_gate;
+pub mod math_hippo;
+pub mod math_kernel;
 pub mod realizer;
 
 use bootstrap_seg::{is_boundary_punct, BootstrapSegConfig, UnsupervisedBootstrapper};
