@@ -55,18 +55,18 @@ fn print_help() {
 }
 
 fn print_outcome(query: &str, engine: &HermitCrabV2, verbose_trace: bool, debate_mode: bool) {
-    let out = engine.answer_question(query, 3);
-    let tag = match out.kind {
-        QaResolutionKind::OrderConflictRejected => "换位冲突拦截",
-        QaResolutionKind::LogicMultiHopVerified => "8×8逻辑房验真",
-        QaResolutionKind::GapRecoveredFromHippocampus => "q_gap反向伏笔回捞",
-        QaResolutionKind::HippocampusVerbatim => "海马体向量RAG召回",
-        QaResolutionKind::AbstainedEmpty => "诚实拒答∅",
-    };
-    let (reply, verify_note) = if debate_mode {
-        engine.speak_and_verify_debate(query, &out)
+    let out = engine.answer_question(query, 5);
+    let (tag, reply, verify_note) = if debate_mode {
+        engine.plan_and_speak_unified(query, &out)
     } else {
-        (out.answer.clone(), "原始模式".to_string())
+        let raw_tag = match out.kind {
+            QaResolutionKind::OrderConflictRejected => "换位冲突拦截",
+            QaResolutionKind::LogicMultiHopVerified => "8×8逻辑房验真",
+            QaResolutionKind::GapRecoveredFromHippocampus => "q_gap反向伏笔回捞",
+            QaResolutionKind::HippocampusVerbatim => "海马体向量RAG召回",
+            QaResolutionKind::AbstainedEmpty => "诚实拒答∅",
+        };
+        (raw_tag, out.answer.clone(), "原始模式".to_string())
     };
     println!("\n[{}] {}", tag, reply);
     let tr = &out.trace;

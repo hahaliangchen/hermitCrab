@@ -771,7 +771,7 @@ impl HermitCrabV2 {
 
         let t0 = std::time::Instant::now();
         let draft1 = h5
-            .speak_prompt_guarded(&prompt, 210, 1.08, 5)
+            .speak_prompt_guarded(&prompt, 210, 1.05, 8)
             .unwrap_or_default();
         let (ok1, cov1, tot_b) = eval_draft(&draft1);
         if ok1 && (tot_b == 0 || cov1 * 10 >= tot_b * 7) {
@@ -789,7 +789,7 @@ impl HermitCrabV2 {
 
         // Retry with stricter anti-drift guard
         let draft2 = h5
-            .speak_prompt_guarded(&prompt, 210, 1.12, 4)
+            .speak_prompt_guarded(&prompt, 210, 1.10, 6)
             .unwrap_or_default();
         let (ok2, cov2, _) = eval_draft(&draft2);
         if ok2 && cov2 >= cov1 {
@@ -818,7 +818,224 @@ impl HermitCrabV2 {
         }
     }
 
-    /// Unified online streaming learning entrypoint for a raw natural-language paragraph:
+    /// **Unified Brain-Hippocampus Conversational Entrypoint ("用户输入 -> 推理层统一分析与谋篇规划 -> 海马体忠实造句 -> 闭环自检")**:
+    ///
+    /// Handles ALL everyday natural-language requests seamlessly without slash-command crutches:
+    /// 1. **Swap Conflict / Multi-Hop 8×8 Logic Room Proof / `q_gap` Recovery**: routes directly through
+    ///    `speak_and_verify_debate` (`[答辩]` + closed-loop entity & polarity self-check).
+    /// 2. **Single-Concept Causal-Web Explanation / Writing** (e.g. `"导致呼吸困难的原因有哪些？"`):
+    ///    Reasoning Layer automatically extracts the topological causal outline from the frozen `8×8`
+    ///    `ProjectorLogicRoom` and calls `compose_essay_closed_loop` -> fluent, anti-drift explanation!
+    /// 3. **Passage-Grounded Reading Comprehension / Summarization / Chronological Narrative Writing**:
+    ///    When Hippocampus recalls a memorized paragraph/RAG chunk, Reasoning Layer assembles the full
+    ///    chronological sibling sentences of that source and dispatches:
+    ///    - Summary request -> `[总结]` whole-passage main idea;
+    ///    - Writing / retelling request -> Reasoning Layer chronological auto-outline + `compose_essay_closed_loop`;
+    ///    - Specific detail question (including same-entity unanswerable traps!) -> `[阅读问答]` grounded QA + hard abstention!
+    /// 4. **Zero verified support**: honest abstention (`∅`).
+    pub fn plan_and_speak_unified(
+        &self,
+        query: &str,
+        out: &UnifiedQaOutcome,
+    ) -> (&'static str, String, String) {
+        let trimmed = query.trim();
+
+        // 1. Direct Proof / Swap / Backward q_gap Recovery always take highest priority!
+        match out.kind {
+            QaResolutionKind::OrderConflictRejected => {
+                let (reply, note) = self.speak_and_verify_debate(trimmed, out);
+                return ("换位冲突拦截", reply, note);
+            }
+            QaResolutionKind::LogicMultiHopVerified => {
+                let (reply, note) = self.speak_and_verify_debate(trimmed, out);
+                return ("8×8逻辑房验真", reply, note);
+            }
+            QaResolutionKind::GapRecoveredFromHippocampus => {
+                let (reply, note) = self.speak_and_verify_debate(trimmed, out);
+                return ("q_gap反向伏笔回捞", reply, note);
+            }
+            _ => {}
+        }
+
+        let Some(ref h5) = self.hippo_512 else {
+            let (reply, note) = self.speak_and_verify_debate(trimmed, out);
+            let tag = if out.kind == QaResolutionKind::AbstainedEmpty {
+                "诚实拒答∅"
+            } else {
+                "海马体向量RAG召回"
+            };
+            return (tag, reply, note);
+        };
+        if h5.realizer.is_none() {
+            let (reply, note) = self.speak_and_verify_debate(trimmed, out);
+            let tag = if out.kind == QaResolutionKind::AbstainedEmpty {
+                "诚实拒答∅"
+            } else {
+                "海马体向量RAG召回"
+            };
+            return (tag, reply, note);
+        }
+
+        let asks_summary = trimmed.contains("总结")
+            || trimmed.contains("概括")
+            || trimmed.contains("主旨")
+            || trimmed.contains("主要讲");
+        let asks_writing = trimmed.contains("写一段")
+            || trimmed.contains("写一篇")
+            || trimmed.contains("作文")
+            || trimmed.contains("介绍一下")
+            || trimmed.contains("说说")
+            || trimmed.contains("讲述")
+            || trimmed.contains("经过")
+            || trimmed.contains("原因有哪些")
+            || trimmed.contains("有哪些原因")
+            || trimmed.contains("怎么引起");
+
+        // 2. Reasoning-Layer Auto-Planning over a Frozen 8×8 Logic Room (Causal Web Explanation!)
+        //    When query targets a single concept `C` in a logic room with >=2 causal edges:
+        if asks_writing || asks_summary || trimmed.contains("原因") || trimmed.contains("成因") {
+            for (rname, room) in &self.logic_rooms {
+                let matched = Self::match_room_concepts_in_query(room, trimmed);
+                if matched.len() == 1 && room.edges.len() >= 2 {
+                    let target = &matched[0].1;
+                    // Build topological causal beats touching `target` (upstream chains + direct causes)
+                    let mut beats: Vec<String> = Vec::new();
+                    let mut direct_causes: Vec<usize> = Vec::new();
+                    if let Some(&t_idx) = room.id_map.get(target) {
+                        for &(u, v) in &room.edges {
+                            if v == t_idx {
+                                direct_causes.push(u);
+                            }
+                        }
+                        // Include upstream edges `w -> u -> target` first (causal chain order!)
+                        for &u in &direct_causes {
+                            for &(w, v2) in &room.edges {
+                                if v2 == u {
+                                    let b = format!("{}会引发{}", room.concepts[w], room.concepts[u]);
+                                    if !beats.contains(&b) {
+                                        beats.push(b);
+                                    }
+                                }
+                            }
+                            let b = if beats.is_empty() {
+                                format!("{}会导致{}", room.concepts[u], target)
+                            } else {
+                                format!("{}同样会导致{}", room.concepts[u], target)
+                            };
+                            if !beats.contains(&b) {
+                                beats.push(b);
+                            }
+                        }
+                    }
+                    if beats.len() >= 2 {
+                        let (essay, audit) = self.compose_essay_closed_loop(target, &beats);
+                        let plan_note = format!(
+                            "推理层自动谋篇(逻辑房「{}」拓扑{}步) | {}",
+                            rname,
+                            beats.len(),
+                            audit
+                        );
+                        return ("推理层因果谋篇写作", essay, plan_note);
+                    }
+                }
+            }
+        }
+
+        // 3. Passage-Grounded Reading Comprehension, Summary, & Chronological Auto-Outline Writing
+        if out.kind == QaResolutionKind::HippocampusVerbatim {
+            if let Some(top_hit) = out.material_hits.first() {
+                let clauses = h5.same_source_passage_clauses(top_hit.entry_id, 5);
+                let passage: String = clauses
+                    .iter()
+                    .map(|c| {
+                        let t = c.trim();
+                        if t.ends_with('。') || t.ends_with('！') || t.ends_with('？') {
+                            t.to_string()
+                        } else {
+                            format!("{}。", t)
+                        }
+                    })
+                    .collect();
+
+                if asks_summary && clauses.len() >= 2 {
+                    let t0 = std::time::Instant::now();
+                    let prompt = format!("[总结]请用一句话概括下面短文的主旨：{}", passage);
+                    if let Some(ans) = h5.speak_prompt_guarded(&prompt, 96, 1.05, 8) {
+                        let note = format!(
+                            "推理层归集同源段落({}句) -> 海马体主旨概括 | 耗时={}ms",
+                            clauses.len(),
+                            t0.elapsed().as_millis()
+                        );
+                        return ("阅读理解·主旨概括", ans, note);
+                    }
+                }
+
+                if asks_writing && clauses.len() >= 2 {
+                    // Grounded root theme anchor: pick query Content tokens that ACTUALLY appear in the
+                    // recalled passage (zero hardcoded instruction stopwords — automatically picks `老周`/`红隼`, never `一段`!)
+                    let q_rd = h5.read_sentence(trimmed);
+                    let theme = q_rd
+                        .tokens
+                        .iter()
+                        .zip(q_rd.token_roles.iter())
+                        .filter(|(t, r)| **r != WordRoleClass::Glue && t.chars().count() >= 2 && passage.contains(t.as_str()))
+                        .max_by_key(|(t, _)| t.chars().count())
+                        .map(|(t, _)| t.clone())
+                        .unwrap_or_else(|| {
+                            top_hit
+                                .verbatim_text
+                                .chars()
+                                .take(4)
+                                .collect::<String>()
+                        });
+                    let beats: Vec<String> = clauses
+                        .iter()
+                        .take(5)
+                        .map(|c| c.trim().trim_end_matches(&['。', '！', '？'][..]).to_string())
+                        .collect();
+                    let (essay, audit) = self.compose_essay_closed_loop(&theme, &beats);
+                    let plan_note = format!(
+                        "推理层自动谋篇(时间轴{}步) | {}",
+                        beats.len(),
+                        audit
+                    );
+                    return ("推理层自动谋篇写作", essay, plan_note);
+                }
+
+                // Default: Grounded Reading Comprehension QA (handles BOTH multi-sentence detail
+                // extraction AND HARD same-entity unanswerable abstention automatically!)
+                let t0 = std::time::Instant::now();
+                let prompt = format!("[阅读问答] 短文:{} | 问题:{}", passage, trimmed);
+                if let Some(ans) = h5.speak_prompt_guarded(&prompt, 130, 1.05, 8) {
+                    let is_abstain = ans.contains("没有提到")
+                        || ans.contains("未提及")
+                        || ans.contains("没有说明")
+                        || ans.contains("无法从原文")
+                        || ans.contains("诚实拒答");
+                    let tag = if is_abstain {
+                        "阅读理解·同实体硬拒答∅"
+                    } else {
+                        "阅读理解·原文摘答"
+                    };
+                    let note = format!(
+                        "推理层归集同源段落({}句) -> 海马体阅读摘答 | 说话={}ms",
+                        clauses.len(),
+                        t0.elapsed().as_millis()
+                    );
+                    return (tag, ans, note);
+                }
+            }
+        }
+
+        // 4. Fallback / Honest Abstention
+        let (reply, note) = self.speak_and_verify_debate(trimmed, out);
+        let tag = if out.kind == QaResolutionKind::AbstainedEmpty {
+            "诚实拒答∅"
+        } else {
+            "海马体向量RAG召回"
+        };
+        (tag, reply, note)
+    }
     /// 1. Splits natural clauses and memorizes each verbatim into `hippo_bert` (`0%` forgetting)
     ///    and the deduplicated timeline ledger `hippo` (`1× == 10,000×`).
     /// 2. If a frozen bridge shell + causal prototypes are available and the paragraph has `>= 2`
@@ -831,6 +1048,29 @@ impl HermitCrabV2 {
         raw_text: &str,
         room_name: Option<&str>,
     ) -> LearnParagraphReport {
+        // Memorize intact full sentences (split ONLY on sentence-ending `。！？`, NOT on `，`)
+        // into the 512D Hippocampus so multi-clause narrative sentences stay whole for Reading QA & Auto-Outline!
+        let full_sentences: Vec<String> = raw_text
+            .split_inclusive(&['。', '！', '？'][..])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let src_lbl = room_name
+            .map(|rn| format!("段落#{}@{}", paragraph_id, rn))
+            .unwrap_or_else(|| format!("段落#{}", paragraph_id));
+        if let Some(ref mut h5) = self.hippo_512 {
+            if full_sentences.is_empty() {
+                let t = raw_text.trim();
+                if !t.is_empty() {
+                    h5.memorize_rag_entry(&src_lbl, t);
+                }
+            } else {
+                for fs in &full_sentences {
+                    h5.memorize_rag_entry(&src_lbl, fs);
+                }
+            }
+        }
+
         let clauses = Hippocampus::split_natural_clauses(raw_text);
         let mut new_cnt = 0usize;
         let mut dup_cnt = 0usize;
@@ -842,12 +1082,12 @@ impl HermitCrabV2 {
                 continue;
             }
             clean_clauses.push(trimmed.to_string());
-            let words: Vec<String> = if let Some(ref mut h5) = self.hippo_512 {
-                let ep_id = h5.memorize_new_sentence(trimmed);
-                h5.episodic
-                    .entry(ep_id)
-                    .map(|e| e.content_tokens.clone())
-                    .unwrap_or_default()
+            let words: Vec<String> = if let Some(ref h5) = self.hippo_512 {
+                h5.read_sentence(trimmed)
+                    .tokens
+                    .into_iter()
+                    .filter(|t| !t.chars().all(|c| "，。！？；：、“”‘’（）《》、".contains(c)))
+                    .collect()
             } else {
                 let ep_id = self.hippo_bert.memorize_new_sentence(trimmed);
                 self.hippo_bert

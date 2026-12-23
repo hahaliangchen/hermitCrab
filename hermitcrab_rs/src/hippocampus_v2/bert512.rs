@@ -432,7 +432,29 @@ impl Hippocampus512 {
     /// Speak a natural Chinese sentence from a symbolic prompt using the mounted `HCR3` speaking organ.
     pub fn speak_prompt(&self, prompt: &str, max_new_tokens: usize) -> Option<String> {
         let rz = self.realizer.as_ref()?;
-        Some(rz.generate_with_guard(prompt, &self.char_to_id, &self.id_to_char, max_new_tokens, 1.06, 7))
+        Some(rz.generate_with_guard(prompt, &self.char_to_id, &self.id_to_char, max_new_tokens, 1.05, 8))
+    }
+
+    /// Return all verbatim sentences sharing the same paragraph/RAG source label as `entry_id`
+    /// in chronological `entry_id` order (capped at `max_entries`), strictly read-only.
+    pub fn same_source_passage_clauses(&self, entry_id: usize, max_entries: usize) -> Vec<String> {
+        let Some(src) = self.rag_sources.get(&entry_id) else {
+            return self
+                .episodic
+                .entry(entry_id)
+                .map(|e| vec![e.raw_text.clone()])
+                .unwrap_or_default();
+        };
+        let mut ids: Vec<usize> = self
+            .rag_sources
+            .iter()
+            .filter_map(|(&id, s)| if s == src { Some(id) } else { None })
+            .collect();
+        ids.sort_unstable();
+        ids.truncate(max_entries);
+        ids.into_iter()
+            .filter_map(|id| self.episodic.entry(id).map(|e| e.raw_text.clone()))
+            .collect()
     }
 
     /// Speak with custom repetition penalty and hard no-repeat n-gram guard (e.g. `ng=5` for essays).
