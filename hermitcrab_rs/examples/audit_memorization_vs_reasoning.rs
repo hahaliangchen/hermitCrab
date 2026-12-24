@@ -57,6 +57,9 @@ fn load_full_engine(with_rag: bool) -> HermitCrabV2 {
     });
     let ckpt = V2FormalCheckpoint::load_from_file(Path::new(&ckpt_path)).expect("load HCV2");
     let mut eng = HermitCrabV2::from_checkpoint(ckpt);
+    if let Ok(qp) = std::env::var("QDIR_HEAD") {
+        let _ = eng.load_qdir_head(Path::new(&qp));
+    }
     eng.load_hippo_512(Path::new("checkpoints/v2_hippo_512_grad_v3/hippo_512d.hcb"))
         .expect("load HCB5");
     eng.load_realizer_hcr3(Path::new(

@@ -1361,6 +1361,30 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         kept
     }
 
+    /// Pure geometric bidirectional causal direction scoring between two concepts in `raw`:
+    /// compares `a -> b` vs `b -> a` using only the learned `BridgeQK64` prototypes (`r_imp_proto`,
+    /// `r_bg_proto`) with ZERO hardcoded cue words.
+    pub fn score_directional_pair<F>(
+        &self,
+        raw: &str,
+        a: &str,
+        b: &str,
+        base_seg: &mut F,
+    ) -> (f64, f64, f64, f64, f64, f64)
+    where
+        F: FnMut(&str) -> Vec<String>,
+    {
+        let r_ab = self.centered_bridge_vec(raw, a, b, &mut *base_seg);
+        let r_ba = self.centered_bridge_vec(raw, b, a, &mut *base_seg);
+        let s_imp_ab = cos64(&r_ab, &self.r_imp_proto);
+        let s_imp_ba = cos64(&r_ba, &self.r_imp_proto);
+        let s_bg_ab = cos64(&r_ab, &self.r_bg_proto);
+        let s_bg_ba = cos64(&r_ba, &self.r_bg_proto);
+        let asym_ab = (s_imp_ab - s_bg_ab) + 0.5 * (s_imp_ab - s_imp_ba);
+        let asym_ba = (s_imp_ba - s_bg_ba) + 0.5 * (s_imp_ba - s_imp_ab);
+        (s_imp_ab, s_imp_ba, s_bg_ab, s_bg_ba, asym_ab, asym_ba)
+    }
+
     /// Full zero-concept-list pipeline on raw unseen domain sentences:
     /// 1. Discovers recurring domain concepts + 1-occurrence rare compounds automatically (ZERO `dom.concepts`!);
     /// 2. If a sentence already mentions `>= 2` recurring domain concepts, evaluates causal bridges strictly
@@ -1404,16 +1428,8 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                     if pb <= pa + la {
                         continue;
                     }
-                    let r_ab = self.centered_bridge_vec(raw, a, b, &mut base_seg);
-                    let r_ba = self.centered_bridge_vec(raw, b, a, &mut base_seg);
-                    // Score BOTH directions (`a -> b` forward AND `b -> a` reversed causal/necessary
-                    // attribution like `B源于A` / `B是因为A`) symmetrically via pure geometric asymmetry!
-                    let s_imp_ab = cos64(&r_ab, &self.r_imp_proto);
-                    let s_imp_ba = cos64(&r_ba, &self.r_imp_proto);
-                    let s_bg_ab = cos64(&r_ab, &self.r_bg_proto);
-                    let s_bg_ba = cos64(&r_ba, &self.r_bg_proto);
-                    let asym_ab = (s_imp_ab - s_bg_ab) + 0.5 * (s_imp_ab - s_imp_ba);
-                    let asym_ba = (s_imp_ba - s_bg_ba) + 0.5 * (s_imp_ba - s_imp_ab);
+                    let (s_imp_ab, s_imp_ba, s_bg_ab, s_bg_ba, asym_ab, asym_ba) =
+                        self.score_directional_pair(raw, a, b, &mut base_seg);
                     let cand = if asym_ba > asym_ab {
                         ExtractedCausalEdge {
                             sentence: raw.to_string(),
@@ -1514,5 +1530,81 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         });
         singles.sort();
         (recurring, singles)
+    }
+}
+
+/// Entity-agnostic learned question verification direction head (`keep: c0⇒c1` vs `flip: c1⇒c0`).
+/// Operates strictly on concept-masked `[before, between, after]` contextualized `BridgeQK64` vectors
+/// with ZERO hardcoded Chinese cue words.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct QDirHead {
+    pub w: Vec<f64>,
+    pub b: f64,
+    pub tau_prob: f64,
+}
+
+impl QDirHead {
+    pub fn load_from_json<P: AsRef<std::path::Path>>(path: P) -> Result<Self, String> {
+        let s = std::fs::read_to_string(path.as_ref())
+            .map_err(|e| format!("read qdir head failed: {}", e))?;
+        let head: Self =
+            serde_json::from_str(&s).map_err(|e| format!("parse qdir head failed: {}", e))?;
+        if head.w.len() != 3 * D {
+            return Err(format!("qdir head dim mismatch: {} != {}", head.w.len(), 3 * D));
+        }
+        Ok(head)
+    }
+
+    pub fn should_flip<F>(
+        &self,
+        word_conv: &WholeSentenceConverter,
+        char_conv: &WholeSentenceConverter,
+        bridge: &DecoupledBridgeQK64,
+        text: &str,
+        c0: &str,
+        c1: &str,
+        mut base_seg: F,
+    ) -> (bool, f64)
+    where
+        F: FnMut(&str) -> Vec<String>,
+    {
+        let (toks, pos) = segment_preserving_spans(text, &[c0, c1], &mut base_seg);
+        let (Some(i0), Some(i1)) = (pos[0], pos[1]) else {
+            return (false, 0.5);
+        };
+        let (a, b) = if i0 <= i1 { (i0, i1) } else { (i1, i0) };
+        let ys = convert_clause_hybrid_v2(word_conv, char_conv, &toks);
+        let p1 = bridge.forward_qk_pass(&ys);
+        let p2 = bridge.forward_qk_pass(&p1.h);
+        let (mut before, mut between, mut after) = ([0.0f64; D], [0.0f64; D], [0.0f64; D]);
+        for t in 0..toks.len() {
+            if t == a || t == b {
+                continue;
+            }
+            let dst = if t < a {
+                &mut before
+            } else if t < b {
+                &mut between
+            } else {
+                &mut after
+            };
+            for d in 0..D {
+                dst[d] += ys[t][d] + 0.5 * p2.h[t][d];
+            }
+        }
+        let ub = smooth_unit64(&before).0;
+        let um = smooth_unit64(&between).0;
+        let ua = smooth_unit64(&after).0;
+        let mut z = self.b;
+        for d in 0..D {
+            z += self.w[d] * ub[d] + self.w[D + d] * um[d] + self.w[2 * D + d] * ua[d];
+        }
+        let prob = if z >= 0.0 {
+            1.0 / (1.0 + (-z).exp())
+        } else {
+            let e = z.exp();
+            e / (1.0 + e)
+        };
+        (prob >= self.tau_prob, prob)
     }
 }

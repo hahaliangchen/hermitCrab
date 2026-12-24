@@ -68,6 +68,9 @@ fn encode_reasoning_structure(engine: &HermitCrabV2, text: &str) -> ([f64; 64], 
 fn fresh_engine(ckpt_path: &Path, h512_path: &Path, realizer_path: Option<&Path>) -> HermitCrabV2 {
     let ckpt = V2FormalCheckpoint::load_from_file(ckpt_path).expect("load HCV2");
     let mut eng = HermitCrabV2::from_checkpoint(ckpt);
+    if let Ok(qp) = std::env::var("QDIR_HEAD") {
+        let _ = eng.load_qdir_head(Path::new(&qp));
+    }
     eng.load_hippo_512(h512_path).expect("load HCB5");
     if let Some(rp) = realizer_path {
         eng.load_realizer_hcr3(rp).expect("load HCR3");

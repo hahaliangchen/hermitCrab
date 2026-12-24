@@ -1585,6 +1585,22 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
        - **实测对照**：① **1B** `紧跟`（`-0.329→+0.592`）、`反因为`（`NO EDGE→+0.768`，正确逆序 `甲→乙`）、`反事实必要`（正确方向 `乙→甲 +0.588`）、`只有才`（正确方向 `乙→甲 +0.466`）突破 18 模板且前缀不再粘连；② **5 面照妖镜 + 盲考 4B** 保住 **`20/22`**（镜 1 `5/5`、镜 2 `2/2`、镜 3 `3/4`、镜 4 **`5/6`**、盲考 4B **`3/4`**、镜 5 **`5/5`**），19 轮日常对话维持 **`19/19 (100%)`**；③ **1D** 零泄漏未见领域上 `cascade_breakdown`（`+0.436 > 救回 +0.280 > 中性 -0.367`）与 `evidence_exonerate`（`+0.617 > 坐实 +0.552 > 早警 +0.076`）拉出正差；
        - **实锤定位的深层瓶颈（供下一轮攻坚决策）**：① `encode_bridge_struct` 仍在将冻结未训原生词向量 `ys[i]` 做整句词袋求和（违背 §2 禁残差稀释原则），且 40k `WholeSentenceConverter` 不含结果好坏/背叛极性，导致同前提共享 75% 词且结局词未见的 `破结构·留竟字(正常)` 仍高达 `+0.8203`；② 1B 单句 `如果发生了甲事件，乙事件随之出现` 因单句高频词截断无概念、`先有…接着才…` 误把 `接着才` 当概念，仍需从概念发现与词位级角色绑定上根治。
 
+    - **第四十五轮（清理 `v2/mod.rs` 硬编码规则 + 零硬编码 `QDirHead` + `GL(8)` 非交换 `q`-聚焦双极跃迁算子消融突破，2026-12-24）**：
+      - **彻底清理违背 `AGENTS.md §1` 的硬编码补丁**（[mod.rs](../hermitcrab_rs/src/v2/mod.rs) 删减 `137` 行）：移除 `3a1af3f` 遗留的 `"能否"|"是否"|...`、`"未必不"|"不一定不"|...`、`"只有"|"唯有"|"除非"`、`"是因为"|"源于"|"由"|...` 等硬编码中文关键词分支；保留纯工程修复（数学 `check=FAIL` 硬拦截、`.hrag` 多数字算术让渡、多片段 concept 掩码、`N≥3` `8×8` 合取投影交集）。
+      - **纯几何极性奇偶 + 实体脱敏 `QDirHead`（零硬编码触发词、零修改旧 `HCV2` 二进制格式）**：
+        1. `SparsePolarityGate` 改用整词 `e_tok` 通道 + 对合奇偶 `parity = -parity`（`M_neg² = I`），避免 `"能否/是否"` 被单字 `'否'` 劫持；
+        2. 新增零泄漏 `v3` 语料（[build_implicit_reasoning_corpus_v3.py](../scripts/build_implicit_reasoning_corpus_v3.py)，`187` 禁用词 `0%` 泄漏、`0 OOV`）：`10,700` 条因果、`4,800` 条 `qdir`（`keep=2400 / flip=2400`）、`7,200` 条类比三元组（unique anchors `64→86`）；
+        3. 在 [projector_logic.rs](../hermitcrab_rs/src/v2/projector_logic.rs) 新增 `score_directional_pair` 与 `QDirHead`（基于概念掩码 `[before, between, after]` 192D 脱敏骨架学习 `keep: c0⇒c1` vs `flip: c1⇒c0`，与陈述因果边方向解耦），在 [mod.rs](../hermitcrab_rs/src/v2/mod.rs) 新增可选 sidecar `load_qdir_head`；
+        4. **端到端实测（`QDIR_HEAD=checkpoints/v2_ab_exp/run_v2_40k_v3_gl8_qdir/qdir_head.json`，`220` 轮收敛 `val=100.0%, loss=0.1537`）**：`QDirHead` 盲测 **`8/8 (100%)`**（`1A-倒装1 被动 p=0.855`、`1A-倒装2 原因 p=0.055`、`1A-倒装3 只有 p=0.922`、`5m-1c p=0.066`、`5m-5a p=0.116`、`5m-1b p=0.256`）；**5 面照妖镜恢复 `20/22 (90.9%)`**（`1c`/`5e` 全过、`0-bit 8/8 = true`）；**19 轮日常自然对话维持 `19/19 (100.0%)`（`0-bit 9/9 = true`）**；`1A/1C` 除 `1C-双重否定` 被 `QDirHead` 误翻（因 `qdir` 训练未含 `既不是…也并非…` 双重否定句式，未挂载 `QDirHead` 时该题已通过）外全部通过。
+      - **`1D` 受控消融（[exp_1d_gl8_q_loo.rs](../hermitcrab_rs/examples/exp_1d_gl8_q_loo.rs) + [exp_v3_reasoner_train_and_audit.rs](../hermitcrab_rs/examples/exp_v3_reasoner_train_and_audit.rs)，3 分句 `GL(8)` 链式反传 FD 误差 `6.633e-11`）**：
+        - `A_bow_baseline`（64 锚点）：`pos=+0.211 | flip=+0.303 | neut=+0.410 | cross=+0.361 | pos-flip=-0.092 | wins=0/3`；
+        - `B_no_ys_qfocus`（64 锚点）：`pos=+0.045 | flip=+0.355 | neut=+0.310 | cross=+0.308 | pos-flip=-0.310 | wins=0/3`；
+        - `C_gl8_p2_only`（64 锚点）：`pos=+0.006 | flip=+0.118 | neut=-0.003 | cross=-0.027 | pos-flip=-0.112 | wins=0/3 | inv=3/3`；
+        - `D_gl8_bipolar`（64 锚点，`M_chain - I_8`）：`pos=+0.205 | flip=+0.147 | neut=+0.216 | cross=-0.038 | pos-flip=+0.058 | wins=1/3 | inv=3/3`；
+        - `G_compact_gl8_chain`（86 锚点，共享权重 `M_chain - I_8`）：`pos=+0.500 | flip=+0.191 | neut=-0.149 | cross=+0.308 | pos-flip=+0.309 | wins=2/3 | inv=3/3`；
+        - **`H_compact_gl8_trans`（86 锚点，共享权重 `M_chain - M_prem = (M_K - I_8)·M_{K-1}…M_1`）**：**`pos=+0.359 | flip=-0.296 | neut=+0.079 | cross=+0.258 | pos-flip=+0.655 | wins=2/3 | inv=3/3`**——全部 4 条同前提/留连词反转结局负例均为负（`船长…返航` 从旧 `v2b` **`+0.8203`** 降至 **`-0.2529`**，降幅 `-1.073`！`cascade` 救回 `-0.5421`，`exonerate` 坐实 `-0.0297`，严格非交换 `order_swap_cos = -0.0123..+0.2339`）。
+        - **诚实局限**：① `H_compact_gl8_trans` 在 `86` 锚点上已 `ep 5/10` 接近 `100%` 拟合，且尚未接入在线 `v2_chat` 类比检索主链（目前仍在隔离实验脚本中验证）；② `QDirHead` 对未见 `既不是…也并非…` 双重否定问句存在误翻风险，后续只需在 `implicit_qdir_pairs.jsonl` 补充零泄漏含双重否定问句的 `keep` 样本即可闭环；③ `1B` 的 `如果发生了甲事件…` / `先有…接着才…` 概念切分与数学/语文海马体去伪相关重训（201 A100）留待后续单步推进。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：

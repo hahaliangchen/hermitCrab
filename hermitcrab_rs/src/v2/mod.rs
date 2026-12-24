@@ -247,6 +247,8 @@ pub struct HermitCrabV2 {
     pub inner_algebra: InnerAlgebra8,
     pub folding: HierarchicalFoldingEngine,
     pub logic_rooms: Vec<(String, ProjectorLogicRoom)>,
+    /// Optional learned entity-agnostic question verification direction head (`keep` vs `flip`).
+    pub qdir_head: Option<projector_logic::QDirHead>,
     pub polarity_gate: SparsePolarityGate,
     pub dual_speed_solver: DualSpeedAlgebraicSolver,
     pub spotlight: Spotlight64,
@@ -275,6 +277,7 @@ impl HermitCrabV2 {
             inner_algebra: InnerAlgebra8::new(rel_names, self_name, seed + 2000),
             folding: HierarchicalFoldingEngine::new(0.35, 0.35, 0.35),
             logic_rooms: Vec::new(),
+            qdir_head: None,
             polarity_gate: SparsePolarityGate::new(seed + 2500),
             dual_speed_solver: DualSpeedAlgebraicSolver::new(),
             spotlight: Spotlight64::new(),
@@ -351,6 +354,13 @@ impl HermitCrabV2 {
     /// Attach a GPU-trained 512D × 4-Layer Transformer Hippocampus (`HCB5`) to this live engine.
     pub fn attach_hippo_512(&mut self, hb512: Hippocampus512) {
         self.hippo_512 = Some(hb512);
+    }
+
+    /// Cold-load optional entity-agnostic `QDirHead` sidecar (`keep` vs `flip`, zero hardcoded rules).
+    pub fn load_qdir_head<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), String> {
+        let head = projector_logic::QDirHead::load_from_json(path)?;
+        self.qdir_head = Some(head);
+        Ok(())
     }
 
     /// Cold-load and attach a `HCB5` 512D Hippocampus binary file directly from disk.
@@ -2424,30 +2434,25 @@ impl HermitCrabV2 {
             if !overall_neg {
                 return true;
             }
-            // Algebraic negation parity (`(-1)^k`) via in-distribution `[mod_tok, concept]` probe
-            // on the frozen `SparsePolarityGate`: distinguishes single negation (`没有A`, k=1 -> false)
-            // from double negation (`既不是没有A` / `也并非没有C`, k=2 -> true).
-            // Excludes polar interrogative markers (`能否/是否/可否/有没有/是不是/会不会/能不能`),
-            // which frame a yes/no question rather than negating the proposition!
-            let is_polar_interrogative = |t: &str| {
-                matches!(
-                    t,
-                    "能否" | "是否" | "可否" | "有没有" | "是不是" | "会不会" | "能不能" | "行不行" | "对不对"
-                )
-            };
-            let mut neg_positions: Vec<usize> = Vec::new();
+            // Algebraic negation parity (`M_neg · M_neg = I`) via in-distribution whole-token
+            // `[mod_tok, concept]` probe on the frozen `SparsePolarityGate` (ZERO hardcoded
+            // interrogative or negation word lists!). Uses `e_tok` (index 0) instead of raw
+            // char-substring `e_chr` so interrogative compounds are not hijacked by a shared char.
+            let mut parity: i32 = 1;
+            let mut fired = 0usize;
             for (ti, tok) in toks.iter().enumerate() {
-                if mask_set.contains(&ti) || is_polar_interrogative(tok.as_str()) {
+                if mask_set.contains(&ti) {
                     continue;
                 }
                 let pair = vec![tok.clone(), concept.to_string()];
                 let f1 = SparsePolarityGate::extract_features(&word_pol, &char_pol, pb, &pair, Some(1));
-                if self.polarity_gate.negation_energy(&f1).2 >= 0.14 {
-                    neg_positions.push(ti);
+                if self.polarity_gate.negation_energy(&f1).0 >= 0.14 {
+                    parity = -parity;
+                    fired += 1;
                 }
             }
-            if neg_positions.len() >= 2 {
-                neg_positions.len() % 2 == 0
+            if fired >= 2 {
+                parity > 0
             } else {
                 false
             }
@@ -2683,17 +2688,7 @@ impl HermitCrabV2 {
                 .map(|(c, _)| c.as_str())
                 .collect();
 
-            let is_modal_possibility_q = trimmed.contains("未必不")
-                || trimmed.contains("不一定不")
-                || trimmed.contains("未必没有")
-                || trimmed.contains("不一定没有")
-                || trimmed.contains("仍可能")
-                || trimmed.contains("依然可能");
-
-            if pos_concepts.len() == 1
-                && !neg_concepts.is_empty()
-                && !is_modal_possibility_q
-            {
+            if pos_concepts.len() == 1 && !neg_concepts.is_empty() {
                 let obs = pos_concepts[0];
                 let current_pid = self
                     .hippo
@@ -2793,160 +2788,51 @@ impl HermitCrabV2 {
                 }
             }
 
-            // 2B. Direct 2-concept Projector Logic Room verification (`Π_a -> Π_b`, necessary condition
-            //     `只有A才B` = `B⇒A`, passive/reversed reason `B是因为A`, modal possibility `未必不`,
-            //     contrapositive `I - Π`, contradiction, and matrix-subtraction counterexamples).
-            let (p0_byte, ref c0_name) = matched[0];
-            let (p1_byte, _) = matched[matched.len() - 1];
-            let between_c0_c1 = if p0_byte + c0_name.len() <= p1_byte {
-                &trimmed[p0_byte + c0_name.len()..p1_byte]
+            // 2B. Direct 2-concept Projector Logic Room verification (`Π_a -> Π_b`):
+            //     direction is inferred strictly by learned entity-agnostic `QDirHead` (when loaded)
+            //     or fallback learned bidirectional `BridgeQK64` geometry — ZERO hardcoded cue words!
+            let (ref c_first, p_first) = polar_matched[0];
+            let (ref c_last, p_last) = polar_matched[polar_matched.len() - 1];
+            let flip_dir = if p_first && p_last && !self.bridge_pool.frozen_shells.is_empty() {
+                if let Some(ref qh) = self.qdir_head {
+                    qh.should_flip(
+                        &self.converter,
+                        &self.char_converter,
+                        &self.bridge_pool.frozen_shells[0],
+                        trimmed,
+                        c_first,
+                        c_last,
+                        |t| self.segment_open_words(t),
+                    )
+                    .0
+                } else {
+                    let ext = UnsupervisedCausalExtractor {
+                        word_conv_role: &self.converter,
+                        char_conv: &self.char_converter,
+                        bridge_role: &self.bridge_pool.frozen_shells[0],
+                        mu_sem: self.role_shell_mu[0],
+                        r_imp_proto: self.r_imp_proto,
+                        r_bg_proto: self.r_bg_proto,
+                    };
+                    let (_, s_imp_ba, _, _, asym_ab, asym_ba) =
+                        ext.score_directional_pair(trimmed, c_first, c_last, &mut |t| {
+                            self.segment_open_words(t)
+                        });
+                    asym_ba > asym_ab && s_imp_ba > 0.15 && asym_ba > 0.15
+                }
             } else {
-                ""
+                false
             };
-            let before_c0 = &trimmed[..p0_byte];
-
-            // Detect necessary-condition query (`只有 A 才... B` / `唯有 A 才... B` / `除非 A 才... B`):
-            // logically `只有 A 才 B` asks `B ⇒ A` (NOT `A ⇒ B`)!
-            let is_necessary_cond_q = (before_c0.contains("只有")
-                || before_c0.contains("唯有")
-                || before_c0.contains("除非"))
-                && between_c0_c1.contains('才');
-
-            // Detect passive/reversed-attribution query (`B 是因为 A` / `B 源于 A` / `B 是由 A 引起/导致`):
-            // `B` (c0) is the observed effect, `A` (c1) is the candidate cause!
-            let is_reversed_reason_q = between_c0_c1.contains("是因为")
-                || between_c0_c1.contains("源于")
-                || between_c0_c1.contains("来源于")
-                || between_c0_c1.contains("源自")
-                || between_c0_c1.contains("是由")
-                || between_c0_c1.contains("由");
-
-            let ((ca, pa), (cb, pb)) = if is_necessary_cond_q {
-                let (ref c_last, p_last) = polar_matched[polar_matched.len() - 1];
-                let (ref c_first, p_first) = polar_matched[0];
+            let ((ca, pa), (cb, pb)) = if flip_dir {
                 ((c_last.clone(), p_last), (c_first.clone(), p_first))
             } else {
-                let (ref c_first, p_first) = polar_matched[0];
-                let (ref c_last, p_last) = polar_matched[polar_matched.len() - 1];
                 ((c_first.clone(), p_first), (c_last.clone(), p_last))
             };
-            if is_necessary_cond_q {
+            if flip_dir {
                 trace.matched_concepts = vec![(ca.clone(), pa), (cb.clone(), pb)];
             }
 
             if let (Some(raw_a), Some(raw_b)) = (room.proj(&ca), room.proj(&cb)) {
-                // Special case: Modal anti-necessity / possibility query (`如果 A 没发生，B 未必不发生吗？`):
-                // asks whether `Π_premise` is compatible with `Π_target` (i.e. `Π_premise ⇏ ¬Π_target`)!
-                if is_modal_possibility_q {
-                    let pi_prem = if pa { raw_a } else { negate_proj(&raw_a) };
-                    let pi_tgt_pos = raw_b;
-                    let pi_tgt_neg = negate_proj(&raw_b);
-                    let compat_pos = compatible_volume(&pi_prem, &pi_tgt_pos);
-                    let viol_neg = implies_violation(&pi_prem, &pi_tgt_neg);
-                    let alt_ces: Vec<String> = if !pa {
-                        room.find_counterexamples(&cb, &ca)
-                            .into_iter()
-                            .map(|(name, _)| name)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    trace.logic_violation = Some(viol_neg);
-                    trace.logic_compat_vol = Some(compat_pos);
-                    trace.logic_counterexamples = alt_ces.clone();
-                    let verdict = if compat_pos >= 0.08 && viol_neg >= 0.08 {
-                        if alt_ces.is_empty() {
-                            format!(
-                                "成立（未必不发生）：{} 与 {} 相容共存（逻辑房「{}」，compat={:.4}, viol(⇒¬)={:.4}）",
-                                lbl(&ca, pa),
-                                cb,
-                                rname,
-                                compat_pos,
-                                viol_neg
-                            )
-                        } else {
-                            format!(
-                                "成立（未必不发生）：{} ⇏ ¬{}，因为还存在其他替代成因：{}（逻辑房「{}」，compat={:.4}, viol={:.4}）",
-                                lbl(&ca, pa),
-                                cb,
-                                alt_ces.join("、"),
-                                rname,
-                                compat_pos,
-                                viol_neg
-                            )
-                        }
-                    } else {
-                        format!(
-                            "不成立：{} 必然推出 ¬{}，因此不可能仍发生 {}（逻辑房「{}」，viol={:.4}）",
-                            lbl(&ca, pa),
-                            cb,
-                            cb,
-                            rname,
-                            viol_neg
-                        )
-                    };
-                    trace.latency_us = t0.elapsed().as_micros();
-                    return UnifiedQaOutcome {
-                        kind: QaResolutionKind::LogicMultiHopVerified,
-                        answer: verdict,
-                        material_hits,
-                        gap_recovery: None,
-                        trace,
-                    };
-                }
-
-                // Special case: Passive / reversed-attribution query (`B 是因为 A 吗？`):
-                // checks BOTH whether `A ⇒ B` (valid cause) AND whether `B ⇒ A` (unique cause vs alternatives)!
-                if is_reversed_reason_q && pa && pb {
-                    let viol_fwd = implies_violation(&raw_b, &raw_a); // A => B
-                    let viol_bwd = implies_violation(&raw_a, &raw_b); // B => A (uniqueness)
-                    let ces: Vec<String> = if viol_bwd >= 0.08 {
-                        room.find_counterexamples(&ca, &cb)
-                            .into_iter()
-                            .map(|(name, _)| name)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    trace.logic_violation = Some(viol_bwd);
-                    trace.logic_compat_vol = Some(compatible_volume(&raw_a, &raw_b));
-                    trace.logic_counterexamples = ces.clone();
-                    let verdict = if viol_fwd < 0.08 && viol_bwd < 0.08 {
-                        format!(
-                            "成立：{} 确实会引发 {}，且在逻辑房「{}」中无其他替代成因（viol_fwd={:.4}）",
-                            cb, ca, rname, viol_fwd
-                        )
-                    } else if viol_fwd < 0.08 && !ces.is_empty() {
-                        format!(
-                            "不必然唯一：虽然 {} ⇒ {}（viol={:.4}），但 {} 并非只能由 {} 引起，还存在其他独立成因：{}（反推 viol={:.4}）",
-                            cb,
-                            ca,
-                            viol_fwd,
-                            ca,
-                            cb,
-                            ces.join("、"),
-                            viol_bwd
-                        )
-                    } else if viol_fwd < 0.08 {
-                        format!(
-                            "可能但非唯一必然：{} ⇒ {} 成立（viol={:.4}），但不能仅凭 {} 倒推必为 {}（反推 viol={:.4}）",
-                            cb, ca, viol_fwd, ca, cb, viol_bwd
-                        )
-                    } else {
-                        format!(
-                            "不成立：{} ⇏ {}（逻辑房「{}」，viol={:.4}）",
-                            cb, ca, rname, viol_fwd
-                        )
-                    };
-                    trace.latency_us = t0.elapsed().as_micros();
-                    return UnifiedQaOutcome {
-                        kind: QaResolutionKind::LogicMultiHopVerified,
-                        answer: verdict,
-                        material_hits,
-                        gap_recovery: None,
-                        trace,
-                    };
-                }
 
                 let pi_a = if pa { raw_a } else { negate_proj(&raw_a) };
                 let pi_b = if pb { raw_b } else { negate_proj(&raw_b) };
