@@ -1523,8 +1523,8 @@ impl HermitCrabV2 {
         // 3. Passage-Grounded Reading Comprehension, Summary, & Chronological Auto-Outline Writing
         if out.kind == QaResolutionKind::HippocampusVerbatim {
             if let Some(top_hit) = out.material_hits.first() {
-                let clauses = h5.same_source_passage_clauses(top_hit.entry_id, 5);
-                let passage: String = clauses
+                let mut clauses = h5.same_source_passage_clauses(top_hit.entry_id, 5);
+                let mut passage: String = clauses
                     .iter()
                     .map(|c| {
                         let t = c.trim();
@@ -1535,6 +1535,43 @@ impl HermitCrabV2 {
                         }
                     })
                     .collect();
+                // Pure set-cover multi-document evidence aggregation (zero hardcoded rules):
+                // if a lower-ranked recalled passage covers a ≥2-char query token missing from
+                // `top_hit` and has solid relevance, append it so cross-document facts stay visible!
+                if out.material_hits.len() >= 2 && !asks_summary && !asks_writing {
+                    let q_multi: Vec<String> = self
+                        .segment_open_words(trimmed)
+                        .into_iter()
+                        .filter(|t| {
+                            t.chars().count() >= 2
+                                && t.chars()
+                                    .any(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                        })
+                        .collect();
+                    let mut appended = 0usize;
+                    for sec in out.material_hits.iter().skip(1).take(3) {
+                        if appended >= 2 || sec.surface_sim < 0.45 {
+                            continue;
+                        }
+                        let st = sec.verbatim_text.trim();
+                        if st.is_empty() || passage.contains(st) {
+                            continue;
+                        }
+                        let adds_new = q_multi
+                            .iter()
+                            .any(|qt| !passage.contains(qt.as_str()) && st.contains(qt.as_str()));
+                        if adds_new {
+                            let s_norm = if st.ends_with('。') || st.ends_with('！') || st.ends_with('？') {
+                                st.to_string()
+                            } else {
+                                format!("{}。", st)
+                            };
+                            passage.push_str(&s_norm);
+                            clauses.push(st.to_string());
+                            appended += 1;
+                        }
+                    }
+                }
 
                 if asks_summary && clauses.len() >= 2 {
                     let t0 = std::time::Instant::now();
@@ -1585,6 +1622,29 @@ impl HermitCrabV2 {
                 let focused_passage = self.select_evidence_passage(&passage, trimmed);
                 let prompt = format!("[阅读问答] 短文:{} | 问题:{}", focused_passage, trimmed);
                 if let Some(ans) = h5.speak_prompt_guarded(&prompt, 130, 1.05, 8) {
+                    let norm_s = |s: &str| -> String {
+                        s.chars()
+                            .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c))
+                            .collect()
+                    };
+                    let echo_blocked = {
+                        let na = norm_s(&ans);
+                        let nq = norm_s(trimmed);
+                        !na.is_empty() && !nq.is_empty() && na == nq
+                    };
+                    if echo_blocked {
+                        let fallback = if !focused_passage.trim().is_empty() {
+                            focused_passage.clone()
+                        } else {
+                            passage.clone()
+                        };
+                        let note = format!(
+                            "推理层归集同源段落({}句) -> 拦截复读问句，直出证据句 | 说话={}ms",
+                            clauses.len(),
+                            t0.elapsed().as_millis()
+                        );
+                        return ("阅读理解·证据直出", fallback, note, None);
+                    }
                     let is_abstain = ans.contains("没有提到")
                         || ans.contains("未提及")
                         || ans.contains("没有说明")
