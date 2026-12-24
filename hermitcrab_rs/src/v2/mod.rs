@@ -1560,7 +1560,9 @@ impl HermitCrabV2 {
                         let adds_new = q_multi
                             .iter()
                             .any(|qt| !passage.contains(qt.as_str()) && st.contains(qt.as_str()));
-                        if adds_new {
+                        let strong_dual = sec.recall_source == MaterialRecallSource::DualConfirmed
+                            && sec.surface_sim >= top_hit.surface_sim * 0.92;
+                        if adds_new || strong_dual {
                             let s_norm = if st.ends_with('。') || st.ends_with('！') || st.ends_with('？') {
                                 st.to_string()
                             } else {
