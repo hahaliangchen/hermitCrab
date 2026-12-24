@@ -258,6 +258,30 @@ pub struct HermitCrabV2 {
     pub dialogue: DialogueContext,
 }
 
+/// Explicit Reasoning-Layer evidence verdict (reclaims refusal authority from the speaking organ!).
+/// The speaking organ (`512D` realizer) ONLY realizes the verdict issued here — it must not
+/// unilaterally decide whether to answer, reason across hops, or abstain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvidenceVerdict {
+    /// Locked evidence directly supports answering from `focused_passage`.
+    Answer {
+        focused_passage: String,
+        matched_slots: usize,
+        total_slots: usize,
+    },
+    /// Partial evidence exists, but a required bridge/switch relation is missing — suitable for
+    /// retrieval/follow-up question or self-iteration gap filling rather than blind guessing.
+    NeedBridge {
+        focused_passage: String,
+        missing_cues: Vec<String>,
+    },
+    /// Evidence lacks key target relation/attribute slots (honest abstention issued by Reasoning Layer).
+    Abstain {
+        missing_cues: Vec<String>,
+        reason: String,
+    },
+}
+
 impl HermitCrabV2 {
     pub fn new(rel_names: &[&str], self_name: &str, seed: u64) -> Self {
         let mut hb_cfg = HippocampusV2Config::default();
@@ -469,6 +493,70 @@ impl HermitCrabV2 {
             passage.to_string()
         } else {
             kept.join("")
+        }
+    }
+
+    /// Reasoning-Layer explicit evidence sufficiency verdict (ZERO hardcoded Chinese keyword lists!).
+    /// Computes which substantive `≥2`-char query content slots are grounded in the locked passage
+    /// versus missing — so refusal/bridge decisions belong strictly to the Reasoning Layer rather
+    /// than being silently delegated to the `512D` speaking organ.
+    pub fn judge_evidence_verdict(&self, passage: &str, query: &str) -> EvidenceVerdict {
+        let focused = self.select_evidence_passage(passage, query);
+        if focused.trim().is_empty() {
+            return EvidenceVerdict::Abstain {
+                missing_cues: Vec::new(),
+                reason: "空证据".to_string(),
+            };
+        }
+        let is_punct = |t: &str| {
+            t.chars()
+                .all(|c| !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c))
+        };
+        let q_slots: Vec<String> = self
+            .segment_open_words(query)
+            .into_iter()
+            .filter(|t| !is_punct(t) && t.chars().count() >= 2)
+            .collect();
+        let mut uniq_slots: Vec<String> = Vec::new();
+        for s in q_slots {
+            if !uniq_slots.contains(&s) {
+                uniq_slots.push(s);
+            }
+        }
+        // Pure 1-char / zero-overlap follow-up (e.g. "他后来把它怎么样了？"): leave active passage intact
+        if uniq_slots.is_empty() {
+            return EvidenceVerdict::Answer {
+                focused_passage: focused,
+                matched_slots: 0,
+                total_slots: 0,
+            };
+        }
+        let mut matched = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for slot in &uniq_slots {
+            if focused.contains(slot.as_str()) {
+                matched += 1;
+            } else {
+                missing.push(slot.clone());
+            }
+        }
+        let total = uniq_slots.len();
+        if matched == 0 {
+            EvidenceVerdict::Abstain {
+                missing_cues: missing,
+                reason: "证据中无匹配的目标关系/概念槽位".to_string(),
+            }
+        } else if missing.is_empty() || matched * 2 >= total {
+            EvidenceVerdict::Answer {
+                focused_passage: focused,
+                matched_slots: matched,
+                total_slots: total,
+            }
+        } else {
+            EvidenceVerdict::NeedBridge {
+                focused_passage: focused,
+                missing_cues: missing,
+            }
         }
     }
 
