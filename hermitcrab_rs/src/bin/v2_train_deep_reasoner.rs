@@ -39,6 +39,8 @@ struct CausalRow {
 struct AnalogyRow {
     #[allow(dead_code)]
     archetype: String,
+    #[serde(default)]
+    neg_kind: String,
     anchor: String,
     pos_iso: String,
     neg_trap: String,
@@ -329,14 +331,17 @@ fn step_token_operator_contrast(
     tot_loss
 }
 
-/// Cross-domain structural analogy margin step (`BridgeQK64` + `ClampedRelay4096`):
-/// Pulls `(anchor, zero_overlap_iso)` closer than `(anchor, same_domain_surface_trap)` by `margin=0.35`!
+/// Cross-domain structural analogy margin + counterfactual outcome-flip repulsion step:
+/// Pulls `(anchor, zero_overlap_iso)` above `(anchor, neg)` by `margin` AND caps `s_neg <= neg_cap`
+/// on minimal-intervention outcome-flipped & cross-archetype negatives so `BridgeQK64` cannot cheat
+/// via shared setup nouns or shared connectives (`竟/最后/彻底`)!
 fn step_analogy_triplet_bridge(
     br: &DecoupledBridgeQK64,
     ys_a: &[Vec64],
     ys_p: &[Vec64],
     ys_n: &[Vec64],
     margin: f64,
+    neg_cap: f64,
     weight: f64,
     grad: &mut BridgeQKGrad,
 ) -> (f64, bool) {
@@ -347,23 +352,51 @@ fn step_analogy_triplet_bridge(
     let s_pos = dot64(&ua, &up);
     let s_neg = dot64(&ua, &un);
     let correct = s_pos > s_neg;
-    let diff = margin - (s_pos - s_neg);
-    if diff <= 0.0 {
-        return (0.0, correct);
-    }
-    let loss = weight * diff * diff;
-    let coeff = 2.0 * weight * diff;
+
+    let mut loss = 0.0;
     let mut g_ua = [0.0; D];
     let mut g_up = [0.0; D];
     let mut g_un = [0.0; D];
-    for d in 0..D {
-        g_ua[d] = coeff * (un[d] - up[d]);
-        g_up[d] = -coeff * ua[d];
-        g_un[d] = coeff * ua[d];
+
+    // 1. Pairwise relative margin: `s_pos - s_neg >= margin`
+    let diff = margin - (s_pos - s_neg);
+    if diff > 0.0 {
+        loss += weight * diff * diff;
+        let coeff = 2.0 * weight * diff;
+        for d in 0..D {
+            g_ua[d] += coeff * (un[d] - up[d]);
+            g_up[d] += -coeff * ua[d];
+            g_un[d] += coeff * ua[d];
+        }
     }
-    backprop_bridge_sentence_struct(br, &p1a, &p2a, &da, &ra, dena, &g_ua, grad);
-    backprop_bridge_sentence_struct(br, &p1p, &p2p, &dp, &rp, denp, &g_up, grad);
-    backprop_bridge_sentence_struct(br, &p1n, &p2n, &dn, &rn, denn, &g_un, grad);
+    // 2. Absolute counterfactual repulsion: push outcome-flipped / cross-arch `s_neg <= neg_cap`
+    let neg_exc = s_neg - neg_cap;
+    if neg_exc > 0.0 {
+        let w_neg = 0.75 * weight;
+        loss += w_neg * neg_exc * neg_exc;
+        let coeff = 2.0 * w_neg * neg_exc;
+        for d in 0..D {
+            g_ua[d] += coeff * un[d];
+            g_un[d] += coeff * ua[d];
+        }
+    }
+    // 3. Anchor-positive cohesion floor: keep genuine zero-overlap isomorphic `s_pos >= 0.65`
+    let pos_def = 0.65 - s_pos;
+    if pos_def > 0.0 {
+        let w_pos = 0.45 * weight;
+        loss += w_pos * pos_def * pos_def;
+        let coeff = -2.0 * w_pos * pos_def;
+        for d in 0..D {
+            g_ua[d] += coeff * up[d];
+            g_up[d] += coeff * ua[d];
+        }
+    }
+
+    if loss > 0.0 {
+        backprop_bridge_sentence_struct(br, &p1a, &p2a, &da, &ra, dena, &g_ua, grad);
+        backprop_bridge_sentence_struct(br, &p1p, &p2p, &dp, &rp, denp, &g_up, grad);
+        backprop_bridge_sentence_struct(br, &p1n, &p2n, &dn, &rn, denn, &g_un, grad);
+    }
     (loss, correct)
 }
 
@@ -450,11 +483,22 @@ fn main() {
     let t0 = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     let pol_only = args.iter().any(|a| a == "--pol-only");
+    let corpus_dir_str = args
+        .windows(2)
+        .find(|w| w[0] == "--corpus-dir")
+        .map(|w| w[1].as_str())
+        .unwrap_or("checkpoints/implicit_reasoning_corpus_v2");
+    let out_dir_str = args
+        .windows(2)
+        .find(|w| w[0] == "--out-dir")
+        .map(|w| w[1].as_str())
+        .unwrap_or("checkpoints/v2_ab_exp/run_v2_40k_counterfactual_reasoner");
     let base_ckpt_p = Path::new("checkpoints/v2_ab_exp/run_v2_40k_pure/v2_formal_full.hcv2");
     let h512_p = Path::new("checkpoints/v2_hippo_512_grad_v3/hippo_512d.hcb");
-    let causal_p = Path::new("checkpoints/implicit_reasoning_corpus/implicit_causal_pairs.jsonl");
-    let analogy_p = Path::new("checkpoints/implicit_reasoning_corpus/implicit_analogy_triplets.jsonl");
-    let out_dir = Path::new("checkpoints/v2_ab_exp/run_v2_40k_deep_reasoner");
+    let corpus_dir = Path::new(corpus_dir_str);
+    let causal_p = corpus_dir.join("implicit_causal_pairs.jsonl");
+    let analogy_p = corpus_dir.join("implicit_analogy_triplets.jsonl");
+    let out_dir = Path::new(out_dir_str);
     fs::create_dir_all(out_dir).expect("mkdir out_dir");
 
     if pol_only {
@@ -542,8 +586,6 @@ fn main() {
             };
             let src_e = src_s + row.src.len();
             let dst_e = dst_s + row.dst.len();
-            let mid_lo = src_e.min(dst_e);
-            let mid_hi = src_s.max(dst_s);
             let mut raw_op_indices = Vec::new();
             let mut raw_concept_indices = Vec::new();
             let mut cursor = 0usize;
@@ -556,7 +598,10 @@ fn main() {
                     let in_dst = ts < dst_e && dst_s < te;
                     if in_src || in_dst {
                         raw_concept_indices.push(ti);
-                    } else if ts >= mid_lo && te <= mid_hi {
+                    } else {
+                        // Train ALL prefix/infix/suffix non-concept operator tokens
+                        // (`如果/只要/一旦/只有/没有/源于/是因为/随之/跟着`), eliminating
+                        // glued-prefix concept errors!
                         raw_op_indices.push(ti);
                     }
                 }
@@ -578,20 +623,61 @@ fn main() {
         })
         .collect();
 
-    // Pre-tokenize all cross-domain analogy triplets in parallel!
+    // Deduplicate all unique analogy sentences BEFORE running 512D Hippocampus segmentation
+    // (200 unique sentences across 4,800 triplets -> 70x faster preprocessing!).
+    let mut uniq_ana_sents: Vec<String> = Vec::new();
+    {
+        let mut seen = rustc_hash::FxHashSet::default();
+        for row in &analogy_rows {
+            for s in [&row.anchor, &row.pos_iso, &row.neg_trap] {
+                if seen.insert(s.clone()) {
+                    uniq_ana_sents.push(s.clone());
+                }
+            }
+        }
+    }
+    let ana_cache: rustc_hash::FxHashMap<String, (Vec<Vec64>, Vec<Vec64>)> = uniq_ana_sents
+        .par_iter()
+        .map(|s| {
+            let ts = seg_fn(s);
+            let ys = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &ts);
+            let ws = ckpt.word_conv_role.convert_clause_strings(&ts);
+            (s.clone(), (ys, ws))
+        })
+        .collect();
+
+    // Pre-tokenize all cross-domain counterfactual analogy triplets from cache in < 10ms!
     struct EncAnalogy {
+        neg_kind: u8, // 0=neutral, 1=cross_arch, 2=flip_cross_domain, 3=flip_same_setup
         ys_a: Vec<Vec64>,
         ys_p: Vec<Vec64>,
         ys_n: Vec<Vec64>,
+        wa: Vec<Vec64>,
+        wp: Vec<Vec64>,
+        wn: Vec<Vec64>,
     }
     let enc_analogy: Vec<EncAnalogy> = analogy_rows
-        .par_iter()
+        .iter()
         .filter_map(|row| {
-            let ya = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.anchor));
-            let yp = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.pos_iso));
-            let yn = convert_clause_hybrid_v2(&ckpt.word_conv_role, &ckpt.char_conv_role, &seg_fn(&row.neg_trap));
+            let (ya, wa) = ana_cache.get(&row.anchor)?;
+            let (yp, wp) = ana_cache.get(&row.pos_iso)?;
+            let (yn, wn) = ana_cache.get(&row.neg_trap)?;
+            let nk = match row.neg_kind.as_str() {
+                "flip_same_setup" => 3,
+                "flip_cross_domain" => 2,
+                "cross_arch" => 1,
+                _ => 0,
+            };
             if ya.len() >= 3 && yp.len() >= 3 && yn.len() >= 3 {
-                Some(EncAnalogy { ys_a: ya, ys_p: yp, ys_n: yn })
+                Some(EncAnalogy {
+                    neg_kind: nk,
+                    ys_a: ya.clone(),
+                    ys_p: yp.clone(),
+                    ys_n: yn.clone(),
+                    wa: wa.clone(),
+                    wp: wp.clone(),
+                    wn: wn.clone(),
+                })
             } else {
                 None
             }
@@ -613,9 +699,9 @@ fn main() {
     // STAGE 1: Deep Joint Training of `BridgeQK64` (10 epochs: Causal + Operator + Analogy!)
     // =========================================================================
     let mut rng = Rng64::new(20261223);
-    let epochs = 12usize;
-    let batch_c = 24usize;
-    let batch_a = 24usize;
+    let epochs = 10usize;
+    let batch_c = 28usize;
+    let batch_a = 28usize;
     println!("\n  [阶段 1/3 · 深训 BridgeQK64（隐性因果方向 + 隐性算子边界 + 零词重叠结构类比，{} 轮）]", epochs);
 
     let mut c_ord: Vec<usize> = (0..enc_causal.len()).collect();
@@ -695,7 +781,11 @@ fn main() {
                         &br, &item.ys, item.src_i, item.dst_i, &p_bg, 0.78, true, 1.0 * inv_bc, &mut grad, &mut g_p_bg,
                     );
                     l_caus_sum += step_causal_bridge_pair(
-                        &br, &item.ys, item.src_i, item.dst_i, &p_imp, -0.15, false, 0.8 * inv_bc, &mut grad, &mut g_p_imp,
+                        &br, &item.ys, item.src_i, item.dst_i, &p_imp, -0.20, false, 0.9 * inv_bc, &mut grad, &mut g_p_imp,
+                    );
+                    // Also push reversed direction of non-causal/temporal pairs away from `p_imp`!
+                    l_caus_sum += step_causal_bridge_pair(
+                        &br, &item.ys, item.dst_i, item.src_i, &p_imp, -0.20, false, 0.7 * inv_bc, &mut grad, &mut g_p_imp,
                     );
                 }
                 l_op_sum += step_token_operator_contrast(
@@ -714,20 +804,32 @@ fn main() {
                 );
             }
 
-            // B. Cross-domain zero-overlap structural analogy triplet batch
+            // B. Cross-domain counterfactual structural analogy triplet batch
             let inv_ba = 1.0 / (batch_a as f64);
             for k in 0..batch_a {
                 let idx = a_ord[(st * batch_a + k) % a_ord.len()];
                 let tr = &enc_analogy[idx];
+                let (margin, neg_cap, w_mult) = match tr.neg_kind {
+                    3 => (0.60, 0.20, 3.2), // flip_same_setup
+                    2 => (0.58, 0.20, 3.0), // flip_cross_domain
+                    1 => (0.52, 0.22, 2.5), // cross_arch
+                    _ => (0.55, 0.25, 2.8), // neutral + 3-chunk surface trap
+                };
+                // Alternate hybrid & word-only converter views so BOTH inference paths generalize!
+                let (ya, yp, yn) = if (st + k) % 2 == 0 {
+                    (&tr.ys_a, &tr.ys_p, &tr.ys_n)
+                } else {
+                    (&tr.wa, &tr.wp, &tr.wn)
+                };
                 let (la, ok) = step_analogy_triplet_bridge(
-                    &br, &tr.ys_a, &tr.ys_p, &tr.ys_n, 0.52, 2.8 * inv_ba, &mut grad,
+                    &br, ya, yp, yn, margin, neg_cap, w_mult * inv_ba, &mut grad,
                 );
                 l_ana_sum += la;
                 if ok { ana_ok += 1; }
                 ana_tot += 1;
             }
 
-            br.apply_grad(&grad, lr, 1e-4);
+            br.apply_grad(&grad, lr, 6e-4);
             // Update unit-sphere prototypes cleanly
             for d in 0..D {
                 p_imp[d] -= lr_proto * g_p_imp[d].clamp(-1.0, 1.0);
@@ -852,8 +954,12 @@ fn main() {
     ckpt.role_shell_mu[0] = new_mu;
     ckpt.r_imp_proto = new_r_imp;
     ckpt.r_bg_proto = new_r_bg;
-    ckpt.run_id = "run_v2_40k_deep_reasoner".to_string();
-    ckpt.profile = "deep_implicit_reasoner_40k".to_string();
+    ckpt.run_id = out_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("run_v2_40k_counterfactual_reasoner")
+        .to_string();
+    ckpt.profile = "counterfactual_implicit_reasoner_40k".to_string();
 
     let audit = ckpt.audit_0bit();
     let out_file = out_dir.join("v2_formal_full.hcv2");

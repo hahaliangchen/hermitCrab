@@ -1406,23 +1406,36 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                     }
                     let r_ab = self.centered_bridge_vec(raw, a, b, &mut base_seg);
                     let r_ba = self.centered_bridge_vec(raw, b, a, &mut base_seg);
-                    let s_imp = cos64(&r_ab, &self.r_imp_proto);
-                    let s_rev = cos64(&r_ba, &self.r_imp_proto);
-                    let s_bg = cos64(&r_ab, &self.r_bg_proto);
-                    // Scale-invariant pure geometric causal score (works cleanly from 15k up to 100k+):
-                    // combines semantic implication-vs-co-occurrence contrast `(s_imp - s_bg)` with
-                    // directional asymmetry `0.5 * (s_imp - s_rev)` (ZERO hardcoded cue words!).
-                    let asym = (s_imp - s_bg) + 0.5 * (s_imp - s_rev);
-                    let accepted = s_imp > 0.15 && asym > 0.15;
-                    let cand = ExtractedCausalEdge {
-                        sentence: raw.to_string(),
-                        src: a.clone(),
-                        dst: b.clone(),
-                        s_imp,
-                        s_rev,
-                        s_bg,
-                        asym_score: asym,
-                        accepted,
+                    // Score BOTH directions (`a -> b` forward AND `b -> a` reversed causal/necessary
+                    // attribution like `B源于A` / `B是因为A`) symmetrically via pure geometric asymmetry!
+                    let s_imp_ab = cos64(&r_ab, &self.r_imp_proto);
+                    let s_imp_ba = cos64(&r_ba, &self.r_imp_proto);
+                    let s_bg_ab = cos64(&r_ab, &self.r_bg_proto);
+                    let s_bg_ba = cos64(&r_ba, &self.r_bg_proto);
+                    let asym_ab = (s_imp_ab - s_bg_ab) + 0.5 * (s_imp_ab - s_imp_ba);
+                    let asym_ba = (s_imp_ba - s_bg_ba) + 0.5 * (s_imp_ba - s_imp_ab);
+                    let cand = if asym_ba > asym_ab {
+                        ExtractedCausalEdge {
+                            sentence: raw.to_string(),
+                            src: b.clone(),
+                            dst: a.clone(),
+                            s_imp: s_imp_ba,
+                            s_rev: s_imp_ab,
+                            s_bg: s_bg_ba,
+                            asym_score: asym_ba,
+                            accepted: s_imp_ba > 0.15 && asym_ba > 0.15,
+                        }
+                    } else {
+                        ExtractedCausalEdge {
+                            sentence: raw.to_string(),
+                            src: a.clone(),
+                            dst: b.clone(),
+                            s_imp: s_imp_ab,
+                            s_rev: s_imp_ba,
+                            s_bg: s_bg_ab,
+                            asym_score: asym_ab,
+                            accepted: s_imp_ab > 0.15 && asym_ab > 0.15,
+                        }
                     };
                     if best
                         .as_ref()

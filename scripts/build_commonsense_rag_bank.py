@@ -90,13 +90,20 @@ def clean_sci_textbooks(root: Path, char2id: Dict[str, int], seen: Set[str]) -> 
     out: List[Dict] = []
     sci_dir = root / "data/china_textbook"
     good_cues = ("是", "叫做", "因为", "可以", "产生", "引起", "需要", "组成", "作用", "原理", "变化", "能量", "地球", "太阳", "植物", "动物", "空气", "水分", "电流", "磁铁")
-    bad_cues = ("画一画", "填一填", "记录表", "实验报告", "小组讨论", "观察图", "活动手册", "第 ", "页", "（1）", "（2）", "思考题", "教科版", "人教版", "义务教育")
+    bad_cues = (
+        "画一画", "填一填", "记录表", "实验报告", "小组讨论", "观察图", "活动手册", "第 ", "页",
+        "（1）", "（2）", "思考题", "教科版", "人教版", "义务教育", "上述实验", "下列", "哪一项",
+        "发生了什么", "为什么", "什么变化", "想一想", "说一说", "做一做", "试一试", "测一测", "如图", "图所示",
+    )
+    numbered_prefix_re = re.compile(r"^\d+[\.、\)）]")
     for p in sorted(sci_dir.glob("sci_g[1-6]_[12].txt")):
         raw = p.read_text(encoding="utf-8", errors="ignore")
         raw = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", raw)
         for sent in re.split(r"[。！？\n]", raw):
             s = re.sub(r"\s+", "", sent).strip()
             if not (18 <= len(s) <= 95):
+                continue
+            if numbered_prefix_re.match(s) or "?" in s or "？" in s or "什么" in s or "怎么" in s:
                 continue
             if any(b in s for b in bad_cues):
                 continue

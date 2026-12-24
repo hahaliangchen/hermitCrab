@@ -289,8 +289,82 @@ impl MathHippocampus512 {
             8,
         );
 
+        let is_err_check_q = question.contains("判断对错")
+            || question.contains("对不对")
+            || question.contains("对吗");
+
+        let mut tool_calls = tool_calls;
         let missing_condition = raw_trace.trim_start().starts_with("缺条件:");
-        let final_conclusion = if missing_condition {
+        let mut verified_check = tool_calls
+            .iter()
+            .rev()
+            .find_map(|c| c.passed_check);
+
+        // Hard closed-loop arithmetic verification guard for `判断对错 / 对不对 / 对吗` questions:
+        // Directly cross-check any explicit equation `lhs = rhs` in the user's question via exact
+        // `math_kernel` so dropped parentheses (`(11+4)×9=47`) or autoregressive `"正确"` recitals
+        // after `check=FAIL` (`11+4×9=135`) can NEVER slip through!
+        let mut kernel_verdict_override: Option<String> = None;
+        if is_err_check_q && question.contains('=') {
+            let norm: String = question
+                .chars()
+                .map(|c| match c {
+                    '×' => '*',
+                    '÷' => '/',
+                    '（' => '(',
+                    '）' => ')',
+                    '－' | '—' => '-',
+                    '＋' => '+',
+                    _ => c,
+                })
+                .collect();
+            let is_expr_ch = |c: char| {
+                c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '(' | ')' | '.' | '=')
+            };
+            // Extract the contiguous arithmetic equation span containing `=`
+            if let Some(eq_pos) = norm.find('=') {
+                let bytes = norm.as_bytes();
+                let mut l = eq_pos;
+                while l > 0 && is_expr_ch(bytes[l - 1] as char) {
+                    l -= 1;
+                }
+                let mut r = eq_pos + 1;
+                while r < bytes.len() && is_expr_ch(bytes[r] as char) {
+                    r += 1;
+                }
+                let eq_str = &norm[l..r];
+                if let Some((lhs, rhs)) = eq_str.split_once('=') {
+                    if !lhs.is_empty() && !rhs.is_empty() {
+                        if let (Ok(val_l), Ok(val_r), Ok(chk)) = (
+                            exec_math_call(&format!("calc({})", lhs)),
+                            exec_math_call(&format!("calc({})", rhs)),
+                            exec_math_call(&format!("check({}=={})", lhs, rhs)),
+                        ) {
+                            let disp_lhs = lhs.replace('*', "×").replace('/', "÷");
+                            let passed = chk.passed_check.unwrap_or(false);
+                            verified_check = Some(passed);
+                            tool_calls.push(val_l.clone());
+                            tool_calls.push(chk);
+                            if passed {
+                                kernel_verdict_override = Some(format!(
+                                    "正确，按四则运算顺序精确计算 {}={}，与等式一致（math_kernel 验算=PASS）。",
+                                    disp_lhs, val_l.value_str
+                                ));
+                            } else {
+                                kernel_verdict_override = Some(format!(
+                                    "错误，按四则运算顺序精确计算 {}={}，并不等于 {}（math_kernel 验算=FAIL）。",
+                                    disp_lhs, val_l.value_str, val_r.value_str
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut final_conclusion = if let Some(ov) = kernel_verdict_override {
+            ov
+        } else if missing_condition {
             raw_trace
                 .trim_start()
                 .trim_start_matches("缺条件:")
@@ -302,10 +376,11 @@ impl MathHippocampus512 {
             raw_trace.trim().to_string()
         };
 
-        let verified_check = tool_calls
-            .iter()
-            .rev()
-            .find_map(|c| c.passed_check);
+        // Hard closed-loop anti-hallucination gate: if deterministic `math_kernel` returned
+        // `check=FAIL` on ANY non-verification problem, NEVER emit the planner's fabricated answer!
+        if !is_err_check_q && verified_check == Some(false) {
+            final_conclusion = "验算未通过（math_kernel check=FAIL）：当前列式与题意条件冲突或缺少必要条件，拒绝采信未验真结论。".to_string();
+        }
 
         // Parse clean human-readable step beats for Dual-Hippocampus handover to Chinese Hippocampus #1!
         let mut step_beats: Vec<String> = Vec::new();
