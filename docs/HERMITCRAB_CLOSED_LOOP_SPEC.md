@@ -1619,6 +1619,15 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
         - **诚实局限**：纯 `512D` 解码嘴在无显式句级检索排位配合时，`R1-打败谁/交出啥/出生年` 与 `R2-手段` 仍偶发跨句挑错（建议后续由海马体 `recall_materials` 先锁证据句再交表达嘴摘答）。
       - **全 4 组联合只读审计**（[audit_memorization_vs_reasoning.rs](../hermitcrab_rs/examples/audit_memorization_vs_reasoning.rs) 支持 `QDIR_HEAD`/`GL8_HEAD`/`MATH_HCR`/`ZH_HCR`）：全组 `0-bit = true (8/8 & 9/9)`，**组 1 `1A/1C 10/10` + `1D pos-flip=+0.655`、组 2 治愈模板查表并打通 `C2=1020米`、组 3 打破盲拒答并修好 `R2-戴琳`、零覆盖旧正式权重**。
 
+    - **第四十八轮（第①步收口：`select_evidence_passage` 纯香农句子级信息增益锁句修复 `v4.9` 跨句串答 + 发现 `math v3/v3.1` 丢失 `[数学解题] 题:` 前缀并启动 `v3.2` 热启动训练，2026-12-24）**：
+      - **语文阅读问答句子级证据锁定（零硬编码停用词、零均值稀释）**：在 [mod.rs](../hermitcrab_rs/src/v2/mod.rs) 新增 `select_evidence_passage` 并接入两处 `[阅读问答]` 调用点与 [audit_memorization_vs_reasoning.rs](../hermitcrab_rs/examples/audit_memorization_vs_reasoning.rs) 组 3：
+        1. 用纯香农句间区分自信息 **`ln(N / df)`** 替代 `ln(1 + N / df)`，全句共现词严格贡献 `0.0` 比特；
+        2. 对 `≥2` 字词改用字面子串存在性统计 `df`，消除开放分词边界抖动（实测 `R1` 首句把「塞利姆」切为 `["塞","利姆"]`、次句切为 `["塞利姆"]`，原 token 匹配误把 `塞利姆` 当成次句 `df=1` 独有词导致错锁）；
+        3. 若无 `≥2` 字区分词匹配（如多轮零重叠指代 `他后来把它怎么样了？`），不裁剪全文。
+      - **实测结果（`v4.9`, 全组 `0-bit = true`）**：组 3 达成 **`8/9`**（`R1-多少钱` 拒答、`R1-城堡` 拒答、**`R1-打败谁` 锁首句 → `马木路克苏丹`**、**`R1-交出啥` 锁次句 → `哈里发`**、`R2-手段` 原文/篡改双锁首句全对、`R2-戴琳` 原文/篡改双锁次句全对）；**`v2_conversation_exam` 保持 `19/19 (100.0%, 0-bit 9/9)`**。
+      - **诚实局限**：`R1-冷门未提(出生年)` 锁句器已正确保留全文未误锁，但 `v4.9` 纯解码器因 `哪一年` 与首句 `1517年` 表面共现仍未拒答（属 `512D` 表达嘴时间类拒答能力边界，不靠硬编码规则作弊）。
+      - **重大发现并启动第②步 `math v3.2`**：查明 `build_math_hippocampus_corpus_v3.py` 的 `make_row_safe` 丢失了 **`[数学解题] 题:`** 前缀（而 Rust [math_hippo.rs](../hermitcrab_rs/src/hippocampus_v2/math_hippo.rs) 与 16 题盲考始终带此前缀），导致 `v3`/`v3.1` 全部最小对比题均在无前缀分布外训练。新建 [build_math_hippocampus_corpus_v32.py](../scripts/build_math_hippocampus_corpus_v32.py)（`215k/7.5k`, 100% 强制前缀断言, `error_verify 判断对错 P=3062/F=3020 | 有人把 P=2998/F=2940`, 强化 `motion`/`boats`/`dozen=3895`/`missing_qty=8094`, `leak_hits=0`）与 [train_math_hippocampus_v32_a100.py](../scripts/train_math_hippocampus_v32_a100.py)（热启动自 `v2 16/16` `.pt`），已于 `10.10.10.201 GPU 4` 启动 8 轮训练。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：

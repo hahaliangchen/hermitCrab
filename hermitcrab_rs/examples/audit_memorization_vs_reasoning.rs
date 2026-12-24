@@ -304,12 +304,14 @@ fn run_audit() {
             ("R2-篡改原文(戴琳)", p_tourism_cf, "戴琳代表球队出赛了吗？", "期望: 代表球队首发出赛并打入两球"),
         ];
         for (label, para, q, expect) in rc_cases {
-            let prompt = format!("[阅读问答] 短文:{} | 问题:{}", para, q);
+            let focused = eng.select_evidence_passage(para, q);
+            let prompt = format!("[阅读问答] 短文:{} | 问题:{}", focused, q);
             let ans = h5
                 .speak_prompt_guarded(&prompt, 128, 1.05, 8)
                 .unwrap_or_else(|| "<NONE>".to_string());
             println!("  • {:20} | {}", label, expect);
             println!("    问: {}", q);
+            println!("    锁: {}", focused);
             println!("    答: {}", ans);
         }
         let (ok3, n3, t3) = eng.audit_0bit_integrity();

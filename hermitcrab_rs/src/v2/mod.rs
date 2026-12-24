@@ -359,6 +359,119 @@ impl HermitCrabV2 {
         self.hippo_512 = Some(hb512);
     }
 
+    /// Pure information-theoretic sentence evidence locker (zero hardcoded stopwords, zero averaging!):
+    /// splits `passage` into real sentences, segments with Hippocampus's own open-vocab tokenizer,
+    /// and retains the highest IDF-weighted matched sentence(s) (`>= 0.72 * best_score`) so the
+    /// `512D` speaking organ answers strictly from the question-relevant evidence sentence(s)
+    /// without recency or first-sentence copy bias.
+    pub fn select_evidence_passage(&self, passage: &str, query: &str) -> String {
+        let mut sents: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for ch in passage.chars() {
+            cur.push(ch);
+            if matches!(ch, '。' | '！' | '？' | '；') {
+                let t = cur.trim();
+                if t.chars().count() >= 4 {
+                    sents.push(t.to_string());
+                }
+                cur.clear();
+            }
+        }
+        let rem = cur.trim();
+        if rem.chars().count() >= 4 {
+            sents.push(rem.to_string());
+        }
+        if sents.len() <= 1 {
+            return passage.to_string();
+        }
+        // Tokenize query & sentences with open-vocab segmenter (pure content tokens, ignoring punct)
+        let is_punct = |t: &str| {
+            t.chars()
+                .all(|c| !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c))
+        };
+        let q_toks: Vec<String> = self
+            .segment_open_words(query)
+            .into_iter()
+            .filter(|t| !is_punct(t) && t.chars().count() >= 1)
+            .collect();
+        let mut q_uniq: Vec<String> = Vec::new();
+        for t in q_toks {
+            if !q_uniq.contains(&t) {
+                q_uniq.push(t);
+            }
+        }
+        if q_uniq.is_empty() {
+            return passage.to_string();
+        }
+        let s_toks: Vec<Vec<String>> = sents
+            .iter()
+            .map(|s| {
+                self.segment_open_words(s)
+                    .into_iter()
+                    .filter(|t| !is_punct(t))
+                    .collect()
+            })
+            .collect();
+        let n_s = sents.len() as f64;
+        // Pure Shannon sentence-discriminating self-information: `ln(N / df)`.
+        // Any token appearing in ALL sentences (`df == N`) yields strictly `0.0` bits so shared
+        // entities or ubiquitous particles never inflate a wrong sentence's ratio above threshold
+        // (zero hardcoded stopwords, zero averaging!).
+        let mut scores = vec![0.0f64; sents.len()];
+        let mut max_disc_chars = 0usize;
+        for qt in &q_uniq {
+            let qlen = qt.chars().count();
+            // For multi-char words, measure presence via substring so tokenizer boundary splits
+            // (e.g. `塞`+`利姆` vs `塞利姆`) never create a phantom df=1 signal on the wrong sentence!
+            let hits: Vec<bool> = if qlen >= 2 {
+                sents.iter().map(|s| s.contains(qt.as_str())).collect()
+            } else {
+                s_toks
+                    .iter()
+                    .map(|st| st.iter().any(|x| x == qt))
+                    .collect()
+            };
+            let df = hits.iter().filter(|&&h| h).count();
+            if df == 0 || df >= sents.len() {
+                continue;
+            }
+            // Each discriminating word contributes 1 self-info unit (length-invariant for ≥2 chars),
+            // so a multi-char transliterated name cannot drown out a unique predicate word.
+            let idf = (n_s / (df as f64)).ln();
+            let char_boost = if qlen >= 2 {
+                max_disc_chars = max_disc_chars.max(qlen);
+                1.0
+            } else {
+                0.35
+            };
+            for (i, &h) in hits.iter().enumerate() {
+                if h {
+                    scores[i] += idf * char_boost;
+                }
+            }
+        }
+        // Do not discard sentences on pure 1-char coreference/function-word overlap (e.g. "他后来把它怎么样了？")
+        if max_disc_chars < 2 {
+            return passage.to_string();
+        }
+        let best = scores.iter().copied().fold(0.0f64, f64::max);
+        if best <= 1e-9 {
+            return passage.to_string();
+        }
+        let keep_thr = best * 0.72;
+        let kept: Vec<&str> = sents
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| scores[*i] >= keep_thr)
+            .map(|(_, s)| s.as_str())
+            .collect();
+        if kept.is_empty() {
+            passage.to_string()
+        } else {
+            kept.join("")
+        }
+    }
+
     /// Cold-load optional entity-agnostic `QDirHead` sidecar (`keep` vs `flip`, zero hardcoded rules).
     pub fn load_qdir_head<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), String> {
         let head = projector_logic::QDirHead::load_from_json(path)?;
@@ -1469,7 +1582,8 @@ impl HermitCrabV2 {
                 // Default: Grounded Reading Comprehension QA (handles BOTH multi-sentence detail
                 // extraction AND HARD same-entity unanswerable abstention automatically!)
                 let t0 = std::time::Instant::now();
-                let prompt = format!("[阅读问答] 短文:{} | 问题:{}", passage, trimmed);
+                let focused_passage = self.select_evidence_passage(&passage, trimmed);
+                let prompt = format!("[阅读问答] 短文:{} | 问题:{}", focused_passage, trimmed);
                 if let Some(ans) = h5.speak_prompt_guarded(&prompt, 130, 1.05, 8) {
                     let is_abstain = ans.contains("没有提到")
                         || ans.contains("未提及")
@@ -2083,7 +2197,8 @@ impl HermitCrabV2 {
         }
 
         let t0 = std::time::Instant::now();
-        let prompt = format!("[阅读问答] 短文:{} | 问题:{}", passage, trimmed);
+        let focused_passage = self.select_evidence_passage(&passage, trimmed);
+        let prompt = format!("[阅读问答] 短文:{} | 问题:{}", focused_passage, trimmed);
         if let Some(ans) = h5.speak_prompt_guarded(&prompt, 130, 1.05, 8) {
             let is_abstain = ans.contains("没有提到")
                 || ans.contains("未提及")
