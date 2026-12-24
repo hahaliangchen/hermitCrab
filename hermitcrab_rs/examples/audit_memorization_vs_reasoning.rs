@@ -68,15 +68,19 @@ fn load_full_engine(with_rag: bool) -> HermitCrabV2 {
     }
     eng.load_hippo_512(Path::new("checkpoints/v2_hippo_512_grad_v3/hippo_512d.hcb"))
         .expect("load HCB5");
-    eng.load_realizer_hcr3(Path::new(
-        "checkpoints/exp_chinese_realizer_v46/chinese_realizer_512d_v46.hcr",
-    ))
-    .expect("load v4.6");
+    let zh_hcr = std::env::var("ZH_HCR").unwrap_or_else(|_| {
+        "checkpoints/exp_chinese_realizer_v46/chinese_realizer_512d_v46.hcr".to_string()
+    });
+    let math_hcr = std::env::var("MATH_HCR").unwrap_or_else(|_| {
+        "checkpoints/exp_math_hippocampus_v2/math_hippo_512d_v1.hcr".to_string()
+    });
+    eng.load_realizer_hcr3(Path::new(&zh_hcr))
+        .expect("load zh realizer");
     eng.load_math_hippo_hcr3(
-        Path::new("checkpoints/exp_math_hippocampus_v2/math_hippo_512d_v1.hcr"),
+        Path::new(&math_hcr),
         Some(Path::new("checkpoints/math_hippocampus_corpus/math_knowledge_bank.jsonl")),
     )
-    .expect("load math hippo v2");
+    .expect("load math hippo");
     if with_rag {
         eng.load_rag_knowledge_file(
             Path::new("checkpoints/commonsense_rag/commonsense_512d.hrag"),

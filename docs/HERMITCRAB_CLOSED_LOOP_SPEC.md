@@ -1608,6 +1608,17 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
         - **端到端 `Mirror 4/4B`（实测 `GL8_HEAD` + `QDIR_HEAD`，总分 `19/22`, `0-bit 8/8 = true`, 镜 1/2/5 全满分）**：全部双分句项显著拉开——`4a`（旧 FAIL `Δ=-0.009` → **`PASS Δ=+0.098`**）、`4c`（`+0.212 → +0.895`）、`4d`（`+0.021 → +0.573`）、`4f`（`PASS Δ=+0.088`）；**诚实局限**：单分句无逗号题（`4g/4i`）在 `trans_mode` 下因训练仅覆盖双分句而回退至 `M_1 - I_8`（`4/6` vs `5/6`，`4B 2/4` vs `3/4`），后续补单分句样本或按分句数路由即可统一。
       - **同步启动阶段 2（数学海马体 #2 去伪相关重训）**：新建隔离脚本 [build_math_hippocampus_corpus_v3.py](../scripts/build_math_hippocampus_corpus_v3.py)（`155,000` train / `6,200` val，`error_verify` 彻底平衡 `判断对错 P=2718/F=2605`、`有人把 P=2616/F=2660`，补齐 `M2–M9` 最小对比对与单速按秒传播），已于 `10.10.10.201` 空闲 `GPU 4` 隔离启动训练（`checkpoints/exp_math_hippocampus_v3/`）。
 
+    - **第四十七轮（阶段 2 完成：201 A100 双卡并行去伪相关重训 `math v3/v3.1` 与 `zh v4.7/v4.8/v4.9` + 全 4 组联合对抗审计，2026-12-24）**：
+      - **数学海马体 #2 去伪相关隔离重训**（`10.10.10.201 GPU 4`，[build_math_hippocampus_corpus_v3.py](../scripts/build_math_hippocampus_corpus_v3.py) + [build_math_hippocampus_corpus_v31.py](../scripts/build_math_hippocampus_corpus_v31.py)）：
+        - `v3`（`155k`, `best_val=0.0000`, `843.9s`）：治愈 `M2/M3/M4/M5/M6/M7-一打/M9`，但因删掉旧鸡兔同笼与 7 类缺条件样本，`16` 题基准降至 `12/16`；
+        - `v3.1`（`203k`, `best_val=0.0000`, `824.5s`, 恢复全部基础题型但严格排除旧偏置 `error_verify`，`判断对错 P=2933/F=3052`、`有人把 P=2990/F=3050`）：下载至 `checkpoints/exp_math_hippocampus_v31/math_hippo_512d_v31.hcr`（`38.71 MB FP16`），实测 **`M1` `27/27/26(PASS)`、`M2-各空1座` `112+28=140→14/14(PASS)`、`M3` `414/41 & 9天`、`M4` 三问全对（`112/28, 160/40, 90/50(PASS)`）、`M5-差10未遇` `236`、`M6` `3/3`、`M7-给10人` `110`、`M8` `够剩20 & FAIL拦截`、`M9` 双对（`40(PASS) & 50(PASS)`）**，且 **`C2-跨器官计算` 首次全链路算准 `路程=速度×时间 → 1020米`（`375ms`）**！
+        - **诚实局限**：`v3.1` `16` 题基准为 `11/16`（偶发数字抄写漂移，如 `73+73`、`52-52`、`M2-空2座` 末步 `check` 误抄 `138` 被硬拦截），`M7-真缺数量` 仍未拒答。
+      - **语文表达嘴去偏隔离重训**（`10.10.10.201 GPU 2`，[build_chinese_rc_v47_pairs.py](../scripts/build_chinese_rc_v47_pairs.py) + [build_chinese_rc_v49_triplets.py](../scripts/build_chinese_rc_v49_triplets.py)）：
+        - `v4.7` 打破整段拒答记忆（`交出啥 → 「哈里发」名号`），但暴露出正向题缺 `吗？` 导致新伪相关；`v4.8` 补 `吗？` 后立即修好 `R2-戴琳` 双版（原短文/篡改版双跟随）；
+        - `v4.9` 严格 **3 路同段最小对比**（`first=9,500 (50.0%) | later=9,500 (50.0%) | abstain=5,700 (100% 同段重合)`，`335.1s`），下载至 `checkpoints/exp_chinese_realizer_v49/chinese_realizer_512d_v49.hcr`（`48.85 MB FP16`，`14/14 = 100.0%` 答辩实体保真）：`R1-多少钱/城堡` 拒答、`R1-打败谁/交出啥` 均不再盲拒答、`R2-戴琳` 原文与篡改版双双精准跟随原文。
+        - **诚实局限**：纯 `512D` 解码嘴在无显式句级检索排位配合时，`R1-打败谁/交出啥/出生年` 与 `R2-手段` 仍偶发跨句挑错（建议后续由海马体 `recall_materials` 先锁证据句再交表达嘴摘答）。
+      - **全 4 组联合只读审计**（[audit_memorization_vs_reasoning.rs](../hermitcrab_rs/examples/audit_memorization_vs_reasoning.rs) 支持 `QDIR_HEAD`/`GL8_HEAD`/`MATH_HCR`/`ZH_HCR`）：全组 `0-bit = true (8/8 & 9/9)`，**组 1 `1A/1C 10/10` + `1D pos-flip=+0.655`、组 2 治愈模板查表并打通 `C2=1020米`、组 3 打破盲拒答并修好 `R2-戴琳`、零覆盖旧正式权重**。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：
