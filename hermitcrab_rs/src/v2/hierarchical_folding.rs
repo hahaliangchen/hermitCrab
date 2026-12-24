@@ -351,3 +351,130 @@ impl HierarchicalFoldingEngine {
         }
     }
 }
+
+/// Compact, overfitting-resistant non-commutative `GL(8)` clause transition head (`q`-conditioned
+/// sparse `ReLU²` focus + bipolar attended token polarity + `M_K…M_2·M_1 - M_prem`).
+/// Zero hardcoded cue words; stored as optional sidecar JSON without altering `HCV2` binary format.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CompactGl8AnalogyHead {
+    pub q_role: Vec<Vec<f64>>,          // 2 × 64
+    pub w_k_shared: Vec<Vec<f64>>,      // 64 × 64
+    pub tau: f64,
+    pub w_cl_shared: Vec<Vec<f64>>,     // 64 × 64
+    pub r_slot_bias: Vec<Vec<f64>>,     // 2 × 64
+    pub w_pol: Vec<Vec<f64>>,           // 64 × 64
+    pub alpha: f64,
+    pub trans_mode: bool,
+}
+
+impl CompactGl8AnalogyHead {
+    pub fn save_to_json<P: AsRef<std::path::Path>>(&self, path: P) -> Result<(), String> {
+        let s = serde_json::to_string(self).map_err(|e| format!("ser gl8 head failed: {}", e))?;
+        std::fs::write(path.as_ref(), s).map_err(|e| format!("write gl8 head failed: {}", e))
+    }
+
+    pub fn load_from_json<P: AsRef<std::path::Path>>(path: P) -> Result<Self, String> {
+        let s = std::fs::read_to_string(path.as_ref())
+            .map_err(|e| format!("read gl8 head failed: {}", e))?;
+        let h: Self =
+            serde_json::from_str(&s).map_err(|e| format!("parse gl8 head failed: {}", e))?;
+        if h.q_role.len() != 2 || h.w_k_shared.len() != D || h.w_cl_shared.len() != D || h.w_pol.len() != D {
+            return Err("gl8 analogy head shape mismatch".to_string());
+        }
+        Ok(h)
+    }
+
+    #[inline]
+    fn mv(w: &[Vec<f64>], x: &Vec64) -> Vec64 {
+        let mut out = [0.0; D];
+        for r in 0..D {
+            let row = &w[r];
+            let mut acc = 0.0;
+            for c in 0..D {
+                acc += row[c] * x[c];
+            }
+            out[r] = acc;
+        }
+        out
+    }
+
+    /// Encode pre-segmented clause pairs `(ys, p2_h)` via non-commutative `GL(8)` composition.
+    pub fn encode_clauses(&self, cls: &[(Vec<Vec64>, Vec<Vec64>)]) -> Vec64 {
+        use crate::v2::math64::{dot64, mat8_identity, mat8_mul, mat8_to_vec64};
+        if cls.is_empty() {
+            return [0.0; D];
+        }
+        let nc = cls.len();
+        let mut prod = mat8_identity();
+        let mut prem = mat8_identity();
+        for (ci, (cys, p2h)) in cls.iter().enumerate() {
+            let slot = if ci + 1 == nc { 1 } else { 0 };
+            let n = cys.len();
+            if n == 0 {
+                continue;
+            }
+            let mut qu = [0.0; D];
+            qu.copy_from_slice(&self.q_role[slot][..D]);
+            let mut w_v = Vec::with_capacity(n);
+            let mut val_v = Vec::with_capacity(n);
+            let mut ws = 0.0;
+            for t in 0..n {
+                let py = Self::mv(&self.w_pol, &cys[t]);
+                let mut ft = [0.0; D];
+                let mut vl = [0.0; D];
+                for d in 0..D {
+                    ft[d] = p2h[t][d] + 0.5 * py[d];
+                    vl[d] = p2h[t][d] + py[d];
+                }
+                let kr = Self::mv(&self.w_k_shared, &ft);
+                let ku = smooth_unit64(&kr).0;
+                let z = dot64(&qu, &ku) - self.tau;
+                let w = if z > 0.0 { z * z } else { 0.0 };
+                ws += w;
+                w_v.push(w);
+                val_v.push(vl);
+            }
+            let mut focus = [0.0; D];
+            if ws < 1e-8 {
+                let inv = 1.0 / (n as f64);
+                for t in 0..n {
+                    for d in 0..D {
+                        focus[d] += inv * val_v[t][d];
+                    }
+                }
+            } else {
+                let inv = 1.0 / (ws + 1e-6);
+                for t in 0..n {
+                    if w_v[t] > 0.0 {
+                        let wt = w_v[t] * inv;
+                        for d in 0..D {
+                            focus[d] += wt * val_v[t][d];
+                        }
+                    }
+                }
+            }
+            let mut r_raw = Self::mv(&self.w_cl_shared, &focus);
+            for d in 0..D {
+                r_raw[d] += self.r_slot_bias[slot][d];
+            }
+            let r_u = smooth_unit64(&r_raw).0;
+            let m = bridge64_to_gl8(&r_u, self.alpha);
+            if ci + 1 < nc {
+                prem = mat8_mul(&m, &prem);
+            }
+            prod = mat8_mul(&m, &prod);
+        }
+        let dm = if self.trans_mode && nc >= 2 {
+            let mut d = [[0.0; S]; S];
+            for i in 0..S {
+                for j in 0..S {
+                    d[i][j] = prod[i][j] - prem[i][j];
+                }
+            }
+            d
+        } else {
+            mat8_sub_identity(&prod)
+        };
+        smooth_unit64(&mat8_to_vec64(&dm)).0
+    }
+}

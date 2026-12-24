@@ -32,6 +32,9 @@ fn encode_reasoning_structure(engine: &HermitCrabV2, text: &str) -> ([f64; 64], 
     let words = engine.segment_open_words(text);
     let refs: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
     let h_raw = engine.converter.raw_clause_signature(&refs);
+    if let Some(v) = engine.encode_analogy_gl8(text) {
+        return (h_raw, v);
+    }
     let ys = engine.converter.convert_clause_strings(&words);
     if ys.is_empty() {
         return (h_raw, h_raw);
@@ -70,6 +73,9 @@ fn fresh_engine(ckpt_path: &Path, h512_path: &Path, realizer_path: Option<&Path>
     let mut eng = HermitCrabV2::from_checkpoint(ckpt);
     if let Ok(qp) = std::env::var("QDIR_HEAD") {
         let _ = eng.load_qdir_head(Path::new(&qp));
+    }
+    if let Ok(gp) = std::env::var("GL8_HEAD") {
+        let _ = eng.load_gl8_head(Path::new(&gp));
     }
     eng.load_hippo_512(h512_path).expect("load HCB5");
     if let Some(rp) = realizer_path {

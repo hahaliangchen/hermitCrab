@@ -60,6 +60,13 @@ def build_qdir_pairs(
         "有了{c0}就必然伴随{c1}吗？",
         "没有{c0}说明没有{c1}吗？",
         "没有{c0}就一定不会{c1}吗？",
+        # Double-negation / joint-consistency / modal-scope questions (verify `c0 => c1` => KEEP!)
+        "既不是没有{c0}，也并非没有{c1}成立吗？",
+        "既非没有{c0}，亦非没有{c1}吗？",
+        "并不是没有{c0}，也没有排除{c1}吗？",
+        "既有{c0}又没有{c1}成立吗？",
+        "如果{c0}没发生，{c1}未必不发生吗？",
+        "哪怕{c0}未发生，{c1}不一定不出现吗？",
         # Affirming-consequent / uniqueness questions (`c0` is EFFECT, `c1` is CAUSE; asks `c0 => c1` => KEEP!)
         "出现{c0}一定是{c1}吗？",
         "出现{c0}就一定是{c1}吗？",

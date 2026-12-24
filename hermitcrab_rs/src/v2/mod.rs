@@ -249,6 +249,8 @@ pub struct HermitCrabV2 {
     pub logic_rooms: Vec<(String, ProjectorLogicRoom)>,
     /// Optional learned entity-agnostic question verification direction head (`keep` vs `flip`).
     pub qdir_head: Option<projector_logic::QDirHead>,
+    /// Optional learned compact non-commutative `GL(8)` analogy transition head.
+    pub gl8_head: Option<hierarchical_folding::CompactGl8AnalogyHead>,
     pub polarity_gate: SparsePolarityGate,
     pub dual_speed_solver: DualSpeedAlgebraicSolver,
     pub spotlight: Spotlight64,
@@ -278,6 +280,7 @@ impl HermitCrabV2 {
             folding: HierarchicalFoldingEngine::new(0.35, 0.35, 0.35),
             logic_rooms: Vec::new(),
             qdir_head: None,
+            gl8_head: None,
             polarity_gate: SparsePolarityGate::new(seed + 2500),
             dual_speed_solver: DualSpeedAlgebraicSolver::new(),
             spotlight: Spotlight64::new(),
@@ -361,6 +364,39 @@ impl HermitCrabV2 {
         let head = projector_logic::QDirHead::load_from_json(path)?;
         self.qdir_head = Some(head);
         Ok(())
+    }
+
+    /// Cold-load optional compact non-commutative `GL(8)` analogy transition head sidecar.
+    pub fn load_gl8_head<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), String> {
+        let head = hierarchical_folding::CompactGl8AnalogyHead::load_from_json(path)?;
+        self.gl8_head = Some(head);
+        Ok(())
+    }
+
+    /// Encode a multi-clause sentence using the loaded `GL(8)` analogy transition head (if any).
+    pub fn encode_analogy_gl8(&self, text: &str) -> Option<Vec64> {
+        let head = self.gl8_head.as_ref()?;
+        let br = self.bridge_pool.frozen_shells.first()?;
+        let mut cls = Vec::new();
+        for rc in Hippocampus::split_natural_clauses(text) {
+            let ts = self.segment_open_words(&rc);
+            if ts.len() >= 2 {
+                let ys = convert_clause_hybrid_v2(&self.converter, &self.char_converter, &ts);
+                let p1 = br.forward_qk_pass(&ys);
+                let p2 = br.forward_qk_pass(&p1.h);
+                cls.push((ys, p2.h));
+            }
+        }
+        if cls.is_empty() {
+            let ts = self.segment_open_words(text);
+            if !ts.is_empty() {
+                let ys = convert_clause_hybrid_v2(&self.converter, &self.char_converter, &ts);
+                let p1 = br.forward_qk_pass(&ys);
+                let p2 = br.forward_qk_pass(&p1.h);
+                cls.push((ys, p2.h));
+            }
+        }
+        Some(head.encode_clauses(&cls))
     }
 
     /// Cold-load and attach a `HCB5` 512D Hippocampus binary file directly from disk.

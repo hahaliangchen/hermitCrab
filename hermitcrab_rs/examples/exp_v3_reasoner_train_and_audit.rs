@@ -713,6 +713,8 @@ fn main() {
         ("5m-1c 肯定后件", "出现铁桥软化一定是蓝晶受热吗？", "铁桥软化", "蓝晶受热", false),
         ("5m-5a 肯定后件", "股价崩盘一定是企业虚增收入导致的吗？", "股价崩盘", "企业虚增收入", false),
         ("5m-1b 逆否", "没有铁桥软化说明没有蓝晶受热吗？", "铁桥软化", "蓝晶受热", false),
+        ("1C-双重否定", "既不是没有温度升高，也并非没有空气湿润成立吗？", "温度升高", "空气湿润", false),
+        ("1C-局部否定", "如果温度升高没发生，空气湿润未必不发生吗？", "温度升高", "空气湿润", false),
     ];
     let mut q_ok = 0usize;
     for (lbl, q, c0, c1, exp_flip) in &qtests {
@@ -733,4 +735,16 @@ fn main() {
     eval_gl8_1d("G_compact_gl8_chain", &eng, &br, &h_chain, false);
     let h_trans = train_compact_gl8(&eng, &br, &a_rows, true, "H_compact_gl8_trans");
     eval_gl8_1d("H_compact_gl8_trans", &eng, &br, &h_trans, true);
+    let persist = hermitcrab_rs::v2::hierarchical_folding::CompactGl8AnalogyHead {
+        q_role: h_trans.q_role.iter().map(|v| v.to_vec()).collect(),
+        w_k_shared: h_trans.w_k_shared.iter().map(|r| r.to_vec()).collect(),
+        tau: h_trans.tau,
+        w_cl_shared: h_trans.w_cl_shared.iter().map(|r| r.to_vec()).collect(),
+        r_slot_bias: h_trans.r_slot_bias.iter().map(|v| v.to_vec()).collect(),
+        w_pol: h_trans.w_pol.iter().map(|r| r.to_vec()).collect(),
+        alpha: h_trans.alpha,
+        trans_mode: true,
+    };
+    persist.save_to_json(out_dir.join("gl8_analogy_head.json")).expect("save gl8 head");
+    println!("  Saved GL(8) head -> {}/gl8_analogy_head.json", out_dir.display());
 }

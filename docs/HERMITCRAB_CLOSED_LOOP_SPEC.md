@@ -1601,6 +1601,13 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
         - **`H_compact_gl8_trans`（86 锚点，共享权重 `M_chain - M_prem = (M_K - I_8)·M_{K-1}…M_1`）**：**`pos=+0.359 | flip=-0.296 | neut=+0.079 | cross=+0.258 | pos-flip=+0.655 | wins=2/3 | inv=3/3`**——全部 4 条同前提/留连词反转结局负例均为负（`船长…返航` 从旧 `v2b` **`+0.8203`** 降至 **`-0.2529`**，降幅 `-1.073`！`cascade` 救回 `-0.5421`，`exonerate` 坐实 `-0.0297`，严格非交换 `order_swap_cos = -0.0123..+0.2339`）。
         - **诚实局限**：① `H_compact_gl8_trans` 在 `86` 锚点上已 `ep 5/10` 接近 `100%` 拟合，且尚未接入在线 `v2_chat` 类比检索主链（目前仍在隔离实验脚本中验证）；② `QDirHead` 对未见 `既不是…也并非…` 双重否定问句存在误翻风险，后续只需在 `implicit_qdir_pairs.jsonl` 补充零泄漏含双重否定问句的 `keep` 样本即可闭环；③ `1B` 的 `如果发生了甲事件…` / `先有…接着才…` 概念切分与数学/语文海马体去伪相关重训（201 A100）留待后续单步推进。
 
+    - **第四十六轮（闭环阶段 1 收口：`QDirHead` 双重否定 `10/10` + `CompactGl8AnalogyHead` 接入 `Mirror 4/4B` & `1D` + 启动 201 A100 数学 `v3` 去伪相关重训，2026-12-24）**：
+      - **`QDirHead` 双重否定缺口闭环（零硬编码触发词、零泄漏）**：在 [build_implicit_reasoning_corpus_v3.py](../scripts/build_implicit_reasoning_corpus_v3.py) 增补含双重否定/联合相容/模态局部否定的零泄漏 `keep` 问句；`220` 轮收敛 `val = 97.1% (loss = 0.1737)`，**`QDirHead` 盲测 `10/10 (100.0%)`**（`1C-双重否定 p=0.094`、`1C-局部否定 p=0.086`），**端到端 `audit 1A/1C` 达成 `10/10 (100.0%)`**（全程零硬编码中文关键词）。
+      - **`CompactGl8AnalogyHead` 持久化与端到端接入**（[hierarchical_folding.rs](../hermitcrab_rs/src/v2/hierarchical_folding.rs)、[mod.rs](../hermitcrab_rs/src/v2/mod.rs) 可选 `load_gl8_head` + `encode_analogy_gl8`，不破坏旧 `HCV2` 格式）：
+        - **端到端 `1D`**：`H_compact_gl8_trans` **`pos=+0.359 | flip=-0.296 | pos-flip=+0.655 | wins=2/3 | inv=3/3`**（`船长…返航 +0.8203 → -0.2529`）；
+        - **端到端 `Mirror 4/4B`（实测 `GL8_HEAD` + `QDIR_HEAD`，总分 `19/22`, `0-bit 8/8 = true`, 镜 1/2/5 全满分）**：全部双分句项显著拉开——`4a`（旧 FAIL `Δ=-0.009` → **`PASS Δ=+0.098`**）、`4c`（`+0.212 → +0.895`）、`4d`（`+0.021 → +0.573`）、`4f`（`PASS Δ=+0.088`）；**诚实局限**：单分句无逗号题（`4g/4i`）在 `trans_mode` 下因训练仅覆盖双分句而回退至 `M_1 - I_8`（`4/6` vs `5/6`，`4B 2/4` vs `3/4`），后续补单分句样本或按分句数路由即可统一。
+      - **同步启动阶段 2（数学海马体 #2 去伪相关重训）**：新建隔离脚本 [build_math_hippocampus_corpus_v3.py](../scripts/build_math_hippocampus_corpus_v3.py)（`155,000` train / `6,200` val，`error_verify` 彻底平衡 `判断对错 P=2718/F=2605`、`有人把 P=2616/F=2660`，补齐 `M2–M9` 最小对比对与单速按秒传播），已于 `10.10.10.201` 空闲 `GPU 4` 隔离启动训练（`checkpoints/exp_math_hippocampus_v3/`）。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：

@@ -20,6 +20,9 @@ fn cos64(a: &[f64; 64], b: &[f64; 64]) -> f64 {
 }
 
 fn encode_bridge_struct(eng: &HermitCrabV2, text: &str) -> [f64; 64] {
+    if let Some(v) = eng.encode_analogy_gl8(text) {
+        return v;
+    }
     let words = eng.segment_open_words(text);
     let ys = eng.converter.convert_clause_strings(&words);
     let mut out = [0.0f64; 64];
@@ -59,6 +62,9 @@ fn load_full_engine(with_rag: bool) -> HermitCrabV2 {
     let mut eng = HermitCrabV2::from_checkpoint(ckpt);
     if let Ok(qp) = std::env::var("QDIR_HEAD") {
         let _ = eng.load_qdir_head(Path::new(&qp));
+    }
+    if let Ok(gp) = std::env::var("GL8_HEAD") {
+        let _ = eng.load_gl8_head(Path::new(&gp));
     }
     eng.load_hippo_512(Path::new("checkpoints/v2_hippo_512_grad_v3/hippo_512d.hcb"))
         .expect("load HCB5");
