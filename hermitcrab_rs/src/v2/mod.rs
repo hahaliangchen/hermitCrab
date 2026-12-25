@@ -238,6 +238,10 @@ pub struct HermitCrabV2 {
     /// Optional read-only FP16 `HNLI v1` Cross-Encoder Semantic Eye (`[p; SEP; h]` -> Neutral/Entail/Contradict,
     /// trained on 430k real `cn_nli_train` pairs, `0-bit` frozen, ZERO Softmax readout).
     pub nli_cross: Option<crate::hippocampus_v2::nli_cross::NliCrossEncoder512>,
+    /// Optional dedicated writing realizer (`HCR3`, decoupled from `h5.realizer` short-answer/abstain mouth).
+    /// When mounted, `compose_essay_dual_mouth` routes factual distillation & gap queries to `h5.realizer`
+    /// and smooth outline-to-prose realization to `writing_realizer` — zero cross-training interference!
+    pub writing_realizer: Option<crate::hippocampus_v2::realizer::ChineseRealizer512V3>,
     pub converter: WholeSentenceConverter,
     pub char_converter: WholeSentenceConverter,
     pub outer_pool: OuterBlockPool,
@@ -285,6 +289,64 @@ pub enum EvidenceVerdict {
     },
 }
 
+/// Objective structural or semantic gap detected by the Reasoning Layer / Semantic Eye during
+/// dual-mouth essay orchestration (ZERO hardcoded Chinese rule triggers!).
+#[derive(Clone, Debug)]
+pub enum EssayGapKind {
+    ChainBreak {
+        from_beat: String,
+        to_beat: String,
+    },
+    MissingBeat {
+        beat_index: usize,
+        beat: String,
+        anchors: Vec<String>,
+    },
+    UnsupportedClaim {
+        sentence: String,
+        nli_scores: [f32; 3],
+    },
+    Contradiction {
+        sentence: String,
+        conflict_with: String,
+        nli_scores: [f32; 3],
+    },
+}
+
+/// Full inspectable trace returned by [`HermitCrabV2::compose_essay_dual_mouth`].
+#[derive(Clone, Debug)]
+pub struct DualMouthEssayTrace {
+    pub theme: String,
+    pub initial_beats: Vec<String>,
+    pub short_mouth_facts: Vec<String>,
+    pub gaps_found: Vec<EssayGapKind>,
+    pub draft: String,
+    pub writer_used: &'static str,
+    pub audit_note: String,
+    pub passed: bool,
+    pub contradictions_after: usize,
+    pub beat_cov: usize,
+    pub beat_total: usize,
+}
+
+impl DualMouthEssayTrace {
+    fn empty(theme: &str, beats: &[String], note: &str) -> Self {
+        Self {
+            theme: theme.to_string(),
+            initial_beats: beats.to_vec(),
+            short_mouth_facts: Vec::new(),
+            gaps_found: Vec::new(),
+            draft: String::new(),
+            writer_used: "none",
+            audit_note: note.to_string(),
+            passed: false,
+            contradictions_after: 0,
+            beat_cov: 0,
+            beat_total: beats.len(),
+        }
+    }
+}
+
 impl HermitCrabV2 {
     pub fn new(rel_names: &[&str], self_name: &str, seed: u64) -> Self {
         let mut hb_cfg = HippocampusV2Config::default();
@@ -295,6 +357,7 @@ impl HermitCrabV2 {
             hippo_512: None,
             math_hippo: None,
             nli_cross: None,
+            writing_realizer: None,
             converter: WholeSentenceConverter::new(seed),
             char_converter: WholeSentenceConverter::new(seed.wrapping_add(1)),
             outer_pool: OuterBlockPool::new(0.22, 0.95, 0.25, seed + 1000),
@@ -623,6 +686,13 @@ impl HermitCrabV2 {
     pub fn load_nli_cross_512<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), String> {
         let enc = crate::hippocampus_v2::nli_cross::NliCrossEncoder512::load_hnli(path)?;
         self.nli_cross = Some(enc);
+        Ok(())
+    }
+
+    /// Mount an optional independent `HCR3` writing organ (decoupled from `h5.realizer` short-answer mouth).
+    pub fn load_writing_realizer_hcr3<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), String> {
+        let model = crate::hippocampus_v2::realizer::ChineseRealizer512V3::load_hcr3(path)?;
+        self.writing_realizer = Some(model);
         Ok(())
     }
 
@@ -1125,118 +1195,453 @@ impl HermitCrabV2 {
     ///   non-repetitive native Chinese (`no_repeat_ngram=5`);
     /// - **Anti-Drift Closed-Loop Audit** verifies that the root theme anchor did NOT drift and that
     ///   planned beats are covered (retrying with stricter guard if drift is detected!).
-    pub fn compose_essay_closed_loop(&self, theme: &str, beats: &[String]) -> (String, String) {
+    /// Dual-mouth, gap-driven closed-loop essay composer:
+    /// - **Reasoning Layer** checks root-theme anchoring, outline coverage, and adjacent-beat continuity;
+    /// - **Short-Answer Mouth** (`h5.realizer`) supplies crisp atomic facts & fills `ChainBreak` / `MissingBeat` gaps;
+    /// - **Writing Mouth** (`self.writing_realizer`, or `h5.realizer` fallback) drafts fluent prose candidates;
+    /// - **Semantic Eye** (`self.nli_cross`, optional) hard-gates contradictions & flags unsupported (`Neutral`) claims.
+    /// Zero hardcoded Chinese keyword lists, zero Softmax, zero averaging dilution, zero cross-space residual addition.
+    pub fn compose_essay_dual_mouth(&self, theme: &str, beats: &[String]) -> DualMouthEssayTrace {
+        use crate::hippocampus_v2::nli_cross::NliVerdict;
+        let t0 = std::time::Instant::now();
+        let clean_theme = theme.trim().to_string();
         let Some(ref h5) = self.hippo_512 else {
-            return (String::new(), "未挂载 512D 海马体".to_string());
+            return DualMouthEssayTrace::empty(&clean_theme, beats, "未挂载 512D 海马体");
         };
-        if h5.realizer.is_none() {
-            return (String::new(), "未挂载 HCR3 说话嘴".to_string());
-        }
+        let Some(ref short_rz) = h5.realizer else {
+            return DualMouthEssayTrace::empty(&clean_theme, beats, "未挂载 HCR3 短答嘴");
+        };
+        let (writer_rz, writer_used) = if let Some(ref wr) = self.writing_realizer {
+            (wr, "independent_writer")
+        } else {
+            (short_rz, "fallback_short_mouth")
+        };
 
-        let clean_theme = theme.trim();
-        let mut active_beats: Vec<String> = beats
-            .iter()
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty())
-            .collect();
+        let extract_anchors = |txt: &str, min_len: usize| -> Vec<String> {
+            let rd = h5.read_sentence(txt);
+            rd.tokens
+                .iter()
+                .zip(rd.token_roles.iter())
+                .filter(|(t, r)| {
+                    **r != WordRoleClass::Glue
+                        && t.chars().count() >= min_len
+                        && !t.chars().all(|c| {
+                            c.is_ascii_punctuation() || "，。！？；：、“”‘’（）《》、".contains(c)
+                        })
+                })
+                .map(|(t, _)| t.clone())
+                .collect()
+        };
 
-        // If no explicit beats were passed, let Hippocampus recall relevant grounded memories for the theme
-        if active_beats.is_empty() {
-            let hits = self.recall_and_verify_qa(clean_theme, 3);
-            for h in hits {
-                active_beats.push(h.verbatim_text.trim_end_matches('。').to_string());
+        let split_sents = |txt: &str| -> Vec<String> {
+            txt.split(&['。', '！', '？', '；', '\n'][..])
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.chars().count() >= 6)
+                .collect()
+        };
+
+        let count_repeat_4grams = |txt: &str| -> usize {
+            let cs: Vec<char> = txt.chars().filter(|c| !c.is_whitespace()).collect();
+            if cs.len() < 8 {
+                return 0;
             }
-            if active_beats.is_empty() {
-                active_beats.push(format!("围绕{}展开描写", clean_theme));
-            }
-        }
-
-        let outline = active_beats.join(" → ");
-        let prompt = format!("[提纲成文] 主题:{} | 提纲:{}", clean_theme, outline);
-
-        // Extract non-Glue content anchors from theme + beats via Hippocampus open segmentation (0 hardcoded lists!)
-        let theme_read = h5.read_sentence(clean_theme);
-        let theme_anchors: Vec<String> = theme_read
-            .tokens
-            .iter()
-            .zip(theme_read.token_roles.iter())
-            .filter(|(t, r)| **r != WordRoleClass::Glue && t.chars().count() >= 1 && !t.chars().all(|c| c.is_ascii_punctuation() || "，。！？；：、“”‘’（）《》、".contains(c)))
-            .map(|(t, _)| t.clone())
-            .collect();
-
-        let beat_anchors: Vec<Vec<String>> = active_beats
-            .iter()
-            .map(|b| {
-                let rd = h5.read_sentence(b);
-                rd.tokens
-                    .iter()
-                    .zip(rd.token_roles.iter())
-                    .filter(|(t, r)| **r != WordRoleClass::Glue && t.chars().count() >= 2)
-                    .map(|(t, _)| t.clone())
-                    .collect()
-            })
-            .collect();
-
-        let eval_draft = |txt: &str| -> (bool, usize, usize) {
-            let theme_ok = txt.contains(clean_theme)
-                || (!theme_anchors.is_empty()
-                    && theme_anchors.iter().filter(|a| txt.contains(a.as_str())).count() * 2 >= theme_anchors.len());
-            let mut beat_cov = 0usize;
-            for anc in &beat_anchors {
-                if anc.is_empty() || anc.iter().any(|a| txt.contains(a.as_str())) {
-                    beat_cov += 1;
+            let mut seen = std::collections::HashSet::new();
+            let mut rep = 0usize;
+            for w in cs.windows(4) {
+                let g: String = w.iter().collect();
+                if !seen.insert(g) {
+                    rep += 1;
                 }
             }
-            (theme_ok, beat_cov, beat_anchors.len())
+            rep
         };
 
-        let t0 = std::time::Instant::now();
-        let draft1 = h5
-            .speak_prompt_guarded(&prompt, 210, 1.05, 8)
-            .unwrap_or_default();
-        let (ok1, cov1, tot_b) = eval_draft(&draft1);
-        if ok1 && (tot_b == 0 || cov1 * 10 >= tot_b * 7) {
-            return (
-                draft1,
-                format!(
-                    "防跑题闭环=PASS (根主题「{}」稳固 | 提纲覆盖 {}/{} | 耗时={}ms)",
-                    clean_theme,
-                    cov1,
-                    tot_b,
-                    t0.elapsed().as_millis()
-                ),
-            );
+        // 1. Seed initial outline from caller or Hippocampus verbatim recall.
+        let mut initial_beats: Vec<String> = beats
+            .iter()
+            .map(|b| b.trim().trim_end_matches(&['。', '！', '？'][..]).to_string())
+            .filter(|b| !b.is_empty())
+            .collect();
+        if initial_beats.is_empty() {
+            for h in self.recall_and_verify_qa(&clean_theme, 3) {
+                let s = h.verbatim_text.trim().trim_end_matches(&['。', '！', '？'][..]).to_string();
+                if !s.is_empty() {
+                    initial_beats.push(s);
+                }
+            }
+            if initial_beats.is_empty() {
+                initial_beats.push(format!("围绕{}展开描写", clean_theme));
+            }
         }
 
-        // Retry with stricter anti-drift guard
-        let draft2 = h5
-            .speak_prompt_guarded(&prompt, 210, 1.10, 6)
-            .unwrap_or_default();
-        let (ok2, cov2, _) = eval_draft(&draft2);
-        if ok2 && cov2 >= cov1 {
-            (
-                draft2,
-                format!(
-                    "防跑题闭环=重审PASS (根主题「{}」稳固 | 提纲覆盖 {}/{} | 耗时={}ms)",
-                    clean_theme,
-                    cov2,
-                    tot_b,
-                    t0.elapsed().as_millis()
-                ),
-            )
-        } else {
-            let chosen = if cov2 > cov1 { draft2 } else { draft1 };
-            (
-                chosen,
-                format!(
-                    "防跑题闭环=预警 (根主题命中={} | 提纲覆盖 {}/{} | 耗时={}ms)",
-                    ok1 || ok2,
-                    cov1.max(cov2),
-                    tot_b,
-                    t0.elapsed().as_millis()
-                ),
-            )
+        let mut gaps_found: Vec<EssayGapKind> = Vec::new();
+        let mut short_mouth_facts: Vec<String> = Vec::new();
+
+        // 2. Short-answer mouth distills overly long raw beats into atomic, NLI-verified facts,
+        //    and checks adjacent beats for `ChainBreak` (zero shared anchors + low NLI link).
+        let distill_fact = |raw: &str| -> String {
+            if raw.chars().count() <= 34 {
+                return raw.to_string();
+            }
+            if let Some((sum, v, _, _)) = self.summarize_with_nli_guard(raw, 72) {
+                let cleaned = sum.trim().trim_end_matches(&['。', '！', '？'][..]).to_string();
+                if !cleaned.is_empty() && v != NliVerdict::Contradict {
+                    return cleaned;
+                }
+            }
+            raw.to_string()
+        };
+
+        let theme_anchors = extract_anchors(&clean_theme, 1);
+        let theme_anchors_2: std::collections::HashSet<String> = extract_anchors(&clean_theme, 2).into_iter().collect();
+        let distinctive_anchors = |txt: &str| -> Vec<String> {
+            let full = extract_anchors(txt, 2);
+            let dist: Vec<String> = full
+                .iter()
+                .filter(|a| !theme_anchors_2.contains(a.as_str()) && !clean_theme.contains(a.as_str()))
+                .cloned()
+                .collect();
+            if dist.is_empty() { full } else { dist }
+        };
+
+        for (i, b) in initial_beats.iter().enumerate() {
+            short_mouth_facts.push(distill_fact(b));
+            if i + 1 < initial_beats.len() {
+                let b_next = &initial_beats[i + 1];
+                let a1 = distinctive_anchors(b);
+                let a2 = distinctive_anchors(b_next);
+                let shared = a1.iter().any(|x| a2.contains(x));
+                let nli_linked = if let Some((v, sc)) = self.score_nli_pair(b, b_next) {
+                    v == NliVerdict::Entail || sc[1] >= 0.0
+                } else {
+                    false
+                };
+                if !shared && !nli_linked {
+                    gaps_found.push(EssayGapKind::ChainBreak {
+                        from_beat: b.clone(),
+                        to_beat: b_next.clone(),
+                    });
+                    // Ask Hippocampus + short-answer mouth for a verified bridging fact (never hallucinate!).
+                    let bridge_q = format!("{} {}", b, b_next);
+                    for hit in self.recall_and_verify_qa(&bridge_q, 2) {
+                        let cand = hit.verbatim_text.trim().trim_end_matches(&['。', '！', '？'][..]);
+                        if cand.is_empty()
+                            || initial_beats.iter().any(|x| x == cand)
+                            || short_mouth_facts.iter().any(|x| x == cand)
+                        {
+                            continue;
+                        }
+                        let ac = distinctive_anchors(cand);
+                        let links_l = ac.iter().any(|x| a1.contains(x));
+                        let links_r = ac.iter().any(|x| a2.contains(x));
+                        if links_l || links_r {
+                            let bridge_fact = distill_fact(cand);
+                            short_mouth_facts.push(bridge_fact);
+                            break;
+                        }
+                    }
+                }
+            }
         }
+
+        let beat_anchors: Vec<Vec<String>> = initial_beats
+            .iter()
+            .map(|b| distinctive_anchors(b))
+            .collect();
+
+        // Hard-gate evaluation (NO averaging dilution; distinctive beat anchors prevent shared-subject spoofing!).
+        let evaluate = |draft: &str| -> (bool, usize, usize, usize, usize, Vec<EssayGapKind>) {
+            let theme_ok = draft.contains(&clean_theme)
+                || (!theme_anchors.is_empty()
+                    && theme_anchors.iter().filter(|a| draft.contains(a.as_str())).count() * 2
+                        >= theme_anchors.len());
+            let mut local_gaps = Vec::new();
+            let mut beat_cov = 0usize;
+            for (idx, anc) in beat_anchors.iter().enumerate() {
+                let hits = anc.iter().filter(|a| draft.contains(a.as_str())).count();
+                // Require at least half of distinctive anchors (prevents single word like `曹仁` spoofing all beats!)
+                let covered = anc.is_empty() || hits * 2 >= anc.len();
+                if covered {
+                    beat_cov += 1;
+                } else {
+                    local_gaps.push(EssayGapKind::MissingBeat {
+                        beat_index: idx,
+                        beat: initial_beats[idx].clone(),
+                        anchors: anc.clone(),
+                    });
+                }
+            }
+            let sents = split_sents(draft);
+            let mut contradictions = 0usize;
+            let mut unsupported = 0usize;
+            if self.nli_cross.is_some() {
+                for w in sents.windows(2) {
+                    if let Some((v, sc)) = self.score_nli_pair(&w[0], &w[1]) {
+                        if v == NliVerdict::Contradict && sc[2] > 0.35 {
+                            contradictions += 1;
+                            local_gaps.push(EssayGapKind::Contradiction {
+                                sentence: w[1].clone(),
+                                conflict_with: w[0].clone(),
+                                nli_scores: sc,
+                            });
+                        }
+                    }
+                }
+                if sents.len() >= 3 {
+                    if let Some((v, sc)) = self.score_nli_pair(&sents[0], sents.last().unwrap()) {
+                        if v == NliVerdict::Contradict && sc[2] > 0.35 {
+                            contradictions += 1;
+                            local_gaps.push(EssayGapKind::Contradiction {
+                                sentence: sents.last().unwrap().clone(),
+                                conflict_with: sents[0].clone(),
+                                nli_scores: sc,
+                            });
+                        }
+                    }
+                }
+                for s in &sents {
+                    let mut best_ent = f32::NEG_INFINITY;
+                    let mut best_sc = [0.0f32; 3];
+                    let mut fact_contra: Option<(String, [f32; 3])> = None;
+                    for fact in &short_mouth_facts {
+                        if let Some((v, sc)) = self.score_nli_pair(fact, s) {
+                            if sc[1] > best_ent {
+                                best_ent = sc[1];
+                                best_sc = sc;
+                            }
+                            if v == NliVerdict::Contradict && sc[2] > 0.50 {
+                                fact_contra = Some((fact.clone(), sc));
+                            }
+                        }
+                    }
+                    if let Some((cf, sc)) = fact_contra {
+                        contradictions += 1;
+                        local_gaps.push(EssayGapKind::Contradiction {
+                            sentence: s.clone(),
+                            conflict_with: cf,
+                            nli_scores: sc,
+                        });
+                    } else if best_ent < -0.25 && !short_mouth_facts.is_empty() {
+                        unsupported += 1;
+                        local_gaps.push(EssayGapKind::UnsupportedClaim {
+                            sentence: s.clone(),
+                            nli_scores: best_sc,
+                        });
+                    }
+                }
+            }
+            let rep4 = count_repeat_4grams(draft);
+            (theme_ok, beat_cov, contradictions, unsupported, rep4, local_gaps)
+        };
+
+        let is_better = |a: &(bool, usize, usize, usize, usize),
+                         b: &(bool, usize, usize, usize, usize)|
+         -> bool {
+            // Strict lexicographic priority: root theme > zero contradiction > beat coverage > fewer unsupported > fewer repeats
+            (a.0, std::cmp::Reverse(a.2), a.1, std::cmp::Reverse(a.3), std::cmp::Reverse(a.4))
+                > (b.0, std::cmp::Reverse(b.2), b.1, std::cmp::Reverse(b.3), std::cmp::Reverse(b.4))
+        };
+
+        // 3. Writing mouth generates 3 deterministic guarded candidates from the distilled outline.
+        let outline = short_mouth_facts.join(" → ");
+        let prompt = format!("[提纲成文] 主题:{} | 提纲:{}", clean_theme, outline);
+        let configs = [(1.05f32, 8usize), (1.10, 6), (1.16, 4)];
+        let mut best_txt = String::new();
+        let mut best_score = (false, 0usize, usize::MAX, usize::MAX, usize::MAX);
+        let mut best_gaps: Vec<EssayGapKind> = Vec::new();
+        let mut candidates_run = 0usize;
+
+        for (rep_p, ng) in configs {
+            let cand = writer_rz.generate_with_guard(
+                &prompt,
+                &h5.char_to_id,
+                &h5.id_to_char,
+                210,
+                rep_p,
+                ng,
+            );
+            candidates_run += 1;
+            let (ok, cov, con, uns, rep4, lgaps) = evaluate(&cand);
+            let sc = (ok, cov, con, uns, rep4);
+            if best_txt.is_empty() || is_better(&sc, &best_score) {
+                best_txt = cand;
+                best_score = sc;
+                best_gaps = lgaps;
+            }
+            // Early exit when clean on all hard gates!
+            if ok && con == 0 && cov == initial_beats.len() && uns == 0 {
+                break;
+            }
+        }
+
+        // 4. Targeted repair pass (NO full restart):
+        //    - If a sentence contradicts grounded facts, replace it with its matching grounded fact (deduped);
+        //    - If a beat is missing (or unsupported hallucination crept in), replace/splice via short-answer mouth.
+        let mut repaired = false;
+        let mut repaired_txt = best_txt.clone();
+        if (best_score.2 > 0 || best_score.3 > 0) && self.nli_cross.is_some() {
+            let sents = split_sents(&repaired_txt);
+            let mut kept: Vec<String> = Vec::new();
+            for s in sents {
+                let contra_fact = short_mouth_facts.iter().find(|fact| {
+                    matches!(self.score_nli_pair(fact, &s), Some((NliVerdict::Contradict, sc)) if sc[2] > 0.50)
+                });
+                let self_contra = kept.last().map(|prev| {
+                    matches!(self.score_nli_pair(prev, &s), Some((NliVerdict::Contradict, sc)) if sc[2] > 0.35)
+                }).unwrap_or(false);
+                if let Some(fact) = contra_fact {
+                    if !kept.iter().any(|k| k.contains(fact.as_str()) || fact.contains(k.as_str())) {
+                        kept.push(fact.clone());
+                    }
+                    repaired = true;
+                } else if self_contra {
+                    repaired = true;
+                } else {
+                    // Check if this sentence is strictly unsupported (`Neutral` with very negative entailment)
+                    let best_ent = short_mouth_facts
+                        .iter()
+                        .filter_map(|fact| self.score_nli_pair(fact, &s).map(|(_, sc)| sc[1]))
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if best_ent < -1.0 {
+                        // Drop pure hallucination sentence (`曹仁宽、太子率水军三千` / `减少浪量` / `但得免于灭城`);
+                        // matching missing beat will be restored cleanly below from grounded facts!
+                        repaired = true;
+                    } else {
+                        kept.push(s);
+                    }
+                }
+            }
+            if repaired {
+                repaired_txt = if kept.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}。", kept.join("。"))
+                };
+            }
+        }
+
+        // Re-evaluate missing beats on `repaired_txt` (after dropping any contradicted/hallucinated sentences)
+        let missing_indices: Vec<usize> = beat_anchors
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, anc)| {
+                let hits = anc.iter().filter(|a| repaired_txt.contains(a.as_str())).count();
+                if anc.is_empty() || hits * 2 >= anc.len() {
+                    None
+                } else {
+                    Some(idx)
+                }
+            })
+            .collect();
+        if !missing_indices.is_empty() {
+            let mut addon: Vec<String> = Vec::new();
+            for idx in missing_indices {
+                let beat = &initial_beats[idx];
+                let q_prompt = format!("[阅读问答] 短文:{} | 问题:请简要说明「{}」。", beat, clean_theme);
+                let realized = short_rz.generate_with_guard(
+                    &q_prompt,
+                    &h5.char_to_id,
+                    &h5.id_to_char,
+                    60,
+                    1.08,
+                    4,
+                );
+                let r_clean = realized.trim().trim_end_matches(&['。', '！', '？'][..]).to_string();
+                let r_hits = beat_anchors[idx]
+                    .iter()
+                    .filter(|a| r_clean.contains(a.as_str()))
+                    .count();
+                let use_short = !r_clean.is_empty()
+                    && (beat_anchors[idx].is_empty() || r_hits * 2 >= beat_anchors[idx].len())
+                    && !matches!(self.score_nli_pair(beat, &r_clean), Some((NliVerdict::Contradict, _)));
+                let piece = if use_short { r_clean } else { beat.clone() };
+                if !repaired_txt.contains(&piece) && !addon.contains(&piece) {
+                    addon.push(piece);
+                }
+            }
+            if !addon.is_empty() {
+                let sep = if repaired_txt.is_empty()
+                    || repaired_txt.ends_with('。')
+                    || repaired_txt.ends_with('！')
+                    || repaired_txt.ends_with('？')
+                {
+                    ""
+                } else {
+                    "。"
+                };
+                repaired_txt = format!("{}{}{}。", repaired_txt, sep, addon.join("。"));
+                repaired = true;
+            }
+        }
+
+        // Keep repaired draft strictly if it improves or preserves hard gates.
+        let mut final_txt = best_txt;
+        let mut final_score = best_score;
+        let mut final_gaps = best_gaps;
+        if repaired {
+            let (ok, cov, con, uns, rep4, lgaps) = evaluate(&repaired_txt);
+            let rsc = (ok, cov, con, uns, rep4);
+            if is_better(&rsc, &final_score) {
+                final_txt = repaired_txt;
+                final_score = rsc;
+                final_gaps = lgaps;
+            }
+        }
+
+        for g in final_gaps {
+            gaps_found.push(g);
+        }
+
+        let tot_b = initial_beats.len();
+        let all_clean = final_score.0
+            && final_score.2 == 0
+            && final_score.3 == 0
+            && (tot_b == 0 || final_score.1 * 10 >= tot_b * 7);
+        let passed = all_clean;
+        let status = if all_clean && !repaired && candidates_run == 1 {
+            "PASS"
+        } else if all_clean {
+            "重审PASS"
+        } else if final_score.0 && final_score.2 == 0 && final_score.3 > 0 {
+            "待补证"
+        } else {
+            "预警"
+        };
+        let nli_tag = if self.nli_cross.is_some() { "语义眼=ON" } else { "语义眼=OFF" };
+        let audit_note = format!(
+            "防跑题闭环={} (根主题「{}」命中={} | 提纲覆盖 {}/{} | 矛盾={} | 无依据={} | 嘴={} | {} | 候选={} | 定点修补={} | 耗时={}ms)",
+            status,
+            clean_theme,
+            final_score.0,
+            final_score.1,
+            tot_b,
+            final_score.2,
+            final_score.3,
+            writer_used,
+            nli_tag,
+            candidates_run,
+            repaired,
+            t0.elapsed().as_millis()
+        );
+
+        DualMouthEssayTrace {
+            theme: clean_theme,
+            initial_beats,
+            short_mouth_facts,
+            gaps_found,
+            draft: final_txt,
+            writer_used,
+            audit_note,
+            passed,
+            contradictions_after: final_score.2,
+            beat_cov: final_score.1,
+            beat_total: tot_b,
+        }
+    }
+
+    pub fn compose_essay_closed_loop(&self, theme: &str, beats: &[String]) -> (String, String) {
+        let trace = self.compose_essay_dual_mouth(theme, beats);
+        (trace.draft, trace.audit_note)
     }
 
     /// **Unified Brain-Hippocampus Conversational Entrypoint ("用户输入 -> 推理层统一分析与谋篇规划 -> 海马体忠实造句 -> 闭环自检")**:
@@ -1765,6 +2170,21 @@ impl HermitCrabV2 {
 
                 if asks_summary && clauses.len() >= 2 {
                     let t0 = std::time::Instant::now();
+                    if self.nli_cross.is_some() {
+                        if let Some((ans, v, sc, fell_back)) = self.summarize_with_nli_guard(&passage, 96) {
+                            let tag = if fell_back { "语义眼兜底" } else { "语义眼PASS" };
+                            let note = format!(
+                                "推理层归集同源段落({}句) -> 海马体摘要+{} [{} E={:+.2} C={:+.2}] | 耗时={}ms",
+                                clauses.len(),
+                                tag,
+                                v.as_zh(),
+                                sc[1],
+                                sc[2],
+                                t0.elapsed().as_millis()
+                            );
+                            return ("阅读理解·主旨概括", ans, note, None);
+                        }
+                    }
                     let prompt = format!("[总结]请用一句话概括下面短文的主旨：{}", passage);
                     if let Some(ans) = h5.speak_prompt_guarded(&prompt, 96, 1.05, 8) {
                         let note = format!(
@@ -1806,11 +2226,22 @@ impl HermitCrabV2 {
                     return ("推理层自动谋篇写作", essay, plan_note, None);
                 }
 
-                // Default: Reasoning-Layer EvidenceVerdict BEFORE Grounded Reading Comprehension QA!
-                // Reclaims refusal authority from the `512D` speaking organ: if ZERO substantive
-                // `≥2`-char query slots are grounded in the locked passage, the Reasoning Layer
-                // abstains directly without invoking the decoder.
+                // Default: Quoted-claim semantic-eye verification, then Reasoning-Layer EvidenceVerdict!
                 let t0 = std::time::Instant::now();
+                if let Some(claim) = Self::extract_quoted_claim(trimmed) {
+                    if let Some((v, sc, reply)) = self.verify_claim_against_passage(&passage, &claim) {
+                        let note = format!(
+                            "推理层归集同源段落({}句) -> 语义眼直判 [{} N={:+.2} E={:+.2} C={:+.2}] | 耗时={}ms",
+                            clauses.len(),
+                            v.as_zh(),
+                            sc[0],
+                            sc[1],
+                            sc[2],
+                            t0.elapsed().as_millis()
+                        );
+                        return ("阅读理解·语义眼真伪核验", reply, note, None);
+                    }
+                }
                 let verdict = self.judge_evidence_verdict(&passage, trimmed);
                 let (focused_passage, verdict_note) = match verdict {
                     EvidenceVerdict::Abstain { missing_cues, reason } => {
