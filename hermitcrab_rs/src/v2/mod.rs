@@ -235,6 +235,9 @@ pub struct HermitCrabV2 {
     /// performs multi-step tool-calling (`math_kernel.rs`) & Grade 1-6 math concept recall,
     /// then hands verified step outlines across the Symbolic Bus to Chinese Hippocampus #1!
     pub math_hippo: Option<MathHippocampus512>,
+    /// Optional read-only FP16 `HNLI v1` Cross-Encoder Semantic Eye (`[p; SEP; h]` -> Neutral/Entail/Contradict,
+    /// trained on 430k real `cn_nli_train` pairs, `0-bit` frozen, ZERO Softmax readout).
+    pub nli_cross: Option<crate::hippocampus_v2::nli_cross::NliCrossEncoder512>,
     pub converter: WholeSentenceConverter,
     pub char_converter: WholeSentenceConverter,
     pub outer_pool: OuterBlockPool,
@@ -291,6 +294,7 @@ impl HermitCrabV2 {
             hippo_bert: HippocampusV2::new(hb_cfg),
             hippo_512: None,
             math_hippo: None,
+            nli_cross: None,
             converter: WholeSentenceConverter::new(seed),
             char_converter: WholeSentenceConverter::new(seed.wrapping_add(1)),
             outer_pool: OuterBlockPool::new(0.22, 0.95, 0.25, seed + 1000),
@@ -613,6 +617,22 @@ impl HermitCrabV2 {
             return Err("挂载 HCR3 说话嘴之前必须先通过 --hippo-512 挂载 512D 海马体".to_string());
         };
         h5.load_realizer_hcr3(path)
+    }
+
+    /// Mount an optional read-only FP16 `HNLI v1` cross-encoder semantic eye (`0-bit` frozen).
+    pub fn load_nli_cross_512<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), String> {
+        let enc = crate::hippocampus_v2::nli_cross::NliCrossEncoder512::load_hnli(path)?;
+        self.nli_cross = Some(enc);
+        Ok(())
+    }
+
+    /// Evaluate `(premise, hypothesis)` via the mounted `512D` cross-encoder semantic eye.
+    pub fn score_nli_pair(
+        &self,
+        premise: &str,
+        hypothesis: &str,
+    ) -> Option<(crate::hippocampus_v2::nli_cross::NliVerdict, [f32; 3])> {
+        self.nli_cross.as_ref().map(|e| e.score_pair(premise, hypothesis))
     }
 
     /// Segment a Chinese clause using the active Hippocampus (`Hippocampus512` if attached, else
@@ -3640,17 +3660,25 @@ impl HermitCrabV2 {
                 .map(|m| m.verify_frozen_0bit())
                 .unwrap_or(false),
         );
+        let nli_frozen = usize::from(self.nli_cross.is_some());
+        let nli_ok = usize::from(
+            self.nli_cross
+                .as_ref()
+                .map(|n| n.verify_frozen_0bit())
+                .unwrap_or(false),
+        );
         (
             conv_ok
                 && hb_surf_ok == hb_surf_frozen
                 && h5_ok == h5_frozen
                 && mh_ok == mh_frozen
+                && nli_ok == nli_frozen
                 && relay_ok == relay_frozen
                 && blocks_ok == blocks_frozen
                 && shells_ok == shells_frozen
                 && rooms_ok == rooms_frozen,
-            blocks_ok + shells_ok + rooms_ok + relay_ok + hb_surf_ok + h5_ok + mh_ok,
-            blocks_frozen + shells_frozen + rooms_frozen + relay_frozen + hb_surf_frozen + h5_frozen + mh_frozen,
+            blocks_ok + shells_ok + rooms_ok + relay_ok + hb_surf_ok + h5_ok + mh_ok + nli_ok,
+            blocks_frozen + shells_frozen + rooms_frozen + relay_frozen + hb_surf_frozen + h5_frozen + mh_frozen + nli_frozen,
         )
     }
 }
