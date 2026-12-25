@@ -635,6 +635,86 @@ impl HermitCrabV2 {
         self.nli_cross.as_ref().map(|e| e.score_pair(premise, hypothesis))
     }
 
+    /// Extract a quoted claim (`“...”` or `「...」`) from a reading-verification question
+    /// purely by punctuation delimiters (ZERO hardcoded Chinese trigger words!).
+    pub fn extract_quoted_claim(question: &str) -> Option<String> {
+        for (open, close) in [('“', '”'), ('「', '」'), ('"', '"')] {
+            if let Some(s) = question.find(open) {
+                let rest = &question[s + open.len_utf8()..];
+                if let Some(e) = rest.find(close) {
+                    let inner = rest[..e].trim();
+                    if inner.chars().count() >= 4 {
+                        return Some(inner.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Eye-decides, Mouth-speaks: verify a quoted claim strictly via the mounted `512D`
+    /// `nli_cross` semantic eye against `passage` (never lets a small speaking organ guess truth!).
+    pub fn verify_claim_against_passage(
+        &self,
+        passage: &str,
+        claim: &str,
+    ) -> Option<(crate::hippocampus_v2::nli_cross::NliVerdict, [f32; 3], String)> {
+        use crate::hippocampus_v2::nli_cross::NliVerdict;
+        let (v, sc) = self.score_nli_pair(passage, claim)?;
+        let reply = match v {
+            NliVerdict::Entail => format!("符合原文。依据：{}", passage),
+            NliVerdict::Contradict => format!("不符合原文，存在矛盾。原文表述为：{}", passage),
+            NliVerdict::Neutral => format!("原文未明确证实该说法，不能直接判定。原文表述为：{}", passage),
+        };
+        Some((v, sc, reply))
+    }
+
+    /// Generate a summary via the mounted `HCR3` realizer guarded by `nli_cross_512d`:
+    /// if the draft contradicts `passage` (e.g. flipping `基本恢复通行` -> `未能通行`),
+    /// retries with a stricter guard, and if still contradictory falls back to the highest-entailment
+    /// source sentence (`fell_back = true`) — NEVER emits a hallucinated contradiction!
+    pub fn summarize_with_nli_guard(
+        &self,
+        passage: &str,
+        max_tokens: usize,
+    ) -> Option<(String, crate::hippocampus_v2::nli_cross::NliVerdict, [f32; 3], bool)> {
+        use crate::hippocampus_v2::nli_cross::NliVerdict;
+        let h5 = self.hippo_512.as_ref()?;
+        let rz = h5.realizer.as_ref()?;
+        let nli = self.nli_cross.as_ref()?;
+        let prompt = format!("[总结]基于给定的文本，生成一个短文本摘要。\n{}", passage);
+        let d1 = rz.generate(&prompt, &h5.char_to_id, &h5.id_to_char, max_tokens, 1.08);
+        let (v1, s1) = nli.score_pair(passage, &d1);
+        if v1 != NliVerdict::Contradict {
+            return Some((d1, v1, s1, false));
+        }
+        // Retry once with tighter repetition/n-gram guard
+        let d2 = rz.generate_with_guard(&prompt, &h5.char_to_id, &h5.id_to_char, max_tokens, 1.15, 4);
+        let (v2, s2) = nli.score_pair(passage, &d2);
+        if v2 != NliVerdict::Contradict {
+            return Some((d2, v2, s2, false));
+        }
+        // Honest extractive fallback: pick the source clause with highest `entail - contradict`
+        let cands: Vec<&str> = passage
+            .split(&['。', '！', '？', '；', '，'][..])
+            .map(|s| s.trim())
+            .filter(|s| s.chars().count() >= 8)
+            .collect();
+        let mut best: Option<(f32, String, NliVerdict, [f32; 3])> = None;
+        for c in cands {
+            let (vc, sc) = nli.score_pair(passage, c);
+            let m = sc[1] - sc[2];
+            if best.as_ref().map(|b| m > b.0).unwrap_or(true) {
+                best = Some((m, format!("{}。", c), vc, sc));
+            }
+        }
+        if let Some((_, txt, vf, sf)) = best {
+            Some((txt, vf, sf, true))
+        } else {
+            Some((d1, v1, s1, true))
+        }
+    }
+
     /// Segment a Chinese clause using the active Hippocampus (`Hippocampus512` if attached, else
     /// 64D `HippocampusV2`) open vocabulary (strips pure punctuation tokens; ZERO `jieba`!).
     pub fn segment_open_words(&self, text: &str) -> Vec<String> {

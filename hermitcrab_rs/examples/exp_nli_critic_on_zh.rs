@@ -62,11 +62,17 @@ fn main() {
         ),
     ];
     for (lbl, body) in sum_cases {
-        let prompt = format!("[总结]基于给定的文本，生成一个短文本摘要。\n{}", body);
-        let (out, ms) = generate(&eng, &prompt, 120);
-        let (v, sc) = eng.score_nli_pair(body, &out).unwrap();
+        let t0 = Instant::now();
+        let (out, v, sc, fell_back) = eng.summarize_with_nli_guard(body, 120).expect("guard");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let ratio = (out.chars().count() as f64) / (body.chars().count().max(1) as f64);
-        let verdict = if v == NliVerdict::Contradict { "REJECT(矛盾)" } else { "PASS" };
+        let verdict = if v == NliVerdict::Contradict {
+            "REJECT(矛盾)"
+        } else if fell_back {
+            "PASS(语义眼兜底)"
+        } else {
+            "PASS"
+        };
         println!("  [{}] {} | 压缩比={:.2} | 审稿={} [N={:+.2} E={:+.2} C={:+.2}] | {:.0}ms", verdict, lbl, ratio, v.as_zh(), sc[0], sc[1], sc[2], ms);
         println!("    输出: {}", out);
     }
@@ -96,12 +102,21 @@ fn main() {
         ),
     ];
     for (lbl, body, q) in rc_cases {
-        let prompt = format!("[阅读问答] 短文:{} | 问题:{}", body, q);
-        let (out, ms) = generate(&eng, &prompt, 120);
-        let (v, sc) = eng.score_nli_pair(body, &out).unwrap();
-        println!("  {} | 审稿={} [N={:+.2} E={:+.2} C={:+.2}] | {:.0}ms", lbl, v.as_zh(), sc[0], sc[1], sc[2], ms);
-        println!("    问: {}", q);
-        println!("    答: {}", out);
+        let t0 = Instant::now();
+        if let Some(claim) = HermitCrabV2::extract_quoted_claim(q) {
+            let (v, sc, out) = eng.verify_claim_against_passage(body, &claim).expect("nli");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!("  {} [语义眼直判] | {} [N={:+.2} E={:+.2} C={:+.2}] | {:.0}ms", lbl, v.as_zh(), sc[0], sc[1], sc[2], ms);
+            println!("    问: {}", q);
+            println!("    答: {}", out);
+        } else {
+            let prompt = format!("[阅读问答] 短文:{} | 问题:{}", body, q);
+            let (out, ms) = generate(&eng, &prompt, 120);
+            let (v, sc) = eng.score_nli_pair(body, &out).unwrap();
+            println!("  {} [表达嘴] | 审稿={} [N={:+.2} E={:+.2} C={:+.2}] | {:.0}ms", lbl, v.as_zh(), sc[0], sc[1], sc[2], ms);
+            println!("    问: {}", q);
+            println!("    答: {}", out);
+        }
     }
 
     // 3. 写作文 (Structured Essay Writing + Self-Contradiction Review!)
