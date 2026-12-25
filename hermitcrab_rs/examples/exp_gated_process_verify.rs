@@ -44,6 +44,7 @@ struct FusedGate {
     // Switch prototypes derived strictly from each gate's 2+/2- seeds:
     pos_proto: Vec64,
     neg_proto: Vec64,
+    tail_mu: Vec64,
     transform_roots: Vec<String>,
 }
 
@@ -145,37 +146,77 @@ fn encode_gl8_vec(eng: &HermitCrabV2, head: &CompactGl8AnalogyHead, text: &str) 
     (nc, head.encode_clauses(&cls))
 }
 
+/// Collect the short contiguous content tail (up to `max_chars = 3` chars, stopping at
+/// punctuation or high-frequency glue tokens `freq >= 3000`) immediately following a root.
+/// Handles tokenizer boundary splits like `"变低"` -> `["变", "低"]` identically to `"变低"`
+/// with ZERO hardcoded word list!
+fn collect_short_tail(eng: &HermitCrabV2, after: &str) -> Option<String> {
+    let toks = eng.segment_open_words(after);
+    let mut out = String::new();
+    let mut char_len = 0usize;
+    for t in toks {
+        if t.is_empty()
+            || !t
+                .chars()
+                .all(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        {
+            break;
+        }
+        let tl = t.chars().count();
+        if tl > 3 || eng.converter.freq_of_word(&t) >= 3000 {
+            break;
+        }
+        if char_len + tl > 3 && !out.is_empty() {
+            break;
+        }
+        out.push_str(&t);
+        char_len += tl;
+        if char_len >= 2 {
+            break;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 /// Extract the **attached state-transform tail vector** immediately following any discovered
 /// recurring root (`气压`, `沸点`) — pure char-level embedding sum (captures unseen synonyms
 /// like `增高/提高` vs `升高/上升` via shared morphemes `高`/`低` with ZERO hardcoded word list!).
-fn extract_root_tails_vec(eng: &HermitCrabV2, text: &str, roots: &[String]) -> Option<Vec64> {
+fn extract_root_tails_with_tokens(
+    eng: &HermitCrabV2,
+    text: &str,
+    roots: &[String],
+) -> (Option<Vec64>, Vec<String>) {
     let mut acc = [0.0f64; D];
     let mut found = 0usize;
+    let mut toks_out = Vec::new();
     for r in roots {
         let mut cursor = 0usize;
         while let Some(rel) = text[cursor..].find(r.as_str()) {
             let start = cursor + rel + r.len();
             cursor = start;
-            let tail_toks = eng.segment_open_words(&text[start..]);
-            // Take the 1st short content span immediately attached after the root (stop at punct/causal op)
-            if let Some(t0) = tail_toks.first() {
-                if t0.chars().count() <= 3 && eng.converter.freq_of_word(t0) < 3000 {
-                    // Use character converter so morpheme overlap (`增高` ↔ `升高`, `变低` ↔ `降低`) shines!
-                    let ch_strs: Vec<String> = t0.chars().map(|ch| ch.to_string()).collect();
-                    let ch_vecs = eng.char_converter.convert_clause_strings(&ch_strs);
-                    for cv in &ch_vecs {
-                        for d in 0..D { acc[d] += cv[d]; }
-                    }
-                    found += 1;
+            if let Some(tail) = collect_short_tail(eng, &text[start..]) {
+                // Use character converter so morpheme overlap (`增高` ↔ `升高`, `变低` ↔ `降低`) shines!
+                let ch_strs: Vec<String> = tail.chars().map(|ch| ch.to_string()).collect();
+                let ch_vecs = eng.char_converter.convert_clause_strings(&ch_strs);
+                for cv in &ch_vecs {
+                    for d in 0..D { acc[d] += cv[d]; }
                 }
+                toks_out.push(format!("{}:{}", r, tail));
+                found += 1;
             }
         }
     }
-    if found == 0 { None } else { Some(smooth_unit64(&acc).0) }
+    if found == 0 {
+        (None, toks_out)
+    } else {
+        (Some(smooth_unit64(&acc).0), toks_out)
+    }
 }
 
-/// Automatically discover recurring `≥2`-char roots that carry `≥2` DISTINCT non-operator
-/// attached tails across `+` and `-` seeds (prevents `"导致"` / `"升高"` from sneaking in!).
+/// Automatically discover recurring `≥2`-char state roots whose attached tails **diverge
+/// strictly between `+` and `-` polarity seeds** (`pos_unique != ∅`, `neg_unique != ∅`,
+/// `pos_tails ∩ neg_tails == ∅`) — naturally excludes constant causal connectors like `导致`
+/// whose attached tails are identical across `+` and `-` seeds, with ZERO hardcoded word list!
 fn discover_shared_roots(
     eng: &HermitCrabV2,
     pos: &[&str],
@@ -193,37 +234,53 @@ fn discover_shared_roots(
     for s in pos { p_toks.extend(clean_toks(eng, s)); }
     let mut n_toks = BTreeSet::new();
     for s in neg { n_toks.extend(clean_toks(eng, s)); }
-    let all_sents: Vec<&str> = pos.iter().chain(neg.iter()).copied().collect();
     let mut out = Vec::new();
-    for cand in p_toks.intersection(&n_toks) {
-        if cand.chars().count() < 2 || eng.converter.freq_of_word(cand) >= 1200 {
-            continue;
-        }
-        // Reject causal operator tokens purely via `BridgeQK64` affinity!
-        let mut is_op = false;
+    let collect_tails = |sents: &[&str], cand: &str| -> (usize, usize, BTreeSet<String>) {
+        let mut op_hits = 0usize;
+        let mut seen_hits = 0usize;
         let mut tails = BTreeSet::new();
-        for s in &all_sents {
-            if let Some(p) = s.find(cand.as_str()) {
+        for s in sents {
+            if let Some(p) = s.find(cand) {
+                seen_hits += 1;
                 let toks = eng.segment_open_words(s);
                 let ys = convert_clause_hybrid_v2(&eng.converter, &eng.char_converter, &toks);
                 let p1 = ext.bridge_role.forward_qk_pass(&ys);
                 let p2 = ext.bridge_role.forward_qk_pass(&p1.h);
                 if let Some(ti) = toks.iter().position(|t| t == cand) {
                     let (si, sb) = ext.token_bridge_affinity(&p2.h, ti);
-                    if si > 0.25 && si > sb + 0.12 {
-                        is_op = true;
-                        break;
+                    if si > 0.28 && si > sb + 0.15 {
+                        op_hits += 1;
                     }
                 }
-                let after = &s[p + cand.len()..];
-                if let Some(t0) = eng.segment_open_words(after).first() {
-                    if t0.chars().count() <= 3 && eng.converter.freq_of_word(t0) < 3000 {
-                        tails.insert(t0.clone());
+                let mut cur = p;
+                while let Some(rel) = s[cur..].find(cand) {
+                    let abs_p = cur + rel + cand.len();
+                    cur = abs_p;
+                    if let Some(tail) = collect_short_tail(eng, &s[abs_p..]) {
+                        tails.insert(tail);
                     }
                 }
             }
         }
-        if !is_op && tails.len() >= 2 {
+        (op_hits, seen_hits, tails)
+    };
+    for cand in p_toks.intersection(&n_toks) {
+        if cand.chars().count() < 2 {
+            continue;
+        }
+        let bf = eng.converter.freq_of_word(cand);
+        if bf >= 1200 {
+            continue;
+        }
+        let (p_op, p_seen, pos_tails) = collect_tails(pos, cand);
+        let (n_op, n_seen, neg_tails) = collect_tails(neg, cand);
+        let op_hits = p_op + n_op;
+        let seen_hits = p_seen + n_seen;
+        let is_op = seen_hits > 0 && op_hits * 2 >= seen_hits;
+        let shared = pos_tails.intersection(&neg_tails).count();
+        let pos_uniq = pos_tails.difference(&neg_tails).count();
+        let neg_uniq = neg_tails.difference(&pos_tails).count();
+        if !is_op && pos_uniq > 0 && neg_uniq > 0 && shared == 0 {
             out.push(cand.clone());
         }
     }
@@ -232,6 +289,7 @@ fn discover_shared_roots(
 
 fn forge_fused_gate(
     eng: &HermitCrabV2,
+    eng_gl8: &HermitCrabV2,
     gl8: &CompactGl8AnalogyHead,
     mu: &Vec64,
     name: &'static str,
@@ -256,39 +314,55 @@ fn forge_fused_gate(
     ].iter().map(|s| cos64(&encode_mem(eng, s, mu), &c_mem)).fold(f64::NEG_INFINITY, f64::max);
     let tau_mem = (bg_noise + 0.08).max(min_seed_mem * 0.45).clamp(0.18, 0.72);
 
-    let (pos_proto, neg_proto, transform_roots) = match kind {
-        SwitchKind::CausalPolarity => ([0.0; D], [0.0; D], Vec::new()),
+    let (pos_proto, neg_proto, tail_mu, transform_roots) = match kind {
+        SwitchKind::CausalPolarity => ([0.0; D], [0.0; D], [0.0; D], Vec::new()),
         SwitchKind::StateTransform => {
             let roots = discover_shared_roots(eng, pos_seeds, neg_seeds);
             let mut ps = [0.0f64; D];
             for s in pos_seeds {
-                if let Some(v) = extract_root_tails_vec(eng, s, &roots) {
+                if let Some(v) = extract_root_tails_with_tokens(eng, s, &roots).0 {
                     for d in 0..D { ps[d] += v[d]; }
                 }
             }
             let mut ns = [0.0f64; D];
             for s in neg_seeds {
-                if let Some(v) = extract_root_tails_vec(eng, s, &roots) {
+                if let Some(v) = extract_root_tails_with_tokens(eng, s, &roots).0 {
                     for d in 0..D { ns[d] += v[d]; }
                 }
             }
-            (smooth_unit64(&ps).0, smooth_unit64(&ns).0, roots)
+            let pu = smooth_unit64(&ps).0;
+            let nu = smooth_unit64(&ns).0;
+            // Center against the midpoint `mu_tail = 0.5*(pu + nu)` so shared static character
+            // cones vanish and `+` vs `-` transform prototypes become strictly antipodal!
+            let mut mu_t = [0.0f64; D];
+            for d in 0..D { mu_t[d] = 0.5 * (pu[d] + nu[d]); }
+            let mut pc = [0.0f64; D];
+            let mut nc = [0.0f64; D];
+            for d in 0..D { pc[d] = pu[d] - mu_t[d]; nc[d] = nu[d] - mu_t[d]; }
+            (smooth_unit64(&pc).0, smooth_unit64(&nc).0, mu_t, roots)
         }
         SwitchKind::Gl8Transition => {
             let mut ps = [0.0f64; D];
             for s in pos_seeds {
-                let (_, v) = encode_gl8_vec(eng, gl8, s);
+                let (_, v) = encode_gl8_vec(eng_gl8, gl8, s);
                 for d in 0..D { ps[d] += v[d]; }
             }
             let mut ns = [0.0f64; D];
             for s in neg_seeds {
-                let (_, v) = encode_gl8_vec(eng, gl8, s);
+                let (_, v) = encode_gl8_vec(eng_gl8, gl8, s);
                 for d in 0..D { ns[d] += v[d]; }
             }
-            (smooth_unit64(&ps).0, smooth_unit64(&ns).0, Vec::new())
+            let pu = smooth_unit64(&ps).0;
+            let nu = smooth_unit64(&ns).0;
+            let mut mu_t = [0.0f64; D];
+            for d in 0..D { mu_t[d] = 0.5 * (pu[d] + nu[d]); }
+            let mut pc = [0.0f64; D];
+            let mut nc = [0.0f64; D];
+            for d in 0..D { pc[d] = pu[d] - mu_t[d]; nc[d] = nu[d] - mu_t[d]; }
+            (smooth_unit64(&pc).0, smooth_unit64(&nc).0, mu_t, Vec::new())
         }
     };
-    FusedGate { name, kind, c_mem, tau_mem, pos_proto, neg_proto, transform_roots }
+    FusedGate { name, kind, c_mem, tau_mem, pos_proto, neg_proto, tail_mu, transform_roots }
 }
 
 #[inline]
@@ -296,6 +370,7 @@ fn relu2(x: f64) -> f64 { if x > 0.0 { x * x } else { 0.0 } }
 
 fn eval_fused(
     eng: &HermitCrabV2,
+    eng_gl8: &HermitCrabV2,
     pol: &SparsePolarityGate,
     gl8: &CompactGl8AnalogyHead,
     mu: &Vec64,
@@ -333,7 +408,9 @@ fn eval_fused(
             } else {
                 let pb = &eng.bridge_pool.frozen_shells[0];
                 let mut max_neg = 0.0f64;
+                let mut edge_dbg = Vec::new();
                 for e in &accepted {
+                    edge_dbg.push(format!("{}->{}({:.2}/{:.2})", e.src, e.dst, e.s_imp, e.asym_score));
                     let (toks, pos) = segment_preserving_spans(&e.sentence, &[&e.src, &e.dst], |t| eng.segment_open_words(t));
                     let mask: Vec<usize> = pos.iter().copied().flatten().collect();
                     let ft: Vec<String> = toks.iter().enumerate().filter(|(i, _)| !mask.contains(i)).map(|(_, t)| t.clone()).collect();
@@ -342,43 +419,51 @@ fn eval_fused(
                         max_neg = max_neg.max(pol.negation_energy(&fv).2);
                     }
                 }
+                let dbg = format!("pol={:.3} e={:?}", max_neg, edge_dbg);
                 if max_neg >= 0.08 {
-                    ("-", format!("pol_neg={:.3}", max_neg))
+                    ("-", dbg)
                 } else {
-                    ("+", format!("pol_neg={:.3}", max_neg))
+                    ("+", dbg)
                 }
             }
         }
         SwitchKind::StateTransform => {
-            if let Some(tv) = extract_root_tails_vec(eng, text, &g.transform_roots) {
+            let (tv_opt, tail_toks) = extract_root_tails_with_tokens(eng, text, &g.transform_roots);
+            if let Some(tv_raw) = tv_opt {
+                let mut tc = [0.0f64; D];
+                for d in 0..D { tc[d] = tv_raw[d] - g.tail_mu[d]; }
+                let tv = smooth_unit64(&tc).0;
                 let sp = cos64(&tv, &g.pos_proto);
                 let sn = cos64(&tv, &g.neg_proto);
                 let diff = sp - sn;
-                if diff > 0.06 {
-                    ("+", format!("T+={:.2}/T-={:.2}", sp, sn))
-                } else if diff < -0.06 {
-                    ("-", format!("T+={:.2}/T-={:.2}", sp, sn))
+                if diff > 0.12 {
+                    ("+", format!("T+={:+.2}/T-={:+.2} {:?}", sp, sn, tail_toks))
+                } else if diff < -0.12 {
+                    ("-", format!("T+={:+.2}/T-={:+.2} {:?}", sp, sn, tail_toks))
                 } else {
-                    ("0(缺开关)", format!("T+={:.2}/T-={:.2}", sp, sn))
+                    ("0(缺开关)", format!("T+={:+.2}/T-={:+.2} {:?}", sp, sn, tail_toks))
                 }
             } else {
                 ("0(缺开关)", "无状态转化尾".to_string())
             }
         }
         SwitchKind::Gl8Transition => {
-            let (nc, gv) = encode_gl8_vec(eng, gl8, text);
+            let (nc, gv_raw) = encode_gl8_vec(eng_gl8, gl8, text);
             if nc < 2 {
                 ("0(缺开关)", format!("nc={}<2(缺结局)", nc))
             } else {
+                let mut gc = [0.0f64; D];
+                for d in 0..D { gc[d] = gv_raw[d] - g.tail_mu[d]; }
+                let gv = smooth_unit64(&gc).0;
                 let sp = cos64(&gv, &g.pos_proto);
                 let sn = cos64(&gv, &g.neg_proto);
                 let diff = sp - sn;
-                if diff > 0.04 {
-                    ("+", format!("GL8+={:.2}/-={:.2}", sp, sn))
-                } else if diff < -0.04 {
-                    ("-", format!("GL8+={:.2}/-={:.2}", sp, sn))
+                if diff > 0.08 {
+                    ("+", format!("GL8+={:+.2}/-={:+.2}", sp, sn))
+                } else if diff < -0.08 {
+                    ("-", format!("GL8+={:+.2}/-={:+.2}", sp, sn))
                 } else {
-                    ("0(缺开关)", format!("GL8+={:.2}/-={:.2}", sp, sn))
+                    ("0(缺开关)", format!("GL8+={:+.2}/-={:+.2}", sp, sn))
                 }
             }
         }
@@ -397,24 +482,28 @@ fn main() {
     )).expect("load v4_1b_reasoner");
     let mut eng = HermitCrabV2::from_checkpoint(ckpt);
     eng.load_hippo_512(Path::new("checkpoints/v2_hippo_512_grad_v3/hippo_512d.hcb")).expect("load hcb5");
+    let gl8_ckpt = V2FormalCheckpoint::load_from_file(Path::new(
+        "checkpoints/v2_ab_exp/run_v2_40k_counterfactual_reasoner_v2b/v2_formal_full.hcv2",
+    )).expect("load v2b for paired GL(8) head");
+    let eng_gl8 = HermitCrabV2::from_checkpoint(gl8_ckpt);
     let gl8 = CompactGl8AnalogyHead::load_from_json(Path::new(
-        "checkpoints/v2_ab_exp/run_v2_40k_v4_1b_gl8_qdir/gl8_analogy_head.json",
-    )).expect("load gl8");
+        "checkpoints/v2_ab_exp/run_v2_40k_v3_gl8_qdir/gl8_analogy_head.json",
+    )).expect("load v3 gl8 paired with v2b");
     let pol = calibrate_pol_gate(&eng);
     let mu = compute_global_center(&eng);
 
     let g_merit = forge_fused_gate(
-        &eng, &gl8, &mu, "功臣猜忌/保全", SwitchKind::CausalPolarity,
+        &eng, &eng_gl8, &gl8, &mu, "功臣猜忌/保全", SwitchKind::CausalPolarity,
         &["功高震主会引发帝王猜忌，帝王猜忌会导致功臣被杀。", "战功赫赫会引发皇帝起疑，皇帝起疑会导致将领被诛。"],
         &["战功赫赫会引发皇帝重视，皇帝重视不会导致将领被诛。", "功勋卓著会引发君主礼遇，君主礼遇不会导致大臣受罚。"],
     );
     let g_press = forge_fused_gate(
-        &eng, &gl8, &mu, "气压/沸点升降", SwitchKind::StateTransform,
+        &eng, &eng_gl8, &gl8, &mu, "气压/沸点升降", SwitchKind::StateTransform,
         &["压力锅会导致气压升高，气压升高会导致沸点升高。", "密封加压会导致气压上升，气压上升会导致沸点上升。"],
         &["海拔越高会导致气压越低，气压越低会导致沸点降低。", "登山升高会导致气压下降，气压下降会导致沸点下降。"],
     );
     let g_trust = forge_fused_gate(
-        &eng, &gl8, &mu, "委托背叛/守信", SwitchKind::Gl8Transition,
+        &eng, &eng_gl8, &gl8, &mu, "委托背叛/守信", SwitchKind::Gl8Transition,
         &["船长委任大副保管航海图，大副掌舵后竟偷走罗盘独自逃离。", "绣娘把祖传丝线配色交由学徒保管，学徒学精后竟偷偷卖给隔壁绣坊。"],
         &["船长委任大副保管航海图，大副掌舵后竟顺利完成远洋返航。", "绣娘把祖传丝线配色交由学徒保管，学徒学精后竟替绣坊接回大批订单。"],
     );
@@ -438,7 +527,7 @@ fn main() {
     println!("\n[留出未见盲测（对照：旧 64D 词袋 2/11 → 居中 5/11 → 融合专业开关？）]");
     let mut pass = 0usize;
     for (lbl, txt, exp_g, exp_s) in tests {
-        let (res, acts) = eval_fused(&eng, &pol, &gl8, &mu, &gates, txt);
+        let (res, acts) = eval_fused(&eng, &eng_gl8, &pol, &gl8, &mu, &gates, txt);
         let (got_g, got_s, info) = match res {
             Some((i, s, inf)) => (gates[i].name, s, inf),
             None => ("SILENT", "0", "-".to_string()),
@@ -451,6 +540,6 @@ fn main() {
         );
     }
     println!("\n  ==> 融合动态门禁留出盲测总分: {}/{} ({:.1}%)", pass, tests.len(), 100.0 * pass as f64 / tests.len() as f64);
-    println!("  基座 0-bit 完整性: {}", eng.audit_0bit_integrity().0);
+    println!("  基座 0-bit 完整性: v4_1b={} | v2b={}", eng.audit_0bit_integrity().0, eng_gl8.audit_0bit_integrity().0);
     println!("================================================================================");
 }
