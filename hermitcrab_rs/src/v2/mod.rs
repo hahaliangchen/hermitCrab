@@ -1706,10 +1706,36 @@ impl HermitCrabV2 {
                     return ("推理层自动谋篇写作", essay, plan_note, None);
                 }
 
-                // Default: Grounded Reading Comprehension QA (handles BOTH multi-sentence detail
-                // extraction AND HARD same-entity unanswerable abstention automatically!)
+                // Default: Reasoning-Layer EvidenceVerdict BEFORE Grounded Reading Comprehension QA!
+                // Reclaims refusal authority from the `512D` speaking organ: if ZERO substantive
+                // `≥2`-char query slots are grounded in the locked passage, the Reasoning Layer
+                // abstains directly without invoking the decoder.
                 let t0 = std::time::Instant::now();
-                let focused_passage = self.select_evidence_passage(&passage, trimmed);
+                let verdict = self.judge_evidence_verdict(&passage, trimmed);
+                let (focused_passage, verdict_note) = match verdict {
+                    EvidenceVerdict::Abstain { missing_cues, reason } => {
+                        let note = format!(
+                            "推理层归集同源段落({}句) -> 推理层裁决=Abstain(原因={} | 缺失={:?})",
+                            clauses.len(),
+                            reason,
+                            missing_cues
+                        );
+                        return (
+                            "阅读理解·推理层拒答∅",
+                            "当前检索到的证据中没有匹配的目标关系或概念槽位，推理层判定证据不足并直接拒答。".to_string(),
+                            note,
+                            None,
+                        );
+                    }
+                    EvidenceVerdict::Answer { focused_passage, matched_slots, total_slots } => (
+                        focused_passage,
+                        format!("裁决=Answer({}/{})", matched_slots, total_slots),
+                    ),
+                    EvidenceVerdict::NeedBridge { focused_passage, missing_cues } => (
+                        focused_passage,
+                        format!("裁决=NeedBridge(缺={:?})", missing_cues),
+                    ),
+                };
                 let prompt = format!("[阅读问答] 短文:{} | 问题:{}", focused_passage, trimmed);
                 if let Some(ans) = h5.speak_prompt_guarded(&prompt, 130, 1.05, 8) {
                     let norm_s = |s: &str| -> String {
@@ -1729,8 +1755,9 @@ impl HermitCrabV2 {
                             passage.clone()
                         };
                         let note = format!(
-                            "推理层归集同源段落({}句) -> 拦截复读问句，直出证据句 | 说话={}ms",
+                            "推理层归集同源段落({}句) -> {} -> 拦截复读问句，直出证据句 | 说话={}ms",
                             clauses.len(),
+                            verdict_note,
                             t0.elapsed().as_millis()
                         );
                         return ("阅读理解·证据直出", fallback, note, None);
@@ -1746,8 +1773,9 @@ impl HermitCrabV2 {
                         "阅读理解·原文摘答"
                     };
                     let note = format!(
-                        "推理层归集同源段落({}句) -> 海马体阅读摘答 | 说话={}ms",
+                        "推理层归集同源段落({}句) -> {} -> 海马体阅读摘答 | 说话={}ms",
                         clauses.len(),
+                        verdict_note,
                         t0.elapsed().as_millis()
                     );
                     return (tag, ans, note, None);
@@ -2347,7 +2375,35 @@ impl HermitCrabV2 {
         }
 
         let t0 = std::time::Instant::now();
-        let focused_passage = self.select_evidence_passage(&passage, trimmed);
+        let verdict = self.judge_evidence_verdict(&passage, trimmed);
+        let (focused_passage, verdict_note) = match verdict {
+            EvidenceVerdict::Abstain { missing_cues, reason } => {
+                // Only abstain directly if this wasn't a pure anaphora follow-up
+                if !has_3p_anaphora && !has_1p_user_ref {
+                    let note = format!(
+                        "多轮指代消解 -> 推理层裁决=Abstain(原因={} | 缺失={:?})",
+                        reason, missing_cues
+                    );
+                    return Some((
+                        "多轮对话·推理层拒答∅",
+                        "当前活跃段落中没有匹配的目标关系或概念槽位，推理层直接拒答。".to_string(),
+                        note,
+                    ));
+                }
+                (
+                    passage.clone(),
+                    "裁决=Answer(指代保留全文)".to_string(),
+                )
+            }
+            EvidenceVerdict::Answer { focused_passage, matched_slots, total_slots } => (
+                focused_passage,
+                format!("裁决=Answer({}/{})", matched_slots, total_slots),
+            ),
+            EvidenceVerdict::NeedBridge { focused_passage, missing_cues } => (
+                focused_passage,
+                format!("裁决=NeedBridge(缺={:?})", missing_cues),
+            ),
+        };
         let prompt = format!("[阅读问答] 短文:{} | 问题:{}", focused_passage, trimmed);
         if let Some(ans) = h5.speak_prompt_guarded(&prompt, 130, 1.05, 8) {
             let is_abstain = ans.contains("没有提到")
@@ -2361,8 +2417,9 @@ impl HermitCrabV2 {
                 "多轮对话·指代承接摘答"
             };
             let note = format!(
-                "多轮指代消解 -> 锚定活跃段落({}句) -> 海马体阅读摘答 | 说话={}ms",
+                "多轮指代消解 -> 锚定活跃段落({}句) -> {} -> 海马体阅读摘答 | 说话={}ms",
                 clauses.len(),
+                verdict_note,
                 t0.elapsed().as_millis()
             );
             return Some((tag, ans, note));

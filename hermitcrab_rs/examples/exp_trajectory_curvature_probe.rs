@@ -250,17 +250,37 @@ fn main() {
     let (kr, rr, ar) = trajectory_metrics(&rt_pts);
     println!("  • T⁻¹∘T 可逆抵消   | κ={:.4} | ρ={:.4} | arc={:.3} | 真捷径可塌缩为 I_8 (零误差!)", kr, rr, ar);
 
-    // 3c. 8×8 projector room: test if 2-hop `蓝晶受热 ⇒ 铁桥软化` is a TRUE natural compression shortcut!
+    // 3c. 8×8 projector room: compare `from_explicit_graph` (disjoint=&[]) vs `from_extracted_edges`!
     let concepts = ["蓝晶受热", "赤雾", "铁桥软化", "地脉震动"];
     let edges = [(0, 1), (1, 2), (3, 2)];
-    let room = ProjectorLogicRoom::from_explicit_graph(&concepts, &edges, &[], 20261224, 400);
-    let v_short = room.query_implies_volume("蓝晶受热", true, "铁桥软化", true).unwrap();
-    let v_cp = room.query_implies_volume("铁桥软化", false, "蓝晶受热", false).unwrap();
-    let v_rev = room.query_implies_volume("铁桥软化", true, "蓝晶受热", true).unwrap();
-    let ce = room.find_counterexamples("铁桥软化", "蓝晶受热");
+    let room_raw = ProjectorLogicRoom::from_explicit_graph(&concepts, &edges, &[], 20261224, 400);
+    let v_short = room_raw.query_implies_volume("蓝晶受热", true, "铁桥软化", true).unwrap();
+    let v_cp = room_raw.query_implies_volume("铁桥软化", false, "蓝晶受热", false).unwrap();
+    let v_rev = room_raw.query_implies_volume("铁桥软化", true, "蓝晶受热", true).unwrap();
+    let ce_raw = room_raw.find_counterexamples("铁桥软化", "蓝晶受热");
+    let ov_raw = room_raw.query_compatible_volume("地脉震动", true, "蓝晶受热", true).unwrap();
+
+    let room_ext = ProjectorLogicRoom::from_extracted_edges(
+        &[
+            ("蓝晶受热".to_string(), "赤雾".to_string()),
+            ("赤雾".to_string(), "铁桥软化".to_string()),
+            ("地脉震动".to_string(), "铁桥软化".to_string()),
+        ],
+        20261224,
+    );
+    let ce_ext = room_ext.find_counterexamples("铁桥软化", "蓝晶受热");
+    let ov_ext = room_ext.query_compatible_volume("地脉震动", true, "蓝晶受热", true).unwrap();
     println!(
-        "  • 8×8 跨跳真捷径   | 省掉「赤雾」后: 正推viol={:.4} | 逆否viol={:.4} | 倒推viol={:.4} | 反例={:?}",
-        v_short, v_cp, v_rev, ce.iter().map(|x| &x.0).collect::<Vec<_>>()
+        "  • 8×8 跨跳真捷径   | 省掉「赤雾」后: 正推viol={:.4} | 逆否viol={:.4} | 倒推viol={:.4}",
+        v_short, v_cp, v_rev
+    );
+    println!(
+        "    - from_explicit_graph(disjoint=&[]) : ov(地脉震动,蓝晶受热)={:.4} (<0.08?) | 反例={:?}",
+        ov_raw, ce_raw.iter().map(|x| &x.0).collect::<Vec<_>>()
+    );
+    println!(
+        "    - from_extracted_edges(自带排斥项)  : ov(地脉震动,蓝晶受热)={:.4} (<0.08?) | 反例={:?}",
+        ov_ext, ce_ext.iter().map(|x| &x.0).collect::<Vec<_>>()
     );
     let _ = cos64;
     let _ = S;
