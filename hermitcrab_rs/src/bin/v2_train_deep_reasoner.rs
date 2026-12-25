@@ -777,15 +777,20 @@ fn main() {
                         &br, &item.ys, item.src_i, item.dst_i, &p_bg, -0.15, false, 0.6 * inv_bc, &mut grad, &mut g_p_bg,
                     );
                 } else {
+                    // Non-causal / background is strictly SYMMETRIC: both `src -> dst` and `dst -> src`
+                    // must align with `p_bg` (+0.78) and stay repelled from `p_imp` (-0.20) so `BridgeQK64`
+                    // can NEVER exploit an `op < sp` (`R->L`) spurious shortcut on background sentences!
                     l_caus_sum += step_causal_bridge_pair(
                         &br, &item.ys, item.src_i, item.dst_i, &p_bg, 0.78, true, 1.0 * inv_bc, &mut grad, &mut g_p_bg,
                     );
                     l_caus_sum += step_causal_bridge_pair(
+                        &br, &item.ys, item.dst_i, item.src_i, &p_bg, 0.78, true, 1.0 * inv_bc, &mut grad, &mut g_p_bg,
+                    );
+                    l_caus_sum += step_causal_bridge_pair(
                         &br, &item.ys, item.src_i, item.dst_i, &p_imp, -0.20, false, 0.9 * inv_bc, &mut grad, &mut g_p_imp,
                     );
-                    // Also push reversed direction of non-causal/temporal pairs away from `p_imp`!
                     l_caus_sum += step_causal_bridge_pair(
-                        &br, &item.ys, item.dst_i, item.src_i, &p_imp, -0.20, false, 0.7 * inv_bc, &mut grad, &mut g_p_imp,
+                        &br, &item.ys, item.dst_i, item.src_i, &p_imp, -0.20, false, 0.9 * inv_bc, &mut grad, &mut g_p_imp,
                     );
                 }
                 l_op_sum += step_token_operator_contrast(

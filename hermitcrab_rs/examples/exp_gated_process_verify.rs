@@ -399,14 +399,48 @@ fn eval_fused(
                 r_imp_proto: eng.r_imp_proto,
                 r_bg_proto: eng.r_bg_proto,
             };
+            let pb = &eng.bridge_pool.frozen_shells[0];
+            let has_neural_op = |sent: &str| -> bool {
+                let toks = eng.segment_open_words(sent);
+                if toks.is_empty() { return false; }
+                let ys = convert_clause_hybrid_v2(&eng.converter, &eng.char_converter, &toks);
+                let p1 = pb.forward_qk_pass(&ys);
+                let p2 = pb.forward_qk_pass(&p1.h);
+                toks.iter().enumerate().any(|(ti, _)| {
+                    let (si, sb) = ext.token_bridge_affinity(&p2.h, ti);
+                    // Reuse the exact existing `UnsupervisedCausalExtractor` neural_op criterion!
+                    si > 0.28 && si > sb + 0.15
+                })
+            };
             let sents: Vec<String> = text.split(&['。', '！', '？', '；'][..]).map(|s| s.trim().to_string()).filter(|s| s.chars().count() >= 4).collect();
-            let refs: Vec<&str> = sents.iter().map(|s| s.as_str()).collect();
-            let (_, edges) = ext.extract_edges_from_raw_sentences(&refs, |t| eng.segment_open_words(t));
-            let accepted: Vec<_> = edges.into_iter().filter(|e| e.accepted).collect();
+            let mut accepted = Vec::new();
+            for s in &sents {
+                // Only attempt causal extraction on sentences that show at least one `BridgeQK64`
+                // relational operator in full-sentence context (prevents forcing pure background
+                // descriptions like `战功赫赫，皇帝和将领在大殿议事` into spurious subclause edges!).
+                if !has_neural_op(s) {
+                    continue;
+                }
+                let clauses: Vec<String> = Hippocampus::split_natural_clauses(s)
+                    .into_iter()
+                    .filter(|c| c.chars().count() >= 4)
+                    .collect();
+                let mut sent_edges = if clauses.len() >= 2 {
+                    let crefs: Vec<&str> = clauses.iter().map(|c| c.as_str()).collect();
+                    ext.extract_edges_from_raw_sentences(&crefs, |t| eng.segment_open_words(t)).1
+                        .into_iter().filter(|e| e.accepted && has_neural_op(&e.sentence)).collect()
+                } else {
+                    Vec::new()
+                };
+                if sent_edges.is_empty() {
+                    sent_edges = ext.extract_edges_from_raw_sentences(&[s.as_str()], |t| eng.segment_open_words(t)).1
+                        .into_iter().filter(|e| e.accepted).collect();
+                }
+                accepted.extend(sent_edges);
+            }
             if accepted.is_empty() {
                 ("0(缺开关)", "无因果边".to_string())
             } else {
-                let pb = &eng.bridge_pool.frozen_shells[0];
                 let mut max_neg = 0.0f64;
                 let mut edge_dbg = Vec::new();
                 for e in &accepted {
@@ -477,9 +511,11 @@ fn main() {
     println!("  同一批 11 条留出未见句 | ZERO 硬编码词表 | ZERO Softmax | 0-bit = true");
     println!("================================================================================");
 
-    let ckpt = V2FormalCheckpoint::load_from_file(Path::new(
-        "checkpoints/v2_ab_exp/run_v2_40k_v4_1b_reasoner/v2_formal_full.hcv2",
-    )).expect("load v4_1b_reasoner");
+    let base_ckpt_path = std::env::var("HCV2_CKPT").unwrap_or_else(|_| {
+        "checkpoints/v2_ab_exp/run_v2_40k_v5_bal_reasoner/v2_formal_full.hcv2".to_string()
+    });
+    let ckpt = V2FormalCheckpoint::load_from_file(Path::new(&base_ckpt_path))
+        .expect("load base reasoner");
     let mut eng = HermitCrabV2::from_checkpoint(ckpt);
     eng.load_hippo_512(Path::new("checkpoints/v2_hippo_512_grad_v3/hippo_512d.hcb")).expect("load hcb5");
     let gl8_ckpt = V2FormalCheckpoint::load_from_file(Path::new(
@@ -540,6 +576,6 @@ fn main() {
         );
     }
     println!("\n  ==> 融合动态门禁留出盲测总分: {}/{} ({:.1}%)", pass, tests.len(), 100.0 * pass as f64 / tests.len() as f64);
-    println!("  基座 0-bit 完整性: v4_1b={} | v2b={}", eng.audit_0bit_integrity().0, eng_gl8.audit_0bit_integrity().0);
+    println!("  基座 0-bit 完整性: base={} | v2b={}", eng.audit_0bit_integrity().0, eng_gl8.audit_0bit_integrity().0);
     println!("================================================================================");
 }

@@ -1101,9 +1101,26 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
         let mut sent_is_glue: Vec<Vec<bool>> = Vec::with_capacity(raw_sents.len());
         let mut sent_is_rare: Vec<Vec<bool>> = Vec::with_capacity(raw_sents.len());
         let mut sent_neural_op: Vec<Vec<bool>> = Vec::with_capacity(raw_sents.len());
+        let mut sent_punct_after: Vec<Vec<bool>> = Vec::with_capacity(raw_sents.len());
 
         for &raw in raw_sents {
             let toks = base_seg(raw);
+            let mut punct_after = vec![false; toks.len()];
+            let mut cursor = 0usize;
+            let mut prev_end: Option<usize> = None;
+            for (t, w) in toks.iter().enumerate() {
+                if let Some(rel) = raw[cursor..].find(w.as_str()) {
+                    let s_pos = cursor + rel;
+                    if let Some(pe) = prev_end {
+                        if t > 0 && raw[pe..s_pos].chars().any(is_boundary_punct) {
+                            punct_after[t - 1] = true;
+                        }
+                    }
+                    let e_pos = s_pos + w.len();
+                    prev_end = Some(e_pos);
+                    cursor = e_pos;
+                }
+            }
             let ys = convert_clause_hybrid_v2(self.word_conv_role, self.char_conv, &toks);
             let p1 = self.bridge_role.forward_qk_pass(&ys);
             let p2 = self.bridge_role.forward_qk_pass(&p1.h);
@@ -1126,6 +1143,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
             sent_is_glue.push(glue);
             sent_is_rare.push(rare);
             sent_neural_op.push(nop);
+            sent_punct_after.push(punct_after);
         }
 
         // Pass 1: Collect candidate contiguous non-glue token spans (1..=5 tokens, 2..=6 chars) containing >=1 rare stem.
@@ -1141,6 +1159,9 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
             for l in 0..n {
                 let mut acc_chars = 0usize;
                 for r in l..(l + 5).min(n) {
+                    if r > l && sent_punct_after[si][r - 1] {
+                        break;
+                    }
                     acc_chars += toks[r].chars().count();
                     if acc_chars > 6 {
                         break;
@@ -1288,7 +1309,11 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                 let mut r = l;
                 let mut acc_chars = toks[l].chars().count();
                 let mut has_content = !sent_is_glue[si][l] && !sent_neural_op[si][l];
-                while r + 1 < n && !sent_neural_op[si][r + 1] && (r + 1 - l) < 5 {
+                while r + 1 < n
+                    && !sent_punct_after[si][r]
+                    && !sent_neural_op[si][r + 1]
+                    && (r + 1 - l) < 5
+                {
                     let next_chars = toks[r + 1].chars().count();
                     if acc_chars + next_chars > 6 {
                         break;

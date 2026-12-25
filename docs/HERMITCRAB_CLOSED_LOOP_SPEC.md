@@ -1735,6 +1735,18 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
         1. **`未见·功臣(遮开关)`（`战功赫赫，皇帝和将领在大殿议事。`）**：真实暴露 `v4_1b_reasoner` 的 `UnsupervisedCausalExtractor` 存在两处器官级缺陷——(a) 对无因果连词短句误抽伪边 `殿议事->将领 (0.45/1.53)`，强于真实因果句 `未见·功臣+` 的 `导致骨干被裁->业绩突出 (0.35/1.32)`（后者还把 `导致` 粘进概念并反指箭头）；(b) 全句未掩码 `token_bridge_affinity` 在 `功臣(遮开关)` 全词为 `-0.92..-0.60`、`功臣-` 最大 `+0.79`，但 `功臣+` 受未见词影响仅 `-0.08`，无法设 `>0` 零作弊硬门。
         2. **`未见·气压(遮开关)`（`关于气压和沸点在容器里的关系。`）**：已安全输出 `SILENT(0)` 未乱亮/未瞎判，但因纯名词短语缺谓词导致 Stage 1 居中余弦未达 `tau_mem`，不降阈值以防污染无关静默。
 
+    - **第五十八轮（根治 `UnsupervisedCausalExtractor` 跨逗号拼概念与 `R->L` 11:1 伪相关，融合动态门禁达 `10/11 (90.9%)` + `1B` `12/13 (92.3%)`，2026-12-25）**：
+      - **查实并根治三处器官级缺陷**（只读探针 [diag_causal_extractor.rs](../hermitcrab_rs/examples/diag_causal_extractor.rs)）：
+        1. **跨标点拼概念 bug**（[projector_logic.rs](../hermitcrab_rs/src/v2/projector_logic.rs)）：`segment_open_words` 会剥离 `，`，导致 `discover_concepts_from_raw_sentences` 的 Pass 1 / Pass 3 跨逗号拼合（如 `1B-如果就` 把 `甲事件，乙事件` 拼成 `甲事件乙事件` 后 `raw.find` 失败清空为 `rare=[]`）。补齐 `sent_punct_after` 句内标点边界后，**`1B-如果就` 立即转 PASS**（`甲事件 -> 乙事件, s_imp=+0.695, asym=+1.846`）。
+        2. **`v3` 语料 `bg` 方向 11:1 失衡伪相关**（[build_implicit_reasoning_corpus_v4_bal.py](../scripts/build_implicit_reasoning_corpus_v4_bal.py)）：统计发现 `v3` 中 `('bg', 'L->R') = 3,484` vs `('bg', 'R->L') = 316`（`P(causal | R->L) = 90.5%`！），致使 `v4_1b` / `v2b` 在任意背景句的 `R->L` 方向均暴涨（如 `功臣(遮开关)` 误抽 `殿议事 -> 皇帝和将领 +0.791/+2.391`）。新建隔离语料 `checkpoints/implicit_reasoning_corpus_v4_bal/`（`13,800` 条，`bg L->R=3,450 | bg R->L=3,450` 严格 50/50，`causal L->R=3,900 | R->L=3,000`，0% 泄漏）。*(注：首版脚本 `pick_pair` 对 `a` 漏预过滤触发死循环，已修复为预过滤池并在 `<1s` 完成)*。
+        3. **非因果损失对称化并重训隔离基座**（[v2_train_deep_reasoner.rs](../hermitcrab_rs/src/bin/v2_train_deep_reasoner.rs)）：`!item.is_causal` 时 `dst -> src` 与 `src -> dst` 均对称推向 `p_bg (+0.78)` 并排斥 `p_imp (-0.20)`；隔离导出 `checkpoints/v2_ab_exp/run_v2_40k_v5_bal_reasoner/v2_formal_full.hcv2`（`397.9s`, `35.81 MB`, `0-bit=true`, 留出句桥 `+0.726 / -0.197 / -0.795`, `cos=-0.998`, 留出词级算子 `+0.784 / -0.686 / -0.823`）。
+      - **全量回归实测（零覆盖旧正式权重）**：
+        - **`diag_causal_extractor` 关键逆转**：`功臣(遮开关)` 伪边从 **`+0.791`** 崩塌至 **`acc=false (-0.084)`**；`1B-正`（`中南美原产必然引发成本等原因`）从 `acc=false` 反向 **`+0.140`** 修复为 **`PASS`（`南美原产 -> 成本等原因 +0.773, asym=+2.182`）**；`功臣+` 完整切出 `["业绩突出", "老板忌惮", "骨干被裁"]` 且分句后精准抽边 **`业绩->老板忌惮 (+0.716)`** 与 **`老板忌惮->骨干被裁 (+0.874)`**。
+        - **`1B`**：**`12/13 (92.3%)`**（`训练模板·正` 与 `去模板·如果就` 双修好，仅 `去模板·反因为` `甲事件->乙事件` 方向正确但 `s_imp=-0.023`）。
+        - **`Mirror 5`**：**`5/5 (100.0%, 0-bit 8/8)`**；`v2_conversation_exam`：**`19/19 (100.0%, 0-bit 9/9)`**。
+        - **融合动态门禁 [exp_gated_process_verify.rs](../hermitcrab_rs/examples/exp_gated_process_verify.rs)**（接入 `v5_bal_reasoner` + 全句 `has_neural_op` 预检防强拆背景子句 + 分句抽边防重复枢轴冲突，沿用既有 `si > 0.28 && si > sb + 0.15`，零新魔法阈值）：**`2/11 → 5/11 → 6/11 → 8/11 → 9/11 → 10/11 (90.9%)`**（`功臣 3/3`、`委托 3/3`、`无关 2/2` 全满分，仅 `气压(遮开关)` 仍诚实 `SILENT(0)`；`0-bit`: `base=true | v2b=true`）。
+      - **诚实局限**：`v5_bal_reasoner` 尚未配套重训对应的 `QDirHead` / `CompactGl8AnalogyHead` sidecars（故单独测 `Mirror 4` 为无头基线 `1/6`）；`去模板·反因为` `s_imp` 回落至 `-0.023`；`气压(遮开关)` 纯名词短语仍未亮门（安全静默）；单子句 `皇帝和将领在大殿议事` 剥离前句逗号上下文后 `"在"` 仍轻微过线 `+0.29`（故须保留全句级 `has_neural_op`）。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：
