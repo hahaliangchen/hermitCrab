@@ -1178,7 +1178,13 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                                 ok_boundary = false;
                                 break;
                             }
-                        } else if k == l || k == r {
+                        } else if k == l {
+                            // Never let a general glue/operator word (`导致/引发/造成`) start a recurring concept!
+                            if sent_is_glue[si][k] || sent_neural_op[si][k] {
+                                ok_boundary = false;
+                                break;
+                            }
+                        } else if k == r {
                             if sent_neural_op[si][k] || bf >= mod_cap {
                                 ok_boundary = false;
                                 break;
@@ -1301,8 +1307,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
             }
             let mut l = 0usize;
             while l < n {
-                let bf_l = self.word_conv_role.freq_of_word(&toks[l]);
-                if sent_neural_op[si][l] || bf_l >= mod_cap {
+                if sent_is_glue[si][l] {
                     l += 1;
                     continue;
                 }
@@ -1322,6 +1327,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                     // Allow internal ultra-high-freq particle (e.g. `了` in `忘了合闸`) only if a non-operator token follows!
                     if bf_next >= mod_cap {
                         let has_follow_non_glue = r + 2 < n
+                            && !sent_punct_after[si][r + 1]
                             && !sent_neural_op[si][r + 2]
                             && self.word_conv_role.freq_of_word(&toks[r + 2]) < mod_cap
                             && acc_chars + next_chars + toks[r + 2].chars().count() <= 6;
@@ -1335,7 +1341,7 @@ impl<'a> UnsupervisedCausalExtractor<'a> {
                     }
                     r += 1;
                 }
-                // Trim any trailing ultra-high-freq particle or neural operator from the island
+                // Trim any trailing ultra-high-freq particle or neural operator (keep head noun suffixes like `产/方`!)
                 while r > l
                     && (sent_neural_op[si][r]
                         || self.word_conv_role.freq_of_word(&toks[r]) >= mod_cap)
