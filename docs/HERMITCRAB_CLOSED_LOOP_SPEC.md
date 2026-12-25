@@ -1747,6 +1747,16 @@ M2 需要经验证桥接的共同坐标和线约束，M3 需要跨房同一语�
         - **融合动态门禁 [exp_gated_process_verify.rs](../hermitcrab_rs/examples/exp_gated_process_verify.rs)**（接入 `v5_bal_reasoner` + 全句 `has_neural_op` 预检防强拆背景子句 + 分句抽边防重复枢轴冲突，沿用既有 `si > 0.28 && si > sb + 0.15`，零新魔法阈值）：**`2/11 → 5/11 → 6/11 → 8/11 → 9/11 → 10/11 (90.9%)`**（`功臣 3/3`、`委托 3/3`、`无关 2/2` 全满分，仅 `气压(遮开关)` 仍诚实 `SILENT(0)`；`0-bit`: `base=true | v2b=true`）。
       - **诚实局限**：`v5_bal_reasoner` 尚未配套重训对应的 `QDirHead` / `CompactGl8AnalogyHead` sidecars（故单独测 `Mirror 4` 为无头基线 `1/6`）；`去模板·反因为` `s_imp` 回落至 `-0.023`；`气压(遮开关)` 纯名词短语仍未亮门（安全静默）；单子句 `皇帝和将领在大殿议事` 剥离前句逗号上下文后 `"在"` 仍轻微过线 `+0.29`（故须保留全句级 `has_neural_op`）。
 
+    - **第五十九轮（`v5_bal_reasoner` 配套 sidecars 重训实锤：小锚点 `GL(8)` 过拟合抖动与 `Mirror 2a/3a/3b` 回退暴露，2026-12-25）**：
+      - **隔离训练**（[exp_v4_gl8_qdir_on_deep.rs](../hermitcrab_rs/examples/exp_v4_gl8_qdir_on_deep.rs)，`BASE_CKPT=run_v2_40k_v5_bal_reasoner`, `ANA_CORPUS=implicit_reasoning_corpus_v4_bal/implicit_analogy_triplets.jsonl`, 输出至 `checkpoints/v2_ab_exp/run_v2_40k_v5_bal_gl8_qdir/`, `48s`, 零覆盖旧权重）：
+        - **`QDirHead`**：`val=97.1%, loss=0.1707`，盲测 **`10/10 (100.0%)`**（跨基座稳定）；
+        - **`GL8_trans`**：仅 `86` 个唯一锚点（~`12,288` 参数 ≈ `140` 参数/锚点），`ep=5/10` 即 `2c=100.0%`，留出 **`1D` 剧烈抖动下滑至 `pos=+0.096 | flip=-0.066 | neut=-0.061 | cross=+0.172 | pos-flip=+0.162 | wins=1/3 | inv=3/3`**（对照 `v2b` 为 `+0.655, wins=2/3`）。
+      - **全套 `v5_bal` 端到端 `5-Mirror` 体检（总分 `18/22 = 81.8%`, `0-bit 8/8 = true`）**：
+        - **稳健项**：`Mirror 1 = 5/5`、`Mirror 5 = 5/5`、`Mirror 4 = 5/6`（较无头 `1/6` 恢复；仅 `4b` 失败）；
+        - **诚实暴露的回退/瓶颈**（印证「小训看不出根本稳定性」）：
+          1. `Mirror 2a`（`1/2`, `viol=0.8236`）与 `Mirror 3a/3b`（`2/4`, `viol=0.8320 / None`）回退，需在扩训前先核实其具体断边；
+          2. `Mirror 4B`（未见新原型）跌至 `1/4`（对照原词向量 `2/4`），叠加 `1D` 仅 `1/3`，实锤当前 **`86` 锚点 + ~`30` 条合成因果模板** 的小规模语料严重不足，必须先扩充真实多源语料与 `500+` 独立类比原型再做大规模隔离重训。
+
 ## 6. 强制排查与文档补全 SOP（每次发现问题必走流程）
 
 以后每当发现一个新问题或准备改代码，**严格按以下 4 步走，绝不盲改**：
